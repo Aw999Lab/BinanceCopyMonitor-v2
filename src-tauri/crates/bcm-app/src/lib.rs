@@ -754,6 +754,17 @@ pub fn run() {
                 tokio::join!(fapi_warm, bapi_warm);
             });
 
+            let state_proxy_watch = state.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = state_proxy_watch.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    state_proxy_watch.sync_system_proxy_if_changed().await;
+                }
+            });
+
             let state_rest_ticker = state.clone();
             tauri::async_runtime::spawn(async move {
                 let mut consecutive_errs: u32 = 0;
@@ -768,7 +779,6 @@ pub fn run() {
                         _ = state_rest_ticker.shutdown.cancelled() => break,
                         _ = tokio::time::sleep(backoff_wait) => {}
                     }
-                    state_rest_ticker.sync_system_proxy_if_changed().await;
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)

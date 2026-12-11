@@ -41,18 +41,15 @@ impl PersonalAccountClient {
 
         let headers = [("X-MBX-APIKEY", key)];
         self.pool
-            .get_json_with_headers_builder(
-                || {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let query = format!("recvWindow=10000&timestamp={now_ms}");
-                    let sig = sign_hmac_sha256_hex(secret, &query);
-                    format!("{path}?{query}&signature={sig}")
-                },
-                &headers,
-            )
+            .get_json_with_signer(&headers, || {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let query = format!("recvWindow=10000&timestamp={now_ms}");
+                let sig = sign_hmac_sha256_hex(secret, &query);
+                format!("{path}?{query}&signature={sig}")
+            })
             .await
     }
 
@@ -560,6 +557,63 @@ mod tests {
         assert_ne!(
             recorded[0].1, recorded[1].1,
             "mirror failover must recompute HMAC signature for the new timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_signed_resigns_fresh_timestamp_on_mirror_failover_and_429_retry() {
+        use std::sync::Mutex;
+
+        let seen_timestamps = Arc::new(Mutex::new(Vec::<i64>::new()));
+
+        let listener_1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+        let addr_1 = listener_1.local_addr().expect("addr 1");
+        let ts_1 = Arc::clone(&seen_timestamps);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_1.accept().await {
+                let ts_store = Arc::clone(&ts_1);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(after_ts) = req.split("timestamp=").nth(1) {
+                        let digits: String = after_ts.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(ts) = digits.parse::<i64>() {
+                            ts_store.lock().unwrap().push(ts);
+                        }
+                    }
+                    // Simulate slow mirror + HTTP 429 retry backoff
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = r#"{"code":-1003,"msg":"Too many requests"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr_1}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(5),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+
+        let _ = client.get_signed("/fapi/v2/account", "k", "s").await;
+        let timestamps = seen_timestamps.lock().unwrap().clone();
+        assert!(
+            timestamps.len() >= 2,
+            "expected >= 2 signed attempts on 429 retry, got {timestamps:?}"
+        );
+        assert!(
+            timestamps[1] > timestamps[0],
+            "retry attempt after 429 backoff must re-sign with fresher timestamp: {timestamps:?}"
         );
     }
 }

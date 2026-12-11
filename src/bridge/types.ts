@@ -254,7 +254,7 @@ export interface BcmBridge {
   onTraderSnapshotUpdated(cb: (snap: TraderFullSnapshot) => void): Promise<() => void>;
   onTraderPositionsDelta?(cb: (delta: TraderPositionsDelta) => void): Promise<() => void>;
 
-  getDerivativesOverview(symbol: string, period?: string): Promise<DerivativesOverview>;
+  getDerivativesOverview(symbol: string, period?: string, force?: boolean): Promise<DerivativesOverview>;
   listElfAnomalies(limit: number): Promise<ElfAnomalyItem[]>;
   getAnomalyRuleConfig(): Promise<AnomalyRuleConfig>;
   getAnomalyWsStatus?(): Promise<AnomalyWsStatus>;

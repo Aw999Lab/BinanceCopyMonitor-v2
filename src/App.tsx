@@ -1,7 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh } from './bridge/formatZh';
-import { createCoalescedBridge } from './bridge/requestCoalescer';
+import { createCoalescedBridge, invalidateCoalescedBridge } from './bridge/requestCoalescer';
 import { summarizeUndecryptableKeys } from './bridge/secretFormat';
 import { snapshotPositionsFetchedAt } from './features/copy-trading/traderDisplay';
 import type {
@@ -442,6 +442,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     db_degraded: false,
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [backgroundCheckingUpdate, setBackgroundCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -1186,6 +1187,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         }
         if (!prof.sandbox) {
           const seq = ++updateCheckSeqRef.current;
+          setBackgroundCheckingUpdate(true);
           void bridge
             .checkAppUpdate()
             .then((info) => {
@@ -1194,6 +1196,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             })
             .catch((err) => {
               console.warn('[bcm] background checkAppUpdate failed:', err);
+            })
+            .finally(() => {
+              if (mounted && seq === updateCheckSeqRef.current) {
+                setBackgroundCheckingUpdate(false);
+              }
             });
         }
       })
@@ -1203,6 +1210,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         setActiveRuntimeStorageProfile(null);
         setRuntimeProfileLoaded(true);
         const seq = ++updateCheckSeqRef.current;
+        setBackgroundCheckingUpdate(true);
         void bridge
           .checkAppUpdate()
           .then((info) => {
@@ -1211,6 +1219,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           })
           .catch((err) => {
             console.warn('[bcm] background checkAppUpdate fallback failed:', err);
+          })
+          .finally(() => {
+            if (mounted && seq === updateCheckSeqRef.current) {
+              setBackgroundCheckingUpdate(false);
+            }
           });
       });
 
@@ -1267,6 +1280,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         void loadSettingsFromBridge();
       }
       if (forceImmediate) {
+        invalidateCoalescedBridge(bridge);
         void loadStartupPersistedLists();
         setOnlineResyncSeq((n) => n + 1);
         return;
@@ -1317,7 +1331,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
     };
-  }, [loadSettingsFromBridge, loadStartupPersistedLists]);
+  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists]);
 
   useEffect(() => {
     const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
@@ -1369,6 +1383,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     checkingUpdateInFlightRef.current = true;
     const seq = ++updateCheckSeqRef.current;
     const manualSeq = ++manualUpdateCheckSeqRef.current;
+    setBackgroundCheckingUpdate(false);
     setCheckingUpdate(true);
     setUpdateError(null);
     setUpdateNotice(null);
@@ -1387,6 +1402,26 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         setCheckingUpdate(false);
       }
     }
+  }, [bridge]);
+
+  const handleProxyReapplied = useCallback(() => {
+    invalidateCoalescedBridge(bridge);
+    setProxyCacheEpoch((n) => n + 1);
+    futuresMarketCacheRef.current.clear();
+    futuresDerivCacheRef.current.clear();
+    setBtcDerivativesUpdatedAtMs(0);
+    setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      memeRadarState: null,
+      memeRadarUpdatedAtMs: 0,
+    };
+    squareContextRef.current = {
+      ...squareContextRef.current,
+      feedFetchedAtMs: 0,
+      pageIndex: 1,
+      hasMoreFeed: false,
+    };
   }, [bridge]);
 
   const handleSaveSettings = useCallback(
@@ -1421,24 +1456,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
         });
         if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
-          setProxyCacheEpoch((n) => n + 1);
-          futuresMarketCacheRef.current.clear();
-          futuresDerivCacheRef.current.clear();
-          setBtcDerivativesUpdatedAtMs(0);
-          setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
-          strategyCacheRef.current = {
-            ...strategyCacheRef.current,
-            memeRadarState: null,
-            memeRadarUpdatedAtMs: 0,
-          };
-          squareContextRef.current = {
-            ...squareContextRef.current,
-            feedFetchedAtMs: 0,
-            pageIndex: 1,
-            hasMoreFeed: false,
-          };
+          handleProxyReapplied();
           if (!updateInfoRef.current && !runtimeProfileRef.current.sandbox) {
             const checkSeq = ++updateCheckSeqRef.current;
+            setBackgroundCheckingUpdate(false);
+            setCheckingUpdate(true);
             void bridge
               .checkAppUpdate()
               .then((info) => {
@@ -1449,7 +1471,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               })
               .catch((err) => {
                 console.warn('[bcm] proxy-switch checkAppUpdate failed:', err);
-                if (checkSeq === updateCheckSeqRef.current) {
+                if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
                   setUpdateError(formatUserErrorZh(err, { proxyMode: next.proxy_mode }));
                 }
               })
@@ -2260,6 +2282,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onActiveTraderChange={handleActiveCopyTraderChange}
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               onOpenNetworkSettings={() => openDrawer('network')}
               voicePhoneEnabled={settings.voice_phone_enabled}
               onOpenNotifySettings={() => openDrawer('notify')}
@@ -2299,6 +2322,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               getCachedDerivatives={getCachedDerivatives}
               onCacheDerivatives={handleCacheDerivatives}
               proxyMode={settings.proxy_mode}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
@@ -2329,7 +2353,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onJumpToFuturesChart={handleJumpToFuturesChart}
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
-              cacheEpoch={proxyCacheEpoch}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
               onOpenNetworkSettings={() => openDrawer('network')}
@@ -2374,7 +2398,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onBacktestStart={handleStartStrategyBacktest}
               onBacktestPatch={handlePatchStrategyBacktest}
               backtestSyncSeq={strategyBacktestSyncSeq}
-              cacheEpoch={proxyCacheEpoch}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={() => openDrawer('network')}
               onSecretStatusChange={handleSecretStatusChange}
@@ -2568,6 +2592,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               dbErrorSummary={runtimeProfile.db_error_summary}
               onRetryOpenDb={() => void handleRetryOpenDb()}
               onSaveSettings={handleSaveSettings}
+              onProxyReapplied={handleProxyReapplied}
               bridge={bridge}
               initialEndpoints={endpoints}
               onEndpointsUpdated={handleEndpointsUpdated}
@@ -2575,6 +2600,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               updateInfo={updateInfo}
               appVersion={runtimeProfile.app_version}
               checkingUpdate={checkingUpdate}
+              backgroundCheckingUpdate={backgroundCheckingUpdate}
               installingUpdate={installingUpdate}
               updateProgress={updateProgress}
               updateError={updateError}

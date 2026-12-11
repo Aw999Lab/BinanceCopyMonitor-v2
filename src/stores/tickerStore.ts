@@ -28,6 +28,7 @@ function isSameTick(a: TickerTick | undefined, b: TickerTick): boolean {
  */
 export function createTickerStore(): TickerStore {
   let snapshot: Record<string, TickerTick> = {};
+  const liveSymbols = new Set<string>();
   const globalListeners = new Set<() => void>();
   const symbolListeners = new Map<string, Set<() => void>>();
 
@@ -55,8 +56,18 @@ export function createTickerStore(): TickerStore {
       const next = { ...snapshot };
       for (const tick of ticks) {
         const sym = tick.symbol.trim().toUpperCase();
-        // Preserve fresher live ticks that arrived before initial snapshot resolved
-        if (!sym || !Number.isFinite(tick.last_price) || sym in next) continue;
+        if (!sym || !Number.isFinite(tick.last_price)) continue;
+        const existing = next[sym];
+        if (existing) {
+          // Preserve strictly fresher live ticks, but allow online/REST recovery with >= event_time_ms
+          if (
+            (existing.event_time_ms > 0 && tick.event_time_ms === 0) ||
+            existing.event_time_ms > tick.event_time_ms ||
+            isSameTick(existing, tick)
+          ) {
+            continue;
+          }
+        }
         next[sym] = tick;
         changed.add(sym);
       }
@@ -73,6 +84,17 @@ export function createTickerStore(): TickerStore {
         const sym = tick.symbol.trim().toUpperCase();
         if (!sym || !Number.isFinite(tick.last_price)) continue;
         const prev = (next ?? snapshot)[sym];
+        if (
+          prev &&
+          liveSymbols.has(sym) &&
+          tick.event_time_ms > 0 &&
+          prev.event_time_ms > tick.event_time_ms
+        ) {
+          continue;
+        }
+        if (tick.event_time_ms > 0) {
+          liveSymbols.add(sym);
+        }
         if (isSameTick(prev, tick)) continue;
         if (!next) next = { ...snapshot };
         next[sym] = tick;

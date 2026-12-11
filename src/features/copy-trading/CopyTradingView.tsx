@@ -59,6 +59,7 @@ interface CopyTradingProps {
   onActiveTraderChange?: (portfolioId: string | null) => void;
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
+  cacheEpoch?: number;
   onOpenNetworkSettings?: () => void;
   voicePhoneEnabled?: boolean;
   onOpenNotifySettings?: () => void;
@@ -195,6 +196,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   onActiveTraderChange,
   onSelectTraderForFutures,
   proxyMode,
+  cacheEpoch = 0,
   onOpenNetworkSettings,
   voicePhoneEnabled,
   onOpenNotifySettings,
@@ -370,6 +372,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   cachedSnapshotsRef.current = cachedSnapshots;
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  const detailRangeRef = useRef(detailRange);
+  detailRangeRef.current = detailRange;
   const lobbyScrollYRef = useRef<number>(0);
   const pendingDetailScrollResetRef = useRef<boolean>(false);
   const pendingRestoreScrollYRef = useRef<number | null>(null);
@@ -450,9 +454,11 @@ export const CopyTradingView = memo(function CopyTradingView({
     };
   }, [bridge, cachedLobby]);
 
+  const loadMoreSeqRef = useRef(0);
   const loadLobby = useCallback(
     async (force = false) => {
       const reqSeq = ++lobbyReqSeqRef.current;
+      loadMoreSeqRef.current += 1;
       setLoadingMoreLobby(false);
       if (!force) {
         setHasLiveLobbyResult(false);
@@ -562,6 +568,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     void loadLobby(false);
     return () => {
       lobbyReqSeqRef.current += 1;
+      loadMoreSeqRef.current += 1;
       setLoadingMoreLobby(false);
     };
   }, [loadLobby, timeRange, dataType, hideFull, debouncedNickname, isDefaultLobbyQuery]);
@@ -569,6 +576,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const handleLoadMoreLobby = async () => {
     if (loadingLobby || loadingMoreLobby) return;
     const reqSeq = lobbyReqSeqRef.current;
+    const loadMoreSeq = ++loadMoreSeqRef.current;
     const nextPage = lobbyState.pageNumber + 1;
     setLoadingMoreLobby(true);
     setLobbyError(null);
@@ -581,7 +589,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         nickname: debouncedNickname,
         hide_full: hideFull,
       });
-      if (reqSeq !== lobbyReqSeqRef.current) return;
+      if (reqSeq !== lobbyReqSeqRef.current || loadMoreSeq !== loadMoreSeqRef.current) return;
       const curSnapshot = lobbyStateRef.current;
       const seenBefore = new Set(curSnapshot.items.map((it) => it.portfolio_id));
       const nextMerged = [...curSnapshot.items];
@@ -625,10 +633,10 @@ export const CopyTradingView = memo(function CopyTradingView({
         onCacheLobbyRef.current?.({ total: page.total, items: nextMerged }, true);
       }
     } catch (err) {
-      if (reqSeq !== lobbyReqSeqRef.current) return;
+      if (reqSeq !== lobbyReqSeqRef.current || loadMoreSeq !== loadMoreSeqRef.current) return;
       setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
-      if (reqSeq === lobbyReqSeqRef.current) {
+      if (loadMoreSeq === loadMoreSeqRef.current) {
         setLoadingMoreLobby(false);
       }
     }
@@ -746,6 +754,21 @@ export const CopyTradingView = memo(function CopyTradingView({
       }
     }
   };
+
+  const prevCacheEpochRef = useRef(cacheEpoch);
+  useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    setLobbyError(null);
+    setDetailError(null);
+    setPollerSyncError(null);
+    setWatchedActionError(null);
+    void loadLobby(true);
+    const activeId = selectedIdRef.current;
+    if (activeId) {
+      void openTraderDetail(activeId, detailRangeRef.current);
+    }
+  }, [cacheEpoch, loadLobby]);
 
   useLayoutEffect(() => {
     if (selectedId !== null) {

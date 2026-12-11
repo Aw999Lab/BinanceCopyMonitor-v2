@@ -622,6 +622,7 @@ pub struct AppCoreState {
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
+    pub anomaly_stream_gen: Arc<AtomicU64>,
     pub ws_stream_lock: tokio::sync::Mutex<()>,
     pub network_epoch: AtomicU64,
     pub network_epoch_notify: Arc<Notify>,
@@ -631,6 +632,7 @@ pub struct AppCoreState {
     pub last_popup_at_ms: Mutex<i64>,
     pub shutdown: CancellationToken,
     pub update_install_in_flight: AtomicBool,
+    pub prefer_system_updater: AtomicBool,
     pub sandbox: AtomicBool,
     pub runtime_profile: Mutex<Option<String>>,
     pub strategy_config: RwLock<StrategyConfig>,
@@ -728,6 +730,77 @@ fn load_channel_secrets_with_errors_from_storage(
         ntfy_topic_url: read_secret_checked_from_storage(storage, "ntfy_topic_url", &mut errors),
     };
     Ok((secrets, errors))
+}
+
+fn should_trigger_futures_backfill(
+    connected: bool,
+    reconnect_count: u64,
+    last_reconnect_count: u64,
+    pending_initial_backfill: bool,
+) -> bool {
+    connected && (pending_initial_backfill || reconnect_count > last_reconnect_count)
+}
+
+async fn fetch_futures_backfill_with_retry<T, E, F, Fut>(
+    cancel: &CancellationToken,
+    mut fetch_fn: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    const RETRY_DELAYS_MS: &[u64] = &[1_000, 2_500];
+    let mut attempt = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            r = fetch_fn() => r,
+        };
+        if let Ok(val) = res {
+            return Some(val);
+        }
+        if attempt >= RETRY_DELAYS_MS.len() {
+            return None;
+        }
+        let delay = Duration::from_millis(RETRY_DELAYS_MS[attempt]);
+        attempt += 1;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn spawn_anomaly_status_forwarder(
+    mut local_status_rx: watch::Receiver<AnomalyWsStatus>,
+    global_status_tx: watch::Sender<AnomalyWsStatus>,
+    gen_arc: Arc<AtomicU64>,
+    stream_gen: u64,
+    cancel: CancellationToken,
+) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = local_status_rx.changed() => {
+                    if res.is_err() || gen_arc.load(Ordering::SeqCst) != stream_gen {
+                        break;
+                    }
+                    let st = local_status_rx.borrow_and_update().clone();
+                    if gen_arc.load(Ordering::SeqCst) != stream_gen {
+                        break;
+                    }
+                    global_status_tx.send_replace(st);
+                }
+            }
+        }
+    });
 }
 
 impl AppCoreState {
@@ -1121,15 +1194,26 @@ impl AppCoreState {
         }
         let notify_bus = self.notify_bus.clone();
         let proxy_for_sync = next_proxy.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let latest_sig = tokio::task::spawn_blocking(move || {
             let sig = if matches!(proxy_for_sync, ProxyMode::CustomProxy { .. }) {
                 None
             } else {
                 bcm_binance::current_system_proxy_signature()
             };
-            notify_bus.sync_proxy(&proxy_for_sync, sig);
+            notify_bus.sync_proxy(&proxy_for_sync, sig.clone());
+            sig
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        {
+            let mut sig_guard = self
+                .last_system_proxy_sig
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *sig_guard = latest_sig;
+        }
+        self.prefer_system_updater.store(false, Ordering::SeqCst);
         bcm_binance::reset_ws_prefer_fallback_proxy();
         self.bump_network_epoch_and_clear_caches().await;
         self.restart_ws_stream_async(next_proxy).await;
@@ -1319,6 +1403,7 @@ impl AppCoreState {
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             anomaly_ws_cancel: Mutex::new(None),
+            anomaly_stream_gen: Arc::new(AtomicU64::new(0)),
             ws_stream_lock: tokio::sync::Mutex::new(()),
             network_epoch: AtomicU64::new(0),
             network_epoch_notify: Arc::new(Notify::new()),
@@ -1328,6 +1413,7 @@ impl AppCoreState {
             last_popup_at_ms: Mutex::new(0),
             shutdown: CancellationToken::new(),
             update_install_in_flight: AtomicBool::new(false),
+            prefer_system_updater: AtomicBool::new(false),
             sandbox: AtomicBool::new(false),
             runtime_profile: Mutex::new(None),
             strategy_config: RwLock::new(hydrated_cfg),
@@ -2580,16 +2666,20 @@ impl AppCoreState {
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        self.restart_futures_ws_stream_locked(proxy);
+        self.restart_futures_ws_stream_locked(proxy, same_sub);
     }
 
     /// Must only be called outside a Tokio runtime (e.g. Tauri `.setup()` or sync tests).
     pub(crate) fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
         let _stream_guard = self.futures_stream_lock.blocking_lock();
-        self.restart_futures_ws_stream_locked(proxy_mode);
+        self.restart_futures_ws_stream_locked(proxy_mode, true);
     }
 
-    fn restart_futures_ws_stream_locked(&self, proxy_mode: ProxyMode) {
+    fn restart_futures_ws_stream_locked(
+        &self,
+        proxy_mode: ProxyMode,
+        trigger_backfill_on_connect: bool,
+    ) {
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
         let (symbol, interval) = {
@@ -2637,7 +2727,8 @@ impl AppCoreState {
         };
         self.futures_ws_status_tx
             .send_replace(initial_ws_status.clone());
-        let (local_status_tx, mut local_status_rx) = watch::channel(initial_ws_status);
+        let (local_status_tx, mut local_status_rx) = watch::channel(initial_ws_status.clone());
+        let (public_status_tx, mut public_status_rx) = watch::channel(initial_ws_status);
 
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
         let public_urls = build_futures_public_ws_urls(&symbol);
@@ -2653,7 +2744,7 @@ impl AppCoreState {
             public_urls,
             proxy_mode,
             tx,
-            None,
+            Some(public_status_tx),
             child_cancel.clone(),
         ));
 
@@ -2672,59 +2763,98 @@ impl AppCoreState {
         let status_int = sub_interval.clone();
         tauri::async_runtime::spawn(async move {
             let mut last_reconnect_count = 0u64;
+            let mut last_public_reconnect_count = 0u64;
+            let mut pending_initial_backfill = trigger_backfill_on_connect;
+            let mut backfill_seq: u64 = 0;
+            let active_backfill_seq = Arc::new(AtomicU64::new(0));
             loop {
-                tokio::select! {
+                let changed = tokio::select! {
                     biased;
                     _ = status_cancel.cancelled() => break,
-                    res = local_status_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        if status_gen_arc.load(Ordering::SeqCst) != stream_gen {
-                            break;
-                        }
-                        let mut st = local_status_rx.borrow_and_update().clone();
-                        st.symbol = status_sym.clone();
-                        st.interval = status_int.clone();
-                        global_status_tx.send_replace(st.clone());
-                        let _ = status_app.emit("futures-ws-status", &st);
-                        if st.connected && st.reconnect_count > last_reconnect_count {
-                            last_reconnect_count = st.reconnect_count;
-                            let pool = backfill_pool.read().await.clone();
-                            let specs = backfill_specs.clone();
-                            let app_bf = status_app.clone();
-                            let cancel_bf = status_cancel.clone();
-                            let gen_bf = status_gen_arc.clone();
-                            let sym_bf = status_sym.clone();
-                            let int_bf = status_int.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let client = FuturesMarketClient::with_shared_cache(pool, specs);
-                                if let Ok(snap) = tokio::select! {
-                                    biased;
-                                    _ = cancel_bf.cancelled() => return,
-                                    res = client.fetch_market_snapshot(&sym_bf, &int_bf) => res,
-                                } {
-                                    if cancel_bf.is_cancelled() || gen_bf.load(Ordering::SeqCst) != stream_gen {
-                                        return;
-                                    }
-                                    if let Some(last_bar) = snap.klines.last() {
-                                        let _ = app_bf.emit(
-                                            "futures-kline-update",
-                                            FuturesKlineUpdate {
-                                                symbol: sym_bf.clone(),
-                                                interval: int_bf.clone(),
-                                                bar: last_bar.clone(),
-                                            },
-                                        );
-                                    }
-                                    if !snap.depth.bids.is_empty() || !snap.depth.asks.is_empty() {
-                                        let _ = app_bf.emit("futures-depth-update", &snap.depth);
-                                    }
-                                    let _ = app_bf.emit("futures-market-backfill", &snap);
-                                }
-                            });
-                        }
+                    res = local_status_rx.changed() => res.is_ok(),
+                    res = public_status_rx.changed() => res.is_ok(),
+                };
+                if !changed {
+                    break;
+                }
+                if status_gen_arc.load(Ordering::SeqCst) != stream_gen {
+                    break;
+                }
+                let market_st = local_status_rx.borrow_and_update().clone();
+                let pub_st = public_status_rx.borrow_and_update().clone();
+                let mut st = market_st.clone();
+                st.symbol = status_sym.clone();
+                st.interval = status_int.clone();
+                if pub_st.reconnecting {
+                    st.reconnecting = true;
+                }
+                if !pub_st.connected {
+                    st.connected = false;
+                }
+                if st.last_error.is_none() && !pub_st.connected {
+                    st.last_error = pub_st.last_error.clone();
+                }
+                global_status_tx.send_replace(st.clone());
+                let _ = status_app.emit("futures-ws-status", &st);
+
+                let market_needs_backfill = should_trigger_futures_backfill(
+                    market_st.connected,
+                    market_st.reconnect_count,
+                    last_reconnect_count,
+                    pending_initial_backfill,
+                );
+                let public_needs_backfill = pub_st.connected
+                    && pub_st.reconnect_count > last_public_reconnect_count;
+
+                if market_needs_backfill || public_needs_backfill {
+                    if market_needs_backfill {
+                        pending_initial_backfill = false;
+                        last_reconnect_count = market_st.reconnect_count;
                     }
+                    if public_needs_backfill {
+                        last_public_reconnect_count = pub_st.reconnect_count;
+                    }
+                    backfill_seq = backfill_seq.wrapping_add(1);
+                    let my_bf_seq = backfill_seq;
+                    active_backfill_seq.store(my_bf_seq, Ordering::SeqCst);
+                    let pool_holder = backfill_pool.clone();
+                    let specs = backfill_specs.clone();
+                    let app_bf = status_app.clone();
+                    let cancel_bf = status_cancel.clone();
+                    let gen_bf = status_gen_arc.clone();
+                    let sym_bf = status_sym.clone();
+                    let int_bf = status_int.clone();
+                    let seq_guard = active_backfill_seq.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let pool = pool_holder.read().await.clone();
+                        let client = FuturesMarketClient::with_shared_cache(pool, specs);
+                        let snap_opt = fetch_futures_backfill_with_retry(&cancel_bf, || {
+                            client.fetch_market_snapshot(&sym_bf, &int_bf)
+                        })
+                        .await;
+                        if let Some(snap) = snap_opt {
+                            if cancel_bf.is_cancelled()
+                                || gen_bf.load(Ordering::SeqCst) != stream_gen
+                                || seq_guard.load(Ordering::SeqCst) != my_bf_seq
+                            {
+                                return;
+                            }
+                            if let Some(last_bar) = snap.klines.last() {
+                                let _ = app_bf.emit(
+                                    "futures-kline-update",
+                                    FuturesKlineUpdate {
+                                        symbol: sym_bf.clone(),
+                                        interval: int_bf.clone(),
+                                        bar: last_bar.clone(),
+                                    },
+                                );
+                            }
+                            if !snap.depth.bids.is_empty() || !snap.depth.asks.is_empty() {
+                                let _ = app_bf.emit("futures-depth-update", &snap.depth);
+                            }
+                            let _ = app_bf.emit("futures-market-backfill", &snap);
+                        }
+                    });
                 }
             }
         });
@@ -2974,6 +3104,8 @@ impl AppCoreState {
             }
             *guard = Some(child_cancel.clone());
         }
+        let stream_gen = self.anomaly_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = self.anomaly_stream_gen.clone();
         let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
             .iter()
             .map(|u| (*u).to_string())
@@ -2982,18 +3114,28 @@ impl AppCoreState {
             let cfg = self.get_anomaly_config_cached();
             (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
         };
-        self.anomaly_ws_status_tx.send_modify(|st| {
-            st.connected = false;
-            st.using_proxy = false;
-            st.connected_at_ms = None;
-            st.last_error = None;
-        });
+        let initial_status = AnomalyWsStatus {
+            connected: false,
+            using_proxy: false,
+            connected_at_ms: None,
+            last_error: None,
+            ..self.anomaly_ws_status_tx.borrow().clone()
+        };
+        self.anomaly_ws_status_tx.send_replace(initial_status.clone());
+        let (local_status_tx, local_status_rx) = watch::channel(initial_status);
+        spawn_anomaly_status_forwarder(
+            local_status_rx,
+            self.anomaly_ws_status_tx.clone(),
+            gen_arc,
+            stream_gen,
+            child_cancel.clone(),
+        );
         std::mem::drop(spawn_anomaly_ws_stream_with_status(
             anomaly_urls,
             proxy_mode,
             min_whale_usdt,
             self.anomaly_ws_tx.clone(),
-            self.anomaly_ws_status_tx.clone(),
+            local_status_tx,
             child_cancel,
         ));
     }
@@ -3009,7 +3151,7 @@ impl AppCoreState {
         let _stream_guard = self.ws_stream_lock.lock().await;
         let _futures_guard = self.futures_stream_lock.lock().await;
         self.restart_ws_stream_inner(proxy_mode.clone());
-        self.restart_futures_ws_stream_locked(proxy_mode);
+        self.restart_futures_ws_stream_locked(proxy_mode, true);
     }
 
     fn restart_ws_stream_inner(&self, proxy_mode: ProxyMode) {
@@ -3956,6 +4098,7 @@ impl AppCoreState {
         .await
         .unwrap_or(false);
         if state_sig_changed || fapi_refreshed || bapi_refreshed || cg_refreshed || notify_refreshed {
+            self.prefer_system_updater.store(false, Ordering::SeqCst);
             bcm_binance::reset_ws_prefer_fallback_proxy();
             self.bump_network_epoch_and_clear_caches().await;
             self.restart_ws_stream_async(proxy_mode).await;
@@ -5001,6 +5144,17 @@ pub async fn get_futures_market_snapshot(
     )
 }
 
+fn prepare_futures_subscription(
+    state: &AppCoreState,
+    symbol: &str,
+    interval: &str,
+) -> Result<(String, &'static str, u64), String> {
+    let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
+    let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
+    let seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok((sym, int, seq))
+}
+
 #[tauri::command]
 pub async fn subscribe_futures_market(
     symbol: String,
@@ -5008,11 +5162,11 @@ pub async fn subscribe_futures_market(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
+    let (sym, int, seq) = sanitize_ui_result(prepare_futures_subscription(&state, &symbol, &interval))?;
     state.set_futures_app_handle(app);
-    let seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
     sanitize_ui_result(
         state
-            .subscribe_futures_stream_with_seq_async(&symbol, &interval, seq)
+            .subscribe_futures_stream_with_seq_async(&sym, int, seq)
             .await,
     )
 }
@@ -5257,8 +5411,8 @@ fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> S
         || lower.contains("scheme")
     {
         format!("{action}：无法连接到 GitHub 更新服务器，可在「免梯网络」配置代理或前往 Releases 页面下载")
-    } else if lower.contains("signature") || lower.contains("verify") {
-        format!("{action}：更新包签名校验未通过，为保障安全已中止安装，请稍后重试")
+    } else if lower.contains("signature") || lower.contains("verify") || lower.contains("signed") {
+        format!("{action}：更新包签名或版本校验未通过，为保障安全已中止安装，请稍后重试")
     } else if lower.contains("release json") || lower.contains("deserialize") {
         format!("{action}：未能获取到有效的版本更新清单，请稍后重试")
     } else {
@@ -5280,17 +5434,31 @@ fn has_effective_system_proxy() -> bool {
     bcm_binance::current_system_proxy_signature().is_some()
 }
 
-#[cfg(desktop)]
+#[cfg(test)]
 fn plan_updater_passes(
     proxy_mode: &ProxyMode,
     has_system_proxy: bool,
 ) -> Result<Vec<UpdaterProxyStrategy>, String> {
+    plan_updater_passes_ordered(proxy_mode, has_system_proxy, false)
+}
+
+#[cfg(desktop)]
+fn plan_updater_passes_ordered(
+    proxy_mode: &ProxyMode,
+    has_system_proxy: bool,
+    prefer_system_first: bool,
+) -> Result<Vec<UpdaterProxyStrategy>, String> {
     match proxy_mode {
         ProxyMode::DirectFirstAuto => {
-            let mut passes = vec![UpdaterProxyStrategy::Direct];
-            if has_system_proxy {
-                passes.push(UpdaterProxyStrategy::System);
-            }
+            let passes = if prefer_system_first && has_system_proxy {
+                vec![UpdaterProxyStrategy::System, UpdaterProxyStrategy::Direct]
+            } else {
+                let mut p = vec![UpdaterProxyStrategy::Direct];
+                if has_system_proxy {
+                    p.push(UpdaterProxyStrategy::System);
+                }
+                p
+            };
             Ok(passes)
         }
         ProxyMode::SystemProxy => Ok(vec![UpdaterProxyStrategy::System]),
@@ -5457,6 +5625,29 @@ fn parse_semver_key(raw: &str) -> Result<(u64, u64, u64, bool, String), String> 
     ))
 }
 
+fn compare_prerelease_identifiers(cur: &str, cand: &str) -> std::cmp::Ordering {
+    let cur_parts: Vec<&str> = cur.split('.').collect();
+    let cand_parts: Vec<&str> = cand.split('.').collect();
+    for (a, b) in cur_parts.iter().zip(cand_parts.iter()) {
+        let a_num = (!a.is_empty() && a.bytes().all(|ch| ch.is_ascii_digit()))
+            .then(|| a.parse::<u128>().ok())
+            .flatten();
+        let b_num = (!b.is_empty() && b.bytes().all(|ch| ch.is_ascii_digit()))
+            .then(|| b.parse::<u128>().ok())
+            .flatten();
+        let ord = match (a_num, b_num) {
+            (Some(an), Some(bn)) => an.cmp(&bn),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    cur_parts.len().cmp(&cand_parts.len())
+}
+
 fn is_newer_semver(current: &str, candidate: &str) -> Result<bool, String> {
     let cur = parse_semver_key(current)?;
     let cand = parse_semver_key(candidate)?;
@@ -5467,7 +5658,7 @@ fn is_newer_semver(current: &str, candidate: &str) -> Result<bool, String> {
         // Stable release (true) > prerelease (false)
         return Ok(cand.3 && !cur.3);
     }
-    Ok(!cand.3 && cand.4 > cur.4)
+    Ok(!cand.3 && compare_prerelease_identifiers(&cur.4, &cand.4) == std::cmp::Ordering::Less)
 }
 
 async fn check_readonly_release_manifest_with_clients(
@@ -5532,26 +5723,23 @@ async fn check_readonly_release_manifest(
 #[cfg(windows)]
 fn perform_windows_update_before_exit<R: tauri::Runtime>(
     app_handle: &AppHandle<R>,
-    shutdown: &tokio_util::sync::CancellationToken,
+    _shutdown: &tokio_util::sync::CancellationToken,
 ) {
-    shutdown.cancel();
+    // Only run an idempotent WAL checkpoint before ShellExecuteW spawns the installer.
+    // Never cancel `shutdown` or call `cleanup_before_exit()` here: if the user cancels UAC
+    // or AV blocks ShellExecuteW, `download_and_install` returns Err without exiting, and
+    // destroying tray/single-instance/workers beforehand would turn the surviving app into a zombie.
     if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
         let storage = state.active_storage();
-        let shutdown_worker = shutdown.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            if let Err(err) = crate::shutdown_and_checkpoint_storage(
-                &shutdown_worker,
-                storage.as_ref(),
-                Duration::from_millis(60),
-            ) {
+            if let Err(err) = storage.wal_checkpoint_truncate() {
                 eprintln!("[bcm-app] pre-update WAL checkpoint failed: {err}");
             }
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(Duration::from_millis(800));
     }
-    app_handle.cleanup_before_exit();
 }
 
 #[cfg(desktop)]
@@ -5640,7 +5828,7 @@ async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
     Err(last_err.unwrap_or_else(|| "检查版本更新失败：未能完成更新检查".into()))
 }
 
-#[cfg(desktop)]
+#[cfg(test)]
 async fn check_desktop_updater<R: tauri::Runtime>(
     app: &AppHandle<R>,
     proxy_mode: &ProxyMode,
@@ -5648,7 +5836,27 @@ async fn check_desktop_updater<R: tauri::Runtime>(
     endpoints_override: Option<Vec<tauri::Url>>,
     on_before_exit: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<(Option<tauri_plugin_updater::Update>, UpdaterProxyStrategy), String> {
-    let passes = plan_updater_passes(proxy_mode, has_system_proxy)?;
+    check_desktop_updater_ordered(
+        app,
+        proxy_mode,
+        has_system_proxy,
+        false,
+        endpoints_override,
+        on_before_exit,
+    )
+    .await
+}
+
+#[cfg(desktop)]
+async fn check_desktop_updater_ordered<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    proxy_mode: &ProxyMode,
+    has_system_proxy: bool,
+    prefer_system_first: bool,
+    endpoints_override: Option<Vec<tauri::Url>>,
+    on_before_exit: Option<tokio_util::sync::CancellationToken>,
+) -> Result<(Option<tauri_plugin_updater::Update>, UpdaterProxyStrategy), String> {
+    let passes = plan_updater_passes_ordered(proxy_mode, has_system_proxy, prefer_system_first)?;
     check_desktop_updater_with_passes(app, passes, endpoints_override, on_before_exit).await
 }
 
@@ -5682,9 +5890,15 @@ pub async fn check_app_update(
         let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
             .await
             .unwrap_or(false);
-        let (update, _) = sanitize_ui_result(
-            check_desktop_updater(&app, &proxy_mode, has_sys_proxy, None, None).await,
+        let prefer_sys = state.prefer_system_updater.load(Ordering::SeqCst);
+        let (update, used_strategy) = sanitize_ui_result(
+            check_desktop_updater_ordered(&app, &proxy_mode, has_sys_proxy, prefer_sys, None, None).await,
         )?;
+        state.prefer_system_updater.store(
+            matches!(proxy_mode, ProxyMode::DirectFirstAuto)
+                && used_strategy == UpdaterProxyStrategy::System,
+            Ordering::SeqCst,
+        );
         if let Some(u) = update {
             let release_url = format!(
                 "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{}",
@@ -5714,6 +5928,30 @@ pub async fn check_app_update(
 }
 
 #[cfg(all(desktop, not(target_os = "linux")))]
+const OVERALL_UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(240);
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+async fn await_download_with_overall_timeout<F>(
+    timeout_dur: Duration,
+    download_finished: &std::sync::atomic::AtomicBool,
+    fut: F,
+) -> Result<(), (tauri_plugin_updater::Error, bool)>
+where
+    F: std::future::Future<Output = Result<(), tauri_plugin_updater::Error>>,
+{
+    match tokio::time::timeout(timeout_dur, fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err((err, download_finished.load(Ordering::SeqCst))),
+        Err(_) => Err((
+            tauri_plugin_updater::Error::Network(
+                "download and install update timed out".to_string(),
+            ),
+            download_finished.load(Ordering::SeqCst),
+        )),
+    }
+}
+
+#[cfg(all(desktop, not(target_os = "linux")))]
 async fn run_desktop_download_and_install(
     update: tauri_plugin_updater::Update,
     app: &AppHandle,
@@ -5724,34 +5962,37 @@ async fn run_desktop_download_and_install(
     let app_for_progress = app.clone();
     let download_finished_cb = Arc::clone(&download_finished);
 
-    update
-        .download_and_install(
-            move |chunk_len, content_len| {
-                let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
-                    + chunk_len as u64;
-                let pct = content_len
-                    .filter(|&total| total > 0)
-                    .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
-                let pct_i64 = pct.map(i64::from).unwrap_or(-2);
-                let prev = last_emitted_pct.load(Ordering::Relaxed);
-                if prev != pct_i64 || pct_i64 < 0 {
-                    last_emitted_pct.store(pct_i64, Ordering::Relaxed);
-                    let _ = app_for_progress.emit(
-                        "app-update-progress",
-                        AppUpdateProgress {
-                            downloaded_bytes: done,
-                            total_bytes: content_len,
-                            percent: pct,
-                        },
-                    );
-                }
-            },
-            move || {
-                download_finished_cb.store(true, Ordering::SeqCst);
-            },
-        )
-        .await
-        .map_err(|err| (err, download_finished.load(Ordering::SeqCst)))
+    let fut = update.download_and_install(
+        move |chunk_len, content_len| {
+            let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                + chunk_len as u64;
+            let pct = content_len
+                .filter(|&total| total > 0)
+                .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
+            let pct_i64 = pct.map(i64::from).unwrap_or(-2);
+            let prev = last_emitted_pct.load(Ordering::Relaxed);
+            if prev != pct_i64 || pct_i64 < 0 {
+                last_emitted_pct.store(pct_i64, Ordering::Relaxed);
+                let _ = app_for_progress.emit(
+                    "app-update-progress",
+                    AppUpdateProgress {
+                        downloaded_bytes: done,
+                        total_bytes: content_len,
+                        percent: pct,
+                    },
+                );
+            }
+        },
+        move || {
+            download_finished_cb.store(true, Ordering::SeqCst);
+        },
+    );
+    await_download_with_overall_timeout(
+        OVERALL_UPDATE_DOWNLOAD_TIMEOUT,
+        download_finished.as_ref(),
+        fut,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -5797,11 +6038,13 @@ pub async fn install_app_update(
         let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
             .await
             .unwrap_or(false);
+        let prefer_sys = state.prefer_system_updater.load(Ordering::SeqCst);
         let (Some(update), used_strategy) = sanitize_ui_result(
-            check_desktop_updater(
+            check_desktop_updater_ordered(
                 &app,
                 &proxy_mode,
                 has_sys_proxy,
+                prefer_sys,
                 None,
                 Some(state.shutdown.clone()),
             )
@@ -5810,6 +6053,11 @@ pub async fn install_app_update(
         else {
             return Ok(false);
         };
+        state.prefer_system_updater.store(
+            matches!(proxy_mode, ProxyMode::DirectFirstAuto)
+                && used_strategy == UpdaterProxyStrategy::System,
+            Ordering::SeqCst,
+        );
 
         if let Err((err, finished_download)) =
             run_desktop_download_and_install(update, &app).await
@@ -5881,7 +6129,8 @@ pub async fn install_app_update(
                     eprintln!("[bcm-app] pre-restart WAL checkpoint timed out after 800ms");
                 }
             }
-            app.restart()
+            app.request_restart();
+            Ok(true)
         }
 
         #[cfg(target_os = "windows")]
@@ -10490,10 +10739,13 @@ mod tests {
         assert!(!shutdown.is_cancelled());
         perform_windows_update_before_exit(app.handle(), &shutdown);
 
-        assert!(shutdown.is_cancelled(), "shutdown token must be cancelled");
         assert!(
-            !app.resources_table().has(rid),
-            "app_handle.cleanup_before_exit() must clear resource table (and tray/windows)"
+            !shutdown.is_cancelled(),
+            "perform_windows_update_before_exit must NOT cancel shutdown before ShellExecuteW succeeds"
+        );
+        assert!(
+            app.resources_table().has(rid),
+            "perform_windows_update_before_exit must NOT destroy tray/window resources before ShellExecuteW succeeds"
         );
         let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         assert_eq!(
@@ -10578,6 +10830,16 @@ mod tests {
         assert!(is_newer_semver("0.5.24-rc.1", "0.5.24").unwrap());
         assert!(!is_newer_semver("0.5.24", "0.5.24").unwrap());
         assert!(!is_newer_semver("0.5.25", "0.5.24").unwrap());
+        assert!(
+            is_newer_semver("0.6.0-rc.2", "0.6.0-rc.10").unwrap(),
+            "rc.10 must be newer than rc.2 numerically"
+        );
+        assert!(
+            !is_newer_semver("0.6.0-rc.10", "0.6.0-rc.2").unwrap(),
+            "rc.2 must NOT be newer than rc.10"
+        );
+        assert!(is_newer_semver("0.6.0-alpha", "0.6.0-alpha.1").unwrap());
+        assert!(is_newer_semver("0.6.0-1", "0.6.0-alpha").unwrap());
 
         // Mock HTTP server returning latest.json (no `linux`/`android` platform keys -> must still detect version!)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -11691,5 +11953,140 @@ mod tests {
             "public position unrealized_pnl must preserve authoritative API 1000.0, got {}",
             snap.positions[0].unrealized_pnl
         );
+    }
+
+    #[test]
+    fn test_prepare_futures_subscription_invalid_input_does_not_advance_seq() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let (_, _, seq1) = prepare_futures_subscription(&state, "BTCUSDT", "15m").unwrap();
+        assert_eq!(seq1, 1);
+
+        // Invalid symbol or interval must fail BEFORE incrementing futures_sub_seq
+        assert!(prepare_futures_subscription(&state, "INVALID SYMBOL!", "15m").is_err());
+        assert!(prepare_futures_subscription(&state, "BTCUSDT", "99x").is_err());
+        assert_eq!(
+            state.futures_sub_seq.load(Ordering::SeqCst),
+            1,
+            "invalid subscribe_futures_market call must NOT advance futures_sub_seq"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_proxy_pools_updates_last_system_proxy_sig_and_resets_updater_pref() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        {
+            let mut guard = state.last_system_proxy_sig.write().unwrap();
+            *guard = Some("stale-old-proxy-sig".to_string());
+        }
+        state.prefer_system_updater.store(true, Ordering::SeqCst);
+
+        let fapi = Arc::new(
+            EndpointPool::new(
+                vec!["https://fapi.binance.com".into()],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let bapi = Arc::new(
+            EndpointPool::new(
+                vec!["https://www.binance.com".into()],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        state
+            .apply_proxy_pools(ProxyMode::DirectFirstAuto, fapi, bapi, |_, _| {})
+            .await;
+
+        let expected_sig = bcm_binance::current_system_proxy_signature();
+        assert_eq!(
+            *state.last_system_proxy_sig.read().unwrap(),
+            expected_sig,
+            "apply_proxy_pools must synchronize last_system_proxy_sig to avoid duplicate WS restart"
+        );
+        assert!(
+            !state.prefer_system_updater.load(Ordering::SeqCst),
+            "apply_proxy_pools must reset prefer_system_updater"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_futures_backfill_trigger_and_retry_plus_anomaly_gen_isolation() {
+        assert!(should_trigger_futures_backfill(true, 0, 0, true));
+        assert!(!should_trigger_futures_backfill(false, 0, 0, true));
+        assert!(should_trigger_futures_backfill(true, 1, 0, false));
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let cancel = CancellationToken::new();
+        let res = fetch_futures_backfill_with_retry(&cancel, move || {
+            let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err("transient 429")
+                } else {
+                    Ok(42usize)
+                }
+            }
+        })
+        .await;
+        assert_eq!(res, Some(42));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Anomaly WS generation isolation: stale gen 1 must not overwrite gen 2 global status
+        let rt = tauri::async_runtime::handle();
+        let _rt_guard = rt.inner().enter();
+        let gen_arc = Arc::new(AtomicU64::new(1));
+        let (global_tx, _global_rx) = watch::channel(AnomalyWsStatus::default());
+        let (local1_tx, local1_rx) = watch::channel(AnomalyWsStatus::default());
+        let cancel1 = CancellationToken::new();
+        spawn_anomaly_status_forwarder(
+            local1_rx,
+            global_tx.clone(),
+            Arc::clone(&gen_arc),
+            1,
+            cancel1.clone(),
+        );
+
+        gen_arc.store(2, Ordering::SeqCst);
+        global_tx.send_modify(|st| {
+            st.connected = true;
+            st.active_endpoint = "wss://new-gen".to_string();
+        });
+        local1_tx.send_modify(|st| {
+            st.connected = false;
+            st.last_error = Some("stale gen 1 error".to_string());
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let current = global_tx.borrow().clone();
+        assert!(current.connected, "stale gen 1 must not clobber gen 2 status");
+        assert_eq!(current.active_endpoint, "wss://new-gen");
+        cancel1.cancel();
+    }
+
+    #[tokio::test]
+    async fn test_updater_passes_order_and_overall_download_timeout() {
+        let passes =
+            plan_updater_passes_ordered(&ProxyMode::DirectFirstAuto, true, true).unwrap();
+        assert_eq!(
+            passes,
+            vec![UpdaterProxyStrategy::System, UpdaterProxyStrategy::Direct]
+        );
+
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let err = await_download_with_overall_timeout(
+            Duration::from_millis(30),
+            &finished,
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("hung download must time out");
+        assert!(!err.1);
+        assert!(err.0.to_string().contains("timed out"));
     }
 }

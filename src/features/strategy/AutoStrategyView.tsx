@@ -352,6 +352,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     prevCacheEpochRef.current = cacheEpoch;
     stateUpdatedAtMsRef.current = 0;
     setMemeCache({ state: null, updatedAtMs: 0 });
+    setErrorMessage(null);
+    setStateLoadError(null);
+    void loadStrategyState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheEpoch]);
   const onBacktestStartRef = useRef(onBacktestStart);
   onBacktestStartRef.current = onBacktestStart;
@@ -435,12 +439,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const loadStrategyState = async () => {
     const seq = ++strategyReqSeq.current;
     setStateLoadError(null);
+    setErrorMessage((prev) => (prev && prev.startsWith('加载策略与风控状态失败：') ? null : prev));
     try {
       const st = await bridge.getStrategyState();
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       stateUpdatedAtMsRef.current = Date.now();
       setState(st);
       setStateLoadError(null);
+      setErrorMessage((prev) => (prev && prev.startsWith('加载策略与风控状态失败：') ? null : prev));
       if (!dirtyDraftRef.current) {
         syncConfigDrafts(st.config);
       }
@@ -1237,14 +1243,27 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           }}
         >
           <span>{errorMessage ?? statusMessage}</span>
-          {errorMessage && onOpenNetworkSettings && (
-            <button
-              type="button"
-              className="bn-tiny-btn"
-              onClick={onOpenNetworkSettings}
-            >
-              打开免梯网络
-            </button>
+          {errorMessage && (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {stateLoadError && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => void loadStrategyState()}
+                >
+                  重试加载
+                </button>
+              )}
+              {onOpenNetworkSettings && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={onOpenNetworkSettings}
+                >
+                  打开免梯网络
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

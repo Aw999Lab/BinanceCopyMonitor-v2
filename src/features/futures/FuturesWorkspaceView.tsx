@@ -194,6 +194,11 @@ interface FuturesBookStore {
   getDepth: (symbol: string) => OrderBookSnapshot | null;
   getRecentTrades: (symbol: string) => PublicTradeTick[];
   setBook: (symbol: string, depth: OrderBookSnapshot | null, trades: PublicTradeTick[]) => void;
+  mergeSnapshot: (
+    symbol: string,
+    depth: OrderBookSnapshot | null,
+    trades: PublicTradeTick[],
+  ) => void;
   setDepth: (symbol: string, depth: OrderBookSnapshot) => void;
   appendTrades: (symbol: string, batch: PublicTradeTick[]) => void;
   clear: (symbol: string) => void;
@@ -227,7 +232,40 @@ function createFuturesBookStore(
       };
       emit();
     },
+    mergeSnapshot: (symbol, depth, trades) => {
+      const existingDepth = state.depthState?.symbol === symbol ? state.depthState.depth : null;
+      const nextDepth =
+        existingDepth &&
+        (!depth || (existingDepth.updated_at_ms > 0 && existingDepth.updated_at_ms > depth.updated_at_ms))
+          ? existingDepth
+          : depth;
+      const existingTrades = state.tradesState.symbol === symbol ? state.tradesState.trades : EMPTY_TRADES;
+      const seen = new Set<string>();
+      const combined: PublicTradeTick[] = [];
+      for (const item of [...existingTrades, ...trades]) {
+        const key = `${item.id}-${item.timestamp_ms}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          combined.push(item);
+        }
+      }
+      combined.sort((a, b) => b.timestamp_ms - a.timestamp_ms || b.id - a.id);
+      state = {
+        depthState: nextDepth ? { symbol, depth: nextDepth } : null,
+        tradesState: { symbol, trades: combined.slice(0, 30) },
+      };
+      emit();
+    },
     setDepth: (symbol, depth) => {
+      const existingDepth = state.depthState?.symbol === symbol ? state.depthState.depth : null;
+      if (
+        existingDepth &&
+        existingDepth.updated_at_ms > 0 &&
+        depth.updated_at_ms > 0 &&
+        existingDepth.updated_at_ms > depth.updated_at_ms
+      ) {
+        return;
+      }
       state = {
         ...state,
         depthState: { symbol, depth },
@@ -424,6 +462,72 @@ function splitBarsToClosedAndTail(bars: KlineBar[]): {
   return {
     closedBars: bars.slice(0, -1),
     tailBar: bars[bars.length - 1],
+  };
+}
+
+function mergeKlineSeries(baseBars: KlineBar[], extraBars: KlineBar[]): KlineBar[] {
+  if (extraBars.length === 0) return baseBars;
+  if (baseBars.length === 0) return extraBars;
+  const byOpen = new Map<number, KlineBar>();
+  for (const bar of baseBars) {
+    byOpen.set(bar.open_time_ms, bar);
+  }
+  const baseLastOpen = baseBars[baseBars.length - 1]?.open_time_ms ?? 0;
+  for (const bar of extraBars) {
+    if (bar.open_time_ms >= baseLastOpen) {
+      byOpen.set(bar.open_time_ms, bar);
+    }
+  }
+  return Array.from(byOpen.values()).sort((a, b) => a.open_time_ms - b.open_time_ms).slice(-200);
+}
+
+function mergeSnapshotKlinesWithLive(
+  prev: {
+    symbol: string;
+    interval: FuturesInterval;
+    closedBars: KlineBar[];
+    tailBar: KlineBar | null;
+  },
+  incomingBars: KlineBar[],
+  symNorm: string,
+  tf: FuturesInterval,
+  reqStartedAtMs: number,
+  lastWsKlineAtMs: number,
+): {
+  symbol: string;
+  interval: FuturesInterval;
+  closedBars: KlineBar[];
+  tailBar: KlineBar | null;
+} {
+  if (incomingBars.length === 0) {
+    return prev.symbol === symNorm && prev.interval === tf ? prev : { symbol: symNorm, interval: tf, closedBars: [], tailBar: null };
+  }
+  if (prev.symbol !== symNorm || prev.interval !== tf || !prev.tailBar) {
+    return {
+      symbol: symNorm,
+      interval: tf,
+      ...splitBarsToClosedAndTail(incomingBars),
+    };
+  }
+  const prevAll = [...prev.closedBars, prev.tailBar];
+  const snapLastOpen = incomingBars[incomingBars.length - 1].open_time_ms;
+  const wsUpdatedDuringFetch = lastWsKlineAtMs >= reqStartedAtMs;
+  const byOpen = new Map<number, KlineBar>();
+  for (const b of incomingBars) {
+    byOpen.set(b.open_time_ms, b);
+  }
+  for (const b of prevAll) {
+    if (b.open_time_ms > snapLastOpen || (wsUpdatedDuringFetch && b.open_time_ms === snapLastOpen)) {
+      byOpen.set(b.open_time_ms, b);
+    }
+  }
+  const merged = Array.from(byOpen.values())
+    .sort((a, b) => a.open_time_ms - b.open_time_ms)
+    .slice(-200);
+  return {
+    symbol: symNorm,
+    interval: tf,
+    ...splitBarsToClosedAndTail(merged),
   };
 }
 
@@ -1117,34 +1221,36 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           </button>
         </div>
 
+        {(streamStale || wsReconnecting) && (
+          <div
+            role="status"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 6,
+              padding: '4px 6px',
+              marginBottom: 6,
+              borderRadius: 4,
+              background: 'rgba(252, 213, 53, 0.08)',
+              border: '1px solid rgba(252, 213, 53, 0.35)',
+            }}
+          >
+            <span style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)' }}>
+              行情已暂停/重连中
+            </span>
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => onRefreshMarket?.()}
+            >
+              重拉行情
+            </button>
+          </div>
+        )}
+
         {midTab === 'anomaly' ? (
           <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {(streamStale || wsReconnecting) && (
-              <div
-                role="status"
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '4px 6px',
-                  borderRadius: 4,
-                  background: 'rgba(252, 213, 53, 0.08)',
-                  border: '1px solid rgba(252, 213, 53, 0.35)',
-                }}
-              >
-                <span style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)' }}>
-                  行情已暂停/重连中
-                </span>
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={() => onRefreshMarket?.()}
-                >
-                  重拉行情
-                </button>
-              </div>
-            )}
             {topAnomalies.map(({ item, bullish, timeText, targetSym }, idx) => (
               <button
                 key={item.id}
@@ -2427,6 +2533,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [streamStale, setStreamStale] = useState(false);
   const streamStaleRef = useRef(false);
   streamStaleRef.current = streamStale;
+  const lastWsReportedFrameAtMsRef = useRef(0);
+  const lastWsKlineAtMsRef = useRef(0);
+  const pendingInitialWsBarsRef = useRef<Map<string, KlineBar[]>>(new Map());
+  const [liveMarkNowMs, setLiveMarkNowMs] = useState(() => Date.now());
   const lastMarketFrameAtRef = useRef<number>(0);
 
   // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
@@ -2708,6 +2818,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
     const reqEpoch = cacheEpochRef.current;
+    const reqStartedAtMs = Date.now();
     const cacheKey = `${symNorm}:${tf}`;
     const cached = !force ? getCachedMarket?.(cacheKey) : undefined;
     const hasExistingMarket = Boolean(
@@ -2746,7 +2857,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (Date.now() - cached.updatedAtMs < MARKET_CACHE_TTL_MS) {
         return;
       }
-    } else if (!hasExistingMarket) {
+    } else if (force || !hasExistingMarket) {
       setLoadingChart(true);
       setChartErrorState(null);
     }
@@ -2755,7 +2866,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
       if (seq !== marketReqSeq.current || reqEpoch !== cacheEpochRef.current) return;
       const cleanKlines = sanitizeKlineBars(snap.klines);
-      const cleanSnap: FuturesMarketSnapshot = { ...snap, klines: cleanKlines };
+      const bufferedBars = pendingInitialWsBarsRef.current.get(cacheKey) ?? [];
+      pendingInitialWsBarsRef.current.delete(cacheKey);
+      const mergedFromBuffer = mergeKlineSeries(cleanKlines, bufferedBars);
+      const cleanSnap: FuturesMarketSnapshot = { ...snap, klines: mergedFromBuffer };
       const now = Date.now();
       lastMarketFrameAtRef.current = now;
       if (streamStaleRef.current) setStreamStale(false);
@@ -2768,12 +2882,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       latestMarketRef.current.fetchedAtMs = now;
       setChartErrorState(null);
       setMarketSnapState({ symbol: symNorm, interval: tf, snap: cleanSnap });
-      setKlineState({
-        symbol: symNorm,
-        interval: tf,
-        ...splitBarsToClosedAndTail(cleanKlines),
-      });
-      bookStore.setBook(
+      setKlineState((prev) =>
+        mergeSnapshotKlinesWithLive(
+          prev,
+          mergedFromBuffer,
+          symNorm,
+          tf,
+          reqStartedAtMs,
+          lastWsKlineAtMsRef.current,
+        ),
+      );
+      bookStore.mergeSnapshot(
         symNorm,
         cleanSnap.depth ?? null,
         Array.isArray(cleanSnap.recent_trades) ? cleanSnap.recent_trades : EMPTY_TRADES,
@@ -2834,15 +2953,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     }
 
     let lastDerivSyncMs = cachedDeriv?.updatedAtMs ?? 0;
-    let derivInFlight = false;
+    let activeDerivPollSeq = 0;
 
-    const fetchDerivatives = () => {
-      if (derivInFlight) return;
-      derivInFlight = true;
-      const reqStartedAtMs = Date.now();
+    const fetchDerivatives = (force = false) => {
+      if (activeDerivPollSeq !== 0 && !force) return;
       const pollSeq = ++derivPollSeqRef.current;
+      activeDerivPollSeq = pollSeq;
+      const reqStartedAtMs = Date.now();
       void bridge
-        .getDerivativesOverview(effectSym, '5m')
+        .getDerivativesOverview(effectSym, '5m', force)
         .then((ov) => {
           if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
           const now = Date.now();
@@ -2869,10 +2988,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         })
         .finally(() => {
-          derivInFlight = false;
+          if (activeDerivPollSeq === pollSeq) {
+            activeDerivPollSeq = 0;
+          }
         });
     };
-    retryDerivativesRef.current = fetchDerivatives;
+    retryDerivativesRef.current = () => fetchDerivatives(true);
 
     if (!cachedDeriv || Date.now() - cachedDeriv.updatedAtMs >= DERIVATIVES_CACHE_TTL_MS) {
       fetchDerivatives();
@@ -2935,12 +3056,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (!active || seq !== derivReqSeq.current) return;
         if (mp.symbol.toUpperCase() !== effectSym) return;
         if (!Number.isFinite(mp.mark_price) || mp.mark_price <= 0) return;
-        lastMarketFrameAtRef.current = Date.now();
+        const now = Date.now();
+        lastMarketFrameAtRef.current = now;
+        setLiveMarkNowMs(now);
         if (streamStaleRef.current) setStreamStale(false);
         setLiveMarkState({
           symbol: effectSym,
           data: mp,
-          receivedAtMs: Date.now(),
+          receivedAtMs: now,
         });
       })
       .then((fn) => {
@@ -3114,12 +3237,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let unlistenBackfill: (() => void) | undefined;
 
     lastMarketFrameAtRef.current = Date.now();
+    lastWsReportedFrameAtMsRef.current = 0;
+    lastWsKlineAtMsRef.current = 0;
+    let backfillBaselineAtMs = Date.now();
+    let lastSeenConnectedAtMs: number | null = null;
     setStreamStale(false);
     setWsReconnecting(false);
     const staleTimerId = window.setInterval(() => {
       if (!mounted) return;
+      const now = Date.now();
+      setLiveMarkNowMs(now);
       const last = lastMarketFrameAtRef.current;
-      const nextStale = last > 0 && Date.now() - last > 15_000;
+      const nextStale = last > 0 && now - last > 15_000;
       setStreamStale((prev) => (prev === nextStale ? prev : nextStale));
     }, 3_000);
 
@@ -3191,10 +3320,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ...upd.bar,
           volume: Number.isFinite(upd.bar.volume) && upd.bar.volume >= 0 ? upd.bar.volume : 0,
         };
-        lastMarketFrameAtRef.current = Date.now();
+        lastWsKlineAtMsRef.current = Date.now();
+        lastMarketFrameAtRef.current = lastWsKlineAtMsRef.current;
         if (streamStaleRef.current) setStreamStale(false);
         setKlineState((prev) => {
           if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
+            const cacheKey = `${activeSymbolNorm}:${interval}`;
+            const curSnap = latestMarketRef.current.snap;
+            if (!curSnap || curSnap.symbol !== activeSymbolNorm) {
+              const existingBuf = pendingInitialWsBarsRef.current.get(cacheKey) ?? [];
+              const nextBuf = [...existingBuf.filter((b) => b.open_time_ms !== safeBar.open_time_ms), safeBar].slice(-10);
+              pendingInitialWsBarsRef.current.set(cacheKey, nextBuf);
+              return prev;
+            }
             return { symbol: activeSymbolNorm, interval, closedBars: [], tailBar: safeBar };
           }
           const last = prev.tailBar;
@@ -3284,8 +3422,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       .getFuturesWsStatus?.()
       ?.then((st) => {
         if (mounted && st && st.symbol.toUpperCase() === activeSymbolNorm) {
-          const nextReconnecting = Boolean(st.reconnecting);
+          const nextReconnecting = Boolean(st.reconnecting || !st.connected);
           setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
+          if (st.connected && typeof st.connected_at_ms === 'number' && st.connected_at_ms > 0) {
+            lastSeenConnectedAtMs = st.connected_at_ms;
+            backfillBaselineAtMs = Math.min(backfillBaselineAtMs, st.connected_at_ms);
+          }
+          if (typeof st.last_frame_at_ms === 'number' && st.last_frame_at_ms > 0) {
+            lastWsReportedFrameAtMsRef.current = Math.max(
+              lastWsReportedFrameAtMsRef.current,
+              st.last_frame_at_ms,
+            );
+            if (Date.now() - st.last_frame_at_ms > 15_000) {
+              setStreamStale(true);
+            }
+          }
         }
       })
       ?.catch((err) => {
@@ -3295,11 +3446,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     void bridge
       .onFuturesWsStatus?.((st) => {
         if (!mounted || st.symbol.toUpperCase() !== activeSymbolNorm) return;
-        const nextReconnecting = Boolean(st.reconnecting);
+        const nextReconnecting = Boolean(st.reconnecting || !st.connected);
         setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
-        if (st.connected && st.last_frame_at_ms) {
-          lastMarketFrameAtRef.current = Date.now();
-          setStreamStale((prev) => (prev ? false : prev));
+        if (
+          st.connected &&
+          typeof st.connected_at_ms === 'number' &&
+          st.connected_at_ms > 0 &&
+          st.connected_at_ms !== lastSeenConnectedAtMs
+        ) {
+          lastSeenConnectedAtMs = st.connected_at_ms;
+          backfillBaselineAtMs = st.connected_at_ms;
+        }
+        if (typeof st.last_frame_at_ms === 'number' && st.last_frame_at_ms > 0) {
+          const advanced = st.last_frame_at_ms > lastWsReportedFrameAtMsRef.current;
+          if (advanced) {
+            lastWsReportedFrameAtMsRef.current = st.last_frame_at_ms;
+          }
+          const isRecent = Date.now() - st.last_frame_at_ms <= 15_000;
+          if (st.connected && advanced && isRecent) {
+            lastMarketFrameAtRef.current = Date.now();
+            setStreamStale((prev) => (prev ? false : prev));
+          } else if (!isRecent) {
+            setStreamStale(true);
+          }
         }
       })
       ?.then((fn) => {
@@ -3332,17 +3501,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         );
         latestMarketRef.current.fetchedAtMs = now;
         const cleanKlines = sanitizeKlineBars(snap.klines);
-        const cleanSnap = cleanKlines === snap.klines ? snap : { ...snap, klines: cleanKlines };
+        const bufferedBars = pendingInitialWsBarsRef.current.get(cacheKey) ?? [];
+        pendingInitialWsBarsRef.current.delete(cacheKey);
+        const mergedKlines = mergeKlineSeries(cleanKlines, bufferedBars);
+        const cleanSnap = mergedKlines === snap.klines ? snap : { ...snap, klines: mergedKlines };
         setLoadingChart(false);
         setChartErrorState(null);
         if (streamStaleRef.current) setStreamStale(false);
         setMarketSnapState({ symbol: activeSymbolNorm, interval, snap: cleanSnap });
-        setKlineState({
-          symbol: activeSymbolNorm,
-          interval,
-          ...splitBarsToClosedAndTail(cleanKlines),
-        });
-        bookStore.setBook(
+        setKlineState((prev) =>
+          mergeSnapshotKlinesWithLive(
+            prev,
+            mergedKlines,
+            activeSymbolNorm,
+            interval,
+            backfillBaselineAtMs,
+            lastWsKlineAtMsRef.current,
+          ),
+        );
+        bookStore.mergeSnapshot(
           activeSymbolNorm,
           cleanSnap.depth ?? null,
           Array.isArray(cleanSnap.recent_trades) ? cleanSnap.recent_trades : EMPTY_TRADES,
@@ -3389,14 +3566,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const liveMark =
     liveMarkState && liveMarkState.symbol === activeSymbolNorm ? liveMarkState : null;
-  const derivativesUpdatedAtLocalMs =
-    derivativesState && derivativesState.symbol === activeSymbolNorm
-      ? derivativesState.updatedAtLocalMs
-      : 0;
   const useLiveMark =
     liveMark !== null &&
     liveMark.data.mark_price > 0 &&
-    derivativesUpdatedAtLocalMs - liveMark.receivedAtMs <= LIVE_MARK_STALE_MS;
+    liveMarkNowMs - liveMark.receivedAtMs <= LIVE_MARK_STALE_MS;
   const activeMarkPrice = useLiveMark
     ? liveMark.data.mark_price
     : (derivatives?.mark_price ?? null);

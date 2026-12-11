@@ -20,6 +20,12 @@ function canonicalSquareQueryKey(query: SquareFeedQuery): string {
   ]);
 }
 
+const coalescerInvalidators = new WeakMap<object, () => void>();
+
+export function invalidateCoalescedBridge(bridge: BcmBridge): void {
+  coalescerInvalidators.get(bridge)?.();
+}
+
 /**
  * Wraps a BcmBridge with in-flight request coalescing for idempotent read RPCs
  * (`getDerivativesOverview`, `queryCopyLobby`, `querySquareFeed`), preserving
@@ -30,6 +36,14 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
   const inflightLobby = new Map<string, ReturnType<BcmBridge['queryCopyLobby']>>();
   const inflightSquare = new Map<string, ReturnType<BcmBridge['querySquareFeed']>>();
   let inflightSecretStatus: ReturnType<BcmBridge['getSecretStatus']> | null = null;
+  let networkEpoch = 0;
+
+  const invalidateAll = () => {
+    networkEpoch += 1;
+    inflightDerivatives.clear();
+    inflightLobby.clear();
+    inflightSquare.clear();
+  };
 
   const getSecretStatus: BcmBridge['getSecretStatus'] = () => {
     if (inflightSecretStatus) return inflightSecretStatus;
@@ -42,17 +56,30 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     return pending;
   };
 
-  const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period) => {
-    const normPeriod = period ?? '5m';
-    const key = `${symbol.trim().toUpperCase()}:${normPeriod}`;
-    const existing = inflightDerivatives.get(key);
-    if (existing) return existing;
-    const rawCall =
+  const saveSettings: BcmBridge['saveSettings'] = async (settings) => {
+    invalidateAll();
+    try {
+      await bridge.saveSettings(settings);
+    } finally {
+      invalidateAll();
+    }
+  };
+
+  const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period, force) => {
+    const callRaw = () =>
       period === undefined
         ? bridge.getDerivativesOverview(symbol)
         : bridge.getDerivativesOverview(symbol, period);
-    const pending = Promise.resolve(rawCall).finally(() => {
-      if (inflightDerivatives.get(key) === pending) {
+    if (force) {
+      return callRaw();
+    }
+    const normPeriod = period ?? '5m';
+    const callEpoch = networkEpoch;
+    const key = `${symbol.trim().toUpperCase()}:${normPeriod}`;
+    const existing = inflightDerivatives.get(key);
+    if (existing) return existing;
+    const pending = Promise.resolve(callRaw()).finally(() => {
+      if (callEpoch === networkEpoch && inflightDerivatives.get(key) === pending) {
         inflightDerivatives.delete(key);
       }
     });
@@ -64,13 +91,14 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     if (force) {
       return bridge.queryCopyLobby(query, force);
     }
+    const callEpoch = networkEpoch;
     const key = canonicalLobbyQueryKey(query);
     const existing = inflightLobby.get(key);
     if (existing) return existing;
     const rawCall =
       force === undefined ? bridge.queryCopyLobby(query) : bridge.queryCopyLobby(query, force);
     const pending = Promise.resolve(rawCall).finally(() => {
-      if (inflightLobby.get(key) === pending) {
+      if (callEpoch === networkEpoch && inflightLobby.get(key) === pending) {
         inflightLobby.delete(key);
       }
     });
@@ -82,13 +110,14 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     if (force) {
       return bridge.querySquareFeed(query, force);
     }
+    const callEpoch = networkEpoch;
     const key = canonicalSquareQueryKey(query);
     const existing = inflightSquare.get(key);
     if (existing) return existing;
     const rawCall =
       force === undefined ? bridge.querySquareFeed(query) : bridge.querySquareFeed(query, force);
     const pending = Promise.resolve(rawCall).finally(() => {
-      if (inflightSquare.get(key) === pending) {
+      if (callEpoch === networkEpoch && inflightSquare.get(key) === pending) {
         inflightSquare.delete(key);
       }
     });
@@ -96,14 +125,17 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     return pending;
   };
 
-  return new Proxy(bridge, {
+  const wrapped = new Proxy(bridge, {
     get(target, prop, receiver) {
       if (prop === 'getDerivativesOverview') return getDerivativesOverview;
       if (prop === 'queryCopyLobby') return queryCopyLobby;
       if (prop === 'querySquareFeed') return querySquareFeed;
       if (prop === 'getSecretStatus') return getSecretStatus;
+      if (prop === 'saveSettings') return saveSettings;
       const val = Reflect.get(target, prop, receiver);
       return typeof val === 'function' ? val.bind(target) : val;
     },
   });
+  coalescerInvalidators.set(wrapped, invalidateAll);
+  return wrapped;
 }
