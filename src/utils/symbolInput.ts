@@ -1,4 +1,5 @@
 export const FUTURES_SYMBOL_PATTERN = /^[A-Z0-9]{4,20}$/;
+export const FUTURES_SYMBOL_INPUT_MAX_LEN = 32;
 
 const COIN_M_SYMBOL_RE = /^([A-Z0-9]+)USD_(?:PERP|\d{6})$/;
 const USDM_DELIVERY_SYMBOL_RE = /^([A-Z0-9]+(?:USDT|USDC))_(?:PERP|\d{6})$/;

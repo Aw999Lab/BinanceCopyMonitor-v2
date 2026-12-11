@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AcademyView } from './AcademyView';
+import { AcademyView, ACADEMY_SEARCH_INPUT_MAX_LEN, filterAcademyLessons } from './AcademyView';
 
 describe('AcademyView scroll and syllabus positioning (#154)', () => {
   const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
@@ -427,5 +427,30 @@ describe('AcademyView context persistence and reader scroll restoration (#352)',
 
     await user.keyboard('/');
     expect(searchInput).toHaveFocus();
+  }, 15000);
+
+  it('bounds offline search input with maxLength=120 and truncates oversized search queries (#535)', () => {
+    const oversizedWithMatchTail = `${'x'.repeat(200)}强平`;
+    expect(filterAcademyLessons('all', oversizedWithMatchTail)).toHaveLength(0);
+    expect(filterAcademyLessons('all', '强平').length).toBeGreaterThan(0);
+
+    render(
+      <AcademyView
+        onNavigateTarget={vi.fn()}
+        initialContext={{ searchQuery: oversizedWithMatchTail }}
+      />,
+    );
+
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement;
+    expect(searchInput.maxLength).toBe(ACADEMY_SEARCH_INPUT_MAX_LEN);
+    expect(searchInput.value.length).toBe(ACADEMY_SEARCH_INPUT_MAX_LEN);
+    expect(screen.getByText(/未找到匹配课程/)).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: `强平${'y'.repeat(500)}` } });
+    expect(searchInput.value).toBe(`强平${'y'.repeat(ACADEMY_SEARCH_INPUT_MAX_LEN - 2)}`);
+    expect(searchInput.value.length).toBe(ACADEMY_SEARCH_INPUT_MAX_LEN);
+
+    fireEvent.change(searchInput, { target: { value: '强平' } });
+    expect(screen.queryByText(/未找到匹配课程/)).not.toBeInTheDocument();
   }, 15000);
 });

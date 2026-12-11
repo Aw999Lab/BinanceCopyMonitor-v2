@@ -106,6 +106,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
+  FUTURES_SYMBOL_INPUT_MAX_LEN,
   mapSymbolToUsdmChart,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
@@ -6105,9 +6106,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   title="支持简称如 SUI / BTC；快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦；1-6 切周期，Home/End 最旧/最新，0 重置，←/→ 平移或步进十字准星，+/- 缩放，C 准星，M 均线，[/] 轮换合约"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
+                  maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
                   value={customSymInput}
                   onChange={(e) => {
-                    const nextVal = e.target.value;
+                    const nextVal = e.target.value.slice(0, FUTURES_SYMBOL_INPUT_MAX_LEN);
                     const inputType = (e.nativeEvent as { inputType?: string } | null)?.inputType;
                     const normalizedUpper = nextVal.trim().toUpperCase();
                     if (

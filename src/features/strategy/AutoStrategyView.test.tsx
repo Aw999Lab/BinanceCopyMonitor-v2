@@ -693,4 +693,67 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     expect(partialAlert).toHaveTextContent(/AI 密钥已加密保存，但策略配置保存失败/);
     expect(aiKeyInput.value).toBe('');
   }, 15000);
+
+  it('clamps comma-separated positive out-of-range risk and reset capital values on blur while rejecting negative/zero, and bounds backtest symbol input (#535)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const riskLossInput = (await screen.findByLabelText(/单笔最大止损风险/)) as HTMLInputElement;
+    const maxLevInput = screen.getByLabelText(/最大杠杆上限/) as HTMLInputElement;
+    const drawdownInput = screen.getByLabelText(/日内回撤熔断线/) as HTMLInputElement;
+    const maxPosInput = screen.getByLabelText(/最大同时持仓数/) as HTMLInputElement;
+    const resetCapInput = screen.getByLabelText('重置模拟盘本金') as HTMLInputElement;
+    const btSymbolInput = screen.getByLabelText('回测合约标的') as HTMLInputElement;
+
+    // 1) Comma-separated out-of-range positive values clamp identically to plain/scientific out-of-range values
+    fireEvent.change(riskLossInput, { target: { value: '20,000,000' } });
+    fireEvent.blur(riskLossInput);
+    expect(riskLossInput.value).toBe('5');
+
+    fireEvent.change(maxLevInput, { target: { value: '20,000,000' } });
+    fireEvent.blur(maxLevInput);
+    expect(maxLevInput.value).toBe('20');
+
+    fireEvent.change(drawdownInput, { target: { value: '+20,000,000' } });
+    fireEvent.blur(drawdownInput);
+    expect(drawdownInput.value).toBe('25');
+
+    fireEvent.change(maxPosInput, { target: { value: '20,000,000' } });
+    fireEvent.blur(maxPosInput);
+    expect(maxPosInput.value).toBe('5');
+
+    fireEvent.change(resetCapInput, { target: { value: '20,000,000' } });
+    fireEvent.blur(resetCapInput);
+    expect(resetCapInput.value).toBe('10000000');
+
+    // 2) Negative comma-separated and zero values still reject and revert to previous valid value
+    fireEvent.change(riskLossInput, { target: { value: '-20,000,000' } });
+    fireEvent.blur(riskLossInput);
+    expect(riskLossInput.value).toBe('5');
+
+    fireEvent.change(resetCapInput, { target: { value: '0,000' } });
+    fireEvent.blur(resetCapInput);
+    expect(resetCapInput.value).toBe(String(baseState.config.risk.initial_capital_usdt));
+
+    // 2.5) In-range comma-separated value normalizes cleanly and positive below-min clamps to spec.min
+    fireEvent.change(resetCapInput, { target: { value: '1,500' } });
+    fireEvent.blur(resetCapInput);
+    expect(resetCapInput.value).toBe('1500');
+
+    fireEvent.change(riskLossInput, { target: { value: '0.1' } });
+    fireEvent.blur(riskLossInput);
+    expect(riskLossInput.value).toBe('0.25');
+
+    // 3) Backtest symbol input enforces maxLength=32 and truncates pasted oversized strings
+    expect(btSymbolInput.maxLength).toBe(32);
+    fireEvent.change(btSymbolInput, { target: { value: `btc${'x'.repeat(200)}` } });
+    expect(btSymbolInput.value).toBe(`BTC${'X'.repeat(29)}`);
+    expect(btSymbolInput.value.length).toBe(32);
+  }, 15000);
 });

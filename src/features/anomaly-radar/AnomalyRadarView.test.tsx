@@ -1278,4 +1278,22 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     });
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
+
+  it('bounds custom symbol and price-alert symbol inputs with maxLength=32 (#535)', async () => {
+    const user = userEvent.setup();
+    renderRadar(makeOverview());
+
+    const customSymInput = (await screen.findByLabelText('自定义合约代码')) as HTMLInputElement;
+    expect(customSymInput.maxLength).toBe(32);
+    fireEvent.change(customSymInput, { target: { value: `xrp${'z'.repeat(200)}` } });
+    expect(customSymInput.value).toBe(`xrp${'z'.repeat(29)}`);
+    expect(customSymInput.value.length).toBe(32);
+
+    await user.click(screen.getByRole('tab', { name: /电话预警与异动阈值/ }));
+    const alertSymInput = screen.getByLabelText('预警合约代码') as HTMLInputElement;
+    expect(alertSymInput.maxLength).toBe(32);
+    fireEvent.change(alertSymInput, { target: { value: `sol${'a'.repeat(200)}` } });
+    expect(alertSymInput.value).toBe(`SOL${'A'.repeat(29)}`);
+    expect(alertSymInput.value.length).toBe(32);
+  }, 15000);
 });

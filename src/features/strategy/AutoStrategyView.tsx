@@ -20,6 +20,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
+  FUTURES_SYMBOL_INPUT_MAX_LEN,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 import { validateAiEndpointUrl, validateSecretInput } from '../../utils/url';
@@ -171,7 +172,7 @@ const CAPITAL_BOUND_SPEC: NumericBoundSpec = {
 
 type BoundedParseResult =
   | { ok: true; value: number }
-  | { ok: false; reason: 'empty' | 'nonfinite' | 'range'; clampedValue?: number };
+  | { ok: false; reason: 'empty' | 'nonfinite' | 'range'; clampedValue?: number; isPositive?: boolean };
 
 function parseBoundedNumber(raw: string, spec: NumericBoundSpec): BoundedParseResult {
   const trimmed = stripThousandCommas(raw);
@@ -184,6 +185,7 @@ function parseBoundedNumber(raw: string, spec: NumericBoundSpec): BoundedParseRe
       ok: false,
       reason: 'range',
       clampedValue: Math.min(spec.max, Math.max(spec.min, normalized)),
+      isPositive: parsed > 0,
     };
   }
   return { ok: true, value: normalized };
@@ -678,7 +680,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
       return;
     }
-    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && Number(riskDrafts[field]) > 0) {
+    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && parsed.isPositive) {
       const clamped = parsed.clampedValue;
       setDraftConfig({
         ...draftConfig,
@@ -704,7 +706,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setResetCapitalInput(String(parsed.value));
       return;
     }
-    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && Number(resetCapitalInput) > 0) {
+    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && parsed.isPositive) {
       setResetCapitalInput(String(parsed.clampedValue));
       setErrorMessage(
         `${CAPITAL_BOUND_SPEC.label}超出允许范围 (10–10,000,000 USDT)，已自动同步为 ${formatNum(parsed.clampedValue)} USDT`,
@@ -1302,9 +1304,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               aria-label="回测合约标的"
               list="as-bt-symbol-options"
               type="text"
+              maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
               placeholder="如 BTCUSDT / SOLUSDT"
               value={btSymbol}
-              onChange={(e) => setBtSymbol(e.target.value.toUpperCase())}
+              onChange={(e) => setBtSymbol(e.target.value.slice(0, FUTURES_SYMBOL_INPUT_MAX_LEN).toUpperCase())}
               style={{
                 width: 132,
                 background: 'var(--color-Input)',

@@ -33,6 +33,7 @@ interface AcademyViewProps {
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
 const ACADEMY_STORAGE_VERSION = 1;
+export const ACADEMY_SEARCH_INPUT_MAX_LEN = 120;
 
 export function getAcademyStorageKey(profile?: string | null): string {
   return getProfileScopedStorageKey(STORAGE_KEY, profile);
@@ -91,11 +92,11 @@ function sanitizeCompletedIds(rawList: unknown[]): string[] {
   return valid;
 }
 
-function filterAcademyLessons(
+export function filterAcademyLessons(
   track: 'all' | AcademyTrack,
   query: string,
 ): AcademyLesson[] {
-  const q = query.trim().toLowerCase();
+  const q = query.trim().slice(0, ACADEMY_SEARCH_INPUT_MAX_LEN).toLowerCase();
   return ACADEMY_LESSONS.filter((lesson) => {
     if (track !== 'all' && lesson.track !== track) return false;
     if (!q) return true;
@@ -192,7 +193,9 @@ export const AcademyView = memo(function AcademyView({
     sanitizeTrackFilter(initialContext?.trackFilter),
   );
   const [searchQuery, setSearchQuery] = useState(() =>
-    typeof initialContext?.searchQuery === 'string' ? initialContext.searchQuery : '',
+    typeof initialContext?.searchQuery === 'string'
+      ? initialContext.searchQuery.slice(0, ACADEMY_SEARCH_INPUT_MAX_LEN)
+      : '',
   );
   const [selectedId, setSelectedId] = useState<string>(() =>
     sanitizeSelectedId(initialContext?.selectedId),
@@ -575,8 +578,9 @@ export const AcademyView = memo(function AcademyView({
             aria-keyshortcuts="/ Control+k Meta+k"
             title="快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦"
             placeholder="搜索课程关键词（如 强平 / 马丁 / OI）"
+            maxLength={ACADEMY_SEARCH_INPUT_MAX_LEN}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => setSearchQuery(e.target.value.slice(0, ACADEMY_SEARCH_INPUT_MAX_LEN))}
             onKeyDown={(e) =>
               handleSearchInputKeyDown(e, {
                 hasValue: Boolean(searchQuery),

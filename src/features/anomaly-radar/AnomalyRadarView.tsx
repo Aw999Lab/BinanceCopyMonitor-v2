@@ -55,6 +55,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
+  FUTURES_SYMBOL_INPUT_MAX_LEN,
   mapSymbolToUsdmChart,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
@@ -1698,11 +1699,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 aria-keyshortcuts="/ Control+k Meta+k"
                 title="快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦"
                 placeholder="合约如 XRPUSDT"
+                maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
                 value={customSymbol}
                 onMouseDown={() => dismissHelpTips()}
                 onFocus={() => dismissHelpTips()}
                 onChange={(e) => {
-                  setCustomSymbol(e.target.value);
+                  setCustomSymbol(e.target.value.slice(0, FUTURES_SYMBOL_INPUT_MAX_LEN));
                   if (symbolInputError) setSymbolInputError(null);
                 }}
                 onKeyDown={(e) =>
@@ -2683,8 +2685,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <div className="bn-field num" style={{ height: 36 }}>
                   <input
                     aria-label="预警合约代码"
+                    maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
                     value={ruleSym}
-                    onChange={(e) => setRuleSym(e.target.value.toUpperCase())}
+                    onChange={(e) => setRuleSym(e.target.value.slice(0, FUTURES_SYMBOL_INPUT_MAX_LEN).toUpperCase())}
                     placeholder="BTCUSDT"
                   />
                 </div>

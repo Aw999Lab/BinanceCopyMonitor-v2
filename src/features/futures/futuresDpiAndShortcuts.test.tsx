@@ -815,6 +815,12 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       expect(searchInput.value).toBe('');
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(searchInput).not.toHaveFocus();
+
+      // Symbol search input enforces maxLength=32 and truncates oversized pasted text (#535)
+      expect(searchInput.maxLength).toBe(32);
+      fireEvent.change(searchInput, { target: { value: `BTC${'X'.repeat(200)}` } });
+      expect(searchInput.value).toBe(`BTC${'X'.repeat(29)}`);
+      expect(searchInput.value.length).toBe(32);
     } finally {
       getContextSpy.mockRestore();
     }
