@@ -1189,7 +1189,10 @@ impl AppCoreState {
                     serde_json::from_str::<MemeSniperConfig>(&cfg_json).map(MemeSniperConfig::sanitize);
                 let port_res = serde_json::from_str::<MemeSniperPortfolio>(&port_json);
                 match (cfg_res, port_res) {
-                    (Ok(c), Ok(p)) if MemeSniperPortfolio::is_sane(&p) => (c, p, false, None),
+                    (Ok(c), Ok(mut p)) if MemeSniperPortfolio::is_sane(&p) => {
+                        p.sanitize_persisted_urls();
+                        (c, p, false, None)
+                    }
                     (cfg_r, port_r) => {
                         let reason = match (&cfg_r, &port_r) {
                             (Err(e), _) => format!("金狗配置 JSON 损坏: {e}"),
@@ -7467,37 +7470,7 @@ pub async fn paper_snipe_golden_dog(
     )
 }
 
-pub(crate) fn validate_allowed_external_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let parsed = tauri::Url::parse(trimmed).map_err(|_| "外部链接格式无效".to_string())?;
-    if parsed.scheme() != "https" {
-        return Err("仅允许打开 https:// 安全外部链接".into());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("禁止打开携带账号凭据的外部链接".into());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "外部链接缺少域名".to_string())?
-        .to_ascii_lowercase();
-    const ALLOWED_DOMAINS: &[&str] = &[
-        "dexscreener.com",
-        "rugcheck.xyz",
-        "gopluslabs.io",
-        "gmgn.ai",
-        "birdeye.so",
-        "binance.com",
-        "binance.info",
-        "github.com",
-    ];
-    let allowed = ALLOWED_DOMAINS
-        .iter()
-        .any(|d| host == *d || host.ends_with(&format!(".{d}")));
-    if !allowed {
-        return Err(format!("外部域名不在安全白名单中: {host}"));
-    }
-    Ok(parsed.to_string())
-}
+pub(crate) use bcm_core::validate_allowed_external_url;
 
 #[tauri::command]
 pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
@@ -12770,5 +12743,149 @@ mod tests {
             !recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=401")),
             "preset switch must preserve STOP_MARKET (401)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_retry_open_persistent_db_sanitizes_watched_avatar_and_meme_dex_url() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("reconnect_sanitize.sqlite3");
+        {
+            let seed_state = AppCoreState::open_at(&db_path).expect("seed db");
+            seed_state
+                .upsert_watched_trader_sync(&WatchedTraderRecord {
+                    portfolio_id: "trusted_trader".into(),
+                    nickname: "Trusted".into(),
+                    avatar_url: Some("https://public.bnbstatic.com/avatar/ok.png".into()),
+                    tier: bcm_core::WatchTier::StandardSilent,
+                    alerts_enabled: false,
+                    phone_call_enabled: false,
+                    added_at_ms: 1_000,
+                })
+                .expect("upsert trusted");
+
+            let seeded_port = serde_json::json!({
+                "initial_capital_usdt": 500.0,
+                "cash_usdt": 400.0,
+                "equity_usdt": 500.0,
+                "realized_pnl_usdt": 0.0,
+                "open_positions": [
+                    {
+                        "id": "pos-evil",
+                        "chain": "solana",
+                        "token_address": "So1Evil111111111111111111111111111111111111",
+                        "symbol": "EVIL",
+                        "name": "Evil",
+                        "entry_price_usd": 1.0,
+                        "current_price_usd": 1.0,
+                        "qty": 50.0,
+                        "cost_usdt": 50.0,
+                        "realized_usdt": 0.0,
+                        "doubled_principal_out": false,
+                        "stop_loss_price_usd": 0.65,
+                        "buy_tax_pct": 0.0,
+                        "sell_tax_pct": 0.0,
+                        "unrealized_pnl_usdt": 0.0,
+                        "unrealized_pnl_pct": 0.0,
+                        "dex_url": "https://evil.example.com/phish",
+                        "opened_at_ms": 1000
+                    },
+                    {
+                        "id": "pos-ok",
+                        "chain": "solana",
+                        "token_address": "So1Good111111111111111111111111111111111111",
+                        "symbol": "GOOD",
+                        "name": "Good",
+                        "entry_price_usd": 1.0,
+                        "current_price_usd": 1.0,
+                        "qty": 50.0,
+                        "cost_usdt": 50.0,
+                        "realized_usdt": 0.0,
+                        "doubled_principal_out": false,
+                        "stop_loss_price_usd": 0.65,
+                        "buy_tax_pct": 0.0,
+                        "sell_tax_pct": 0.0,
+                        "unrealized_pnl_usdt": 0.0,
+                        "unrealized_pnl_pct": 0.0,
+                        "dex_url": "https://dexscreener.com/solana/pair1",
+                        "opened_at_ms": 2000
+                    }
+                ],
+                "closed_trades": []
+            });
+            seed_state
+                .active_storage()
+                .save_meme_sniper_state("{}", &seeded_port.to_string())
+                .expect("seed meme state");
+        }
+
+        // Inject legacy/untrusted avatar_url rows directly into SQLite (bypassing write sanitizer).
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            raw_conn
+                .execute(
+                    "INSERT INTO watched_traders (
+                        portfolio_id, nickname, avatar_url, tier, alerts_enabled, phone_call_enabled, added_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+                    rusqlite::params![
+                        "evil_trader",
+                        "Evil",
+                        "https://evil.example.com/avatar.png",
+                        "\"StandardSilent\"",
+                        2_000i64
+                    ],
+                )
+                .expect("insert evil avatar row");
+            raw_conn
+                .execute(
+                    "INSERT INTO watched_traders (
+                        portfolio_id, nickname, avatar_url, tier, alerts_enabled, phone_call_enabled, added_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+                    rusqlite::params![
+                        "http_trader",
+                        "HttpOnly",
+                        "http://public.bnbstatic.com/plain.png",
+                        "\"StandardSilent\"",
+                        3_000i64
+                    ],
+                )
+                .expect("insert http avatar row");
+        }
+
+        let state = AppCoreState::new_in_memory().expect("in-memory fallback");
+        state.mark_db_degraded(&db_path, "database is locked");
+        let recovered = state
+            .retry_open_persistent_db_with_version("0.5.30")
+            .await
+            .expect("retry_open_persistent_db must succeed");
+        assert!(!recovered.db_degraded);
+
+        let watched = state.list_watched_traders_cached();
+        let avatar_of = |pid: &str| {
+            watched
+                .iter()
+                .find(|w| w.portfolio_id == pid)
+                .and_then(|w| w.avatar_url.clone())
+        };
+        assert_eq!(
+            avatar_of("trusted_trader").as_deref(),
+            Some("https://public.bnbstatic.com/avatar/ok.png")
+        );
+        assert_eq!(avatar_of("evil_trader"), None);
+        assert_eq!(avatar_of("http_trader"), None);
+
+        assert!(!state.meme_persistence_locked.load(Ordering::SeqCst));
+        let port = state.meme_sniper_portfolio.read().await;
+        let evil_pos = port
+            .open_positions
+            .iter()
+            .find(|p| p.id == "pos-evil")
+            .expect("pos-evil kept");
+        let ok_pos = port
+            .open_positions
+            .iter()
+            .find(|p| p.id == "pos-ok")
+            .expect("pos-ok kept");
+        assert_eq!(evil_pos.dex_url, "");
+        assert_eq!(ok_pos.dex_url, "https://dexscreener.com/solana/pair1");
     }
 }

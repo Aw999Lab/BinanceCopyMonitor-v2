@@ -14,7 +14,7 @@ import {
   stripThousandCommas,
 } from '../../utils/priceFormat';
 import { copyTextToClipboard } from '../../utils/clipboard';
-import { normalizeSafeHttpUrl } from '../../utils/url';
+import { normalizeAllowedExternalUrl } from '../../utils/url';
 import type {
   BcmBridge,
   GoldenDogCandidate,
@@ -119,7 +119,7 @@ function formatTokenPrice(price: number): string {
 }
 
 function sanitizeHttpsHref(url: string): string | null {
-  return normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
+  return normalizeAllowedExternalUrl(url);
 }
 
 function memeAddrKey(chain: string, addr: string): string {

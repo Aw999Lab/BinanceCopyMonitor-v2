@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  normalizeAllowedExternalUrl,
   normalizeSafeHttpUrl,
   normalizeSquareImageUrl,
   normalizeTrustedReleaseUrl,
   validateAiEndpointUrl,
+  validateAllowedExternalUrl,
   validateCustomProxyUrl,
   validateSecretInput,
 } from './url';
@@ -132,5 +134,41 @@ describe('Issue #412 URL & secret validation utilities', () => {
         isUrlSecret: true,
       }),
     ).toBeNull();
+  });
+
+  it('enforces shared ALLOWED_EXTERNAL_DOMAINS and strict https:// for external & DEX URLs (#495)', () => {
+    for (const ok of [
+      'https://dexscreener.com/solana/pair1',
+      'https://sub.binance.com/zh-CN',
+      'https://rugcheck.xyz/tokens/So111',
+      'https://gopluslabs.io/token-security/56/0x1',
+      'https://gmgn.ai/sol/token/1',
+      'https://birdeye.so/token/1',
+      'https://binance.info/en',
+      'https://github.com/Aw999Lab/bcm-terminal/releases',
+    ]) {
+      expect(validateAllowedExternalUrl(ok).ok, ok).toBe(true);
+      expect(normalizeAllowedExternalUrl(ok), ok).toBe(ok);
+    }
+
+    for (const bad of [
+      '',
+      '   ',
+      null,
+      undefined,
+      'http://dexscreener.com/solana/pair1',
+      '//dexscreener.com/solana/pair1',
+      'javascript:alert(1)',
+      'https://evil.example.com/phish',
+      'https://evil-dexscreener.com/phish',
+      'https://user:pass@dexscreener.com/a',
+      'https://dexscreener.com/\nsolana/pair1',
+      'https://dexscreener.com/solana/pair 1',
+      'https://localhost/a',
+      'https://127.0.0.1/a',
+    ]) {
+      expect(validateAllowedExternalUrl(bad).ok, String(bad)).toBe(false);
+      expect(normalizeAllowedExternalUrl(bad), String(bad)).toBeNull();
+    }
   });
 });

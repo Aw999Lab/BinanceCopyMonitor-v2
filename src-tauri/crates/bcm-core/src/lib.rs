@@ -433,6 +433,59 @@ pub const TRUSTED_BINANCE_LINK_DOMAINS: &[&str] = &[
     "binance.vision",
 ];
 
+/// Domains permitted for external browser launch (`open_external_url`) and on-chain DEX links.
+pub const ALLOWED_EXTERNAL_DOMAINS: &[&str] = &[
+    "dexscreener.com",
+    "rugcheck.xyz",
+    "gopluslabs.io",
+    "gmgn.ai",
+    "birdeye.so",
+    "binance.com",
+    "binance.info",
+    "github.com",
+];
+
+/// Validates a user/external navigation URL against `https://`, no credentials, no whitespace/control chars, and `ALLOWED_EXTERNAL_DOMAINS`.
+pub fn validate_allowed_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接格式无效".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("外部链接不得包含空格或控制字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "外部链接格式无效".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("仅允许打开 https:// 安全外部链接".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("禁止打开携带账号凭据的外部链接".into());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "外部链接缺少域名".to_string())?;
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return Err(format!("外部域名不在安全白名单中: {host}"));
+    }
+    if !is_trusted_domain_or_exact_host(&host, ALLOWED_EXTERNAL_DOMAINS, &[]) {
+        return Err(format!("外部域名不在安全白名单中: {host}"));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Sanitizes an external/DEX URL against `validate_allowed_external_url`, returning empty string when rejected.
+pub fn sanitize_allowed_external_url(raw: &str) -> String {
+    validate_allowed_external_url(raw).unwrap_or_default()
+}
+
 /// Returns true when `host` equals or is a subdomain of any `allowed_domains`, or matches `allowed_exact_hosts`.
 pub fn is_trusted_domain_or_exact_host(
     host: &str,
@@ -847,5 +900,39 @@ mod tests {
         assert!(serde_json::from_str::<AppSettings>(r#"{"theme": 123}"#).is_err());
         assert!(serde_json::from_str::<AppSettings>("{corrupt-json").is_err());
         assert!(serde_json::from_str::<ProxyMode>(r#"{"kind":"custom_proxy"}"#).is_err());
+    }
+
+    #[test]
+    fn test_validate_and_sanitize_allowed_external_url() {
+        for ok in [
+            "https://dexscreener.com/solana/pair1",
+            "https://sub.binance.com/zh-CN",
+            "https://rugcheck.xyz/tokens/So111",
+            "https://gopluslabs.io/token-security/56/0x1",
+            "https://gmgn.ai/sol/token/1",
+            "https://birdeye.so/token/1",
+            "https://binance.info/en",
+            "https://github.com/Aw999Lab/bcm-terminal/releases",
+        ] {
+            assert!(validate_allowed_external_url(ok).is_ok(), "expected ok for {ok}");
+            assert!(!sanitize_allowed_external_url(ok).is_empty(), "expected non-empty for {ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "http://dexscreener.com/solana/pair1",
+            "//dexscreener.com/solana/pair1",
+            "javascript:alert(1)",
+            "https://evil.example.com/phish",
+            "https://evil-dexscreener.com/phish",
+            "https://user:pass@dexscreener.com/a",
+            "https://dexscreener.com/\nsolana/pair1",
+            "https://dexscreener.com/solana/pair 1",
+            "https://localhost/a",
+            "https://127.0.0.1/a",
+        ] {
+            assert!(validate_allowed_external_url(bad).is_err(), "expected err for {bad}");
+            assert_eq!(sanitize_allowed_external_url(bad), "", "expected empty for {bad}");
+        }
     }
 }

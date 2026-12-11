@@ -169,6 +169,67 @@ export function normalizeSquareImageUrl(url: string | null | undefined): string 
   return normalizeTrustedMediaUrl(url, { allowDataImage: false });
 }
 
+/** Domains permitted for external browser launch (`open_external_url`) and on-chain DEX links. */
+export const ALLOWED_EXTERNAL_DOMAINS = [
+  'dexscreener.com',
+  'rugcheck.xyz',
+  'gopluslabs.io',
+  'gmgn.ai',
+  'birdeye.so',
+  'binance.com',
+  'binance.info',
+  'github.com',
+] as const;
+
+/**
+ * Returns true when `rawHostname` matches `ALLOWED_EXTERNAL_DOMAINS` (exact or subdomain).
+ */
+export function isAllowedExternalHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().replace(/\.+$/, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) {
+    return false;
+  }
+  return ALLOWED_EXTERNAL_DOMAINS.some((domain) => isDomainOrSubdomain(host, domain));
+}
+
+/**
+ * Validates an external navigation / DEX URL (`https://`, no credentials/control/whitespace, and `ALLOWED_EXTERNAL_DOMAINS`).
+ */
+export function validateAllowedExternalUrl(
+  rawUrl: string | null | undefined,
+): UrlValidationResult {
+  if (!rawUrl) {
+    return { ok: false, error: '仅允许打开受信任的 HTTPS 外部链接' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_OR_WHITESPACE_RE.test(trimmed) || !/^https:\/\//i.test(trimmed)) {
+    return { ok: false, error: '仅允许打开受信任的 HTTPS 外部链接' };
+  }
+  const safe = normalizeSafeHttpUrl(trimmed, { allowHttp: false, allowDataImage: false });
+  if (!safe) {
+    return { ok: false, error: '仅允许打开受信任的 HTTPS 外部链接' };
+  }
+  try {
+    const host = new URL(safe).hostname.replace(/\.+$/, '').toLowerCase();
+    if (!isAllowedExternalHost(host)) {
+      return { ok: false, error: `不允许打开未授权外链域名: ${host}` };
+    }
+    return { ok: true, url: safe };
+  } catch {
+    return { ok: false, error: '仅允许打开受信任的 HTTPS 外部链接' };
+  }
+}
+
+/**
+ * Normalizes a trusted external/DEX URL aligned with `open_external_url` whitelist, returning null when rejected.
+ */
+export function normalizeAllowedExternalUrl(
+  rawUrl: string | null | undefined,
+): string | null {
+  const res = validateAllowedExternalUrl(rawUrl);
+  return res.ok ? res.url : null;
+}
+
 /**
  * Strictly validates official GitHub Releases URLs for this repository, preventing prefix spoofing and dot-segment traversal.
  */
