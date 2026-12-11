@@ -976,6 +976,21 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
 
       await waitFor(() => {
         expect(baseCtx.setTransformCalls.length).toBeGreaterThan(0);
+        expect(baseCtx.ctx.roundRect.mock.calls.length).toBeGreaterThan(0);
+        expect(overlayCtx.ctx.roundRect.mock.calls.length).toBeGreaterThan(0);
+      });
+      await act(async () => {
+        if (typeof document !== 'undefined' && document.fonts?.ready) {
+          await Promise.race([
+            document.fonts.ready.catch(() => {}),
+            new Promise((r) => setTimeout(r, 150)),
+          ]);
+        }
+        await new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+          });
+        });
       });
 
       // ResizeObserver must request device-pixel-content-box for cross-monitor DPI awareness
