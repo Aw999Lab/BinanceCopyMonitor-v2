@@ -549,6 +549,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions' | 'personal_compare'>(
     'watched_positions',
   );
+  const [futuresTraderOverlayJumpSeq, setFuturesTraderOverlayJumpSeq] = useState(0);
   const [futuresBottomJumpSeq, setFuturesBottomJumpSeq] = useState(0);
   const skipNextSectionScrollResetRef = useRef(false);
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
@@ -1993,6 +1994,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     if (validPosSym) {
       setActiveSymbol(validPosSym);
     }
+    futuresViewPrefsRef.current = {
+      ...futuresViewPrefsRef.current,
+      showTraderOverlay: true,
+    };
+    setFuturesTraderOverlayJumpSeq((n) => n + 1);
     setBottomTab('watched_positions');
     setSection('futures');
   }, []);
@@ -2526,6 +2532,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             bottomTab={bottomTab}
             onChangeBottomTab={setBottomTab}
             scrollToBottomSeq={futuresBottomJumpSeq}
+            traderOverlayJumpSeq={futuresTraderOverlayJumpSeq}
             resumeResyncSeq={resumeResyncSeq}
             storageProfile={runtimeProfile.profile}
             storageProfileReady={runtimeProfileLoaded}
@@ -2565,6 +2572,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onOpenNetworkSettings={() => openDrawer('network')}
               voicePhoneEnabled={settings.voice_phone_enabled}
               onOpenNotifySettings={() => openDrawer('notify')}
+              popupEnabled={settings.popup_enabled}
+              onEnablePopup={handleEnablePopup}
             />
           </Suspense>
         </ErrorBoundary>

@@ -404,7 +404,7 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     const nameInput = screen.getByLabelText('广场作者显示昵称') as HTMLInputElement;
     const filterInput = screen.getByLabelText('筛选广场动态') as HTMLInputElement;
 
-    expect(authorInput.maxLength).toBe(64);
+    expect(authorInput.maxLength).toBe(256);
     expect(nameInput.maxLength).toBe(64);
     expect(filterInput.maxLength).toBe(120);
 

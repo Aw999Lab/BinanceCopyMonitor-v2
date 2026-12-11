@@ -3937,7 +3937,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(detailBtns[0]);
     const jumpBtn = await screen.findByRole('button', { name: /在合约K线叠图与算仓查看/ });
     await user.click(jumpBtn);
-    await user.click(await screen.findByLabelText('带单员均价与强平线'));
+    expect(await screen.findByLabelText('带单员均价与强平线')).toBeChecked();
 
     expect(await screen.findByText(/临时对标/)).toBeInTheDocument();
     expect(screen.getByText(/均价 96,100\.0/)).toBeInTheDocument();

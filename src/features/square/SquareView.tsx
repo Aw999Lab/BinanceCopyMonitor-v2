@@ -69,6 +69,7 @@ const MAX_SQUARE_COMMENTS = 200;
 const MAX_FAILED_IMG_URLS = 200;
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
 const SQUARE_AUTHOR_INPUT_MAX_LEN = 64;
+const SQUARE_AUTHOR_URL_INPUT_MAX_LEN = 256;
 const SQUARE_KEYWORD_INPUT_MAX_LEN = 120;
 const SQUARE_SEARCH_DEBOUNCE_MS = 120;
 
@@ -1092,18 +1093,41 @@ export const SquareView = memo(function SquareView({
   const handleAddManualCreator = async (e: React.FormEvent) => {
     e.preventDefault();
     let cleanedInput = stripControlChars(manualAuthorInput).trim();
-    const squareProfileMatch = cleanedInput.match(/binance\.com\/[^/]*\/?square\/profile\/([^/?#\s]+)/i);
+    const squareProfileMatch = cleanedInput.match(
+      /binance\.(?:com|info)(?:\/[^/?#\s]+)*\/square\/profile\/([^/?#\s]+)/i,
+    );
+    const isBinanceUrl =
+      /^https?:\/\//i.test(cleanedInput) || /binance\.(?:com|info)/i.test(cleanedInput);
     if (squareProfileMatch?.[1]) {
       cleanedInput = squareProfileMatch[1];
+    } else if (isBinanceUrl) {
+      setCreatorStatusMsg(null);
+      setCreatorErrorMsg(
+        '未能从链接中识别到博主主页路径（需包含 /square/profile/博主ID），请核对链接或直接输入作者 ID / @用户名',
+      );
+      return;
     }
-    const rawId = cleanedInput
-      .replace(/^@+/, '')
-      .slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN);
+    const rawId = cleanedInput.replace(/^@+/, '').trim();
     const rawName =
       stripControlChars(manualNameInput).trim().slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN) || rawId;
     if (!rawId) {
-      setCreatorErrorMsg(null);
-      setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
+      if (isBinanceUrl) {
+        setCreatorStatusMsg(null);
+        setCreatorErrorMsg('未能从链接中提取到有效的博主 ID，请核对链接后重试');
+      } else {
+        setCreatorErrorMsg(null);
+        setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
+      }
+      return;
+    }
+    if (/\s/.test(rawId)) {
+      setCreatorStatusMsg(null);
+      setCreatorErrorMsg('作者 ID 或 @用户名不可包含空格，请核对后重试');
+      return;
+    }
+    if (new TextEncoder().encode(rawId).length > SQUARE_AUTHOR_INPUT_MAX_LEN) {
+      setCreatorStatusMsg(null);
+      setCreatorErrorMsg(`作者 ID 长度不得超过 ${SQUARE_AUTHOR_INPUT_MAX_LEN} 个字符，请检查输入后重试`);
       return;
     }
     if (pendingWatchRef.current.has(rawId) || pendingWatchRef.current.has('__manual_add__')) return;
@@ -2156,17 +2180,63 @@ export const SquareView = memo(function SquareView({
                 </div>
               )}
 
-              {!loadingFeed && (!feedError || leftTab === 'bookmarks') && visiblePosts.length === 0 && (
-                <div style={{ padding: '32px 20px', color: 'var(--color-TertiaryText)', textAlign: 'center' }}>
-                  {leftTab === 'watched'
-                    ? '暂无已监控创作者的匹配动态，可在「发现」流点击 + 监控博主，或等待后台 30 秒轮询更新。'
-                    : leftTab === 'bookmarks'
-                      ? selectedCoin !== '全部' || keywordFilter.trim()
-                        ? '当前筛选条件下暂无本地收藏的帖子。'
-                        : '暂无本地收藏的帖子，点击任意动态右下角「收藏」即可离线保存。'
-                      : '当前筛选条件下暂无动态。'}
-                </div>
-              )}
+              {!loadingFeed && (!feedError || leftTab === 'bookmarks') && visiblePosts.length === 0 && (() => {
+                const hasActiveSquareFilter =
+                  selectedCoin !== '全部' ||
+                  Boolean(keywordFilter.trim()) ||
+                  (leftTab === 'watched' && selectedCreatorFilter !== null);
+                return (
+                  <div
+                    style={{
+                      padding: '32px 20px',
+                      color: 'var(--color-TertiaryText)',
+                      textAlign: 'center',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: 12,
+                    }}
+                  >
+                    <div>
+                      {leftTab === 'watched'
+                        ? hasActiveSquareFilter
+                          ? '当前筛选条件下暂无已监控创作者的匹配动态。'
+                          : '暂无已监控创作者的匹配动态，可在「发现」流点击 + 监控博主，或等待后台 30 秒轮询更新。'
+                        : leftTab === 'bookmarks'
+                          ? selectedCoin !== '全部' || keywordFilter.trim()
+                            ? '当前筛选条件下暂无本地收藏的帖子。'
+                            : '暂无本地收藏的帖子，点击任意动态右下角「收藏」即可离线保存。'
+                          : '当前筛选条件下暂无动态。'}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                      {hasActiveSquareFilter && (
+                        <button
+                          type="button"
+                          className="bn-btn-gray"
+                          style={{ height: 32, fontSize: 12 }}
+                          onClick={() => {
+                            setSelectedCoin('全部');
+                            setKeywordFilter('');
+                            setSelectedCreatorFilter(null);
+                          }}
+                        >
+                          清空筛选
+                        </button>
+                      )}
+                      {(leftTab === 'watched' || leftTab === 'bookmarks') && (
+                        <button
+                          type="button"
+                          className="bn-btn-yellow"
+                          style={{ height: 32, fontSize: 12 }}
+                          onClick={() => navigateFeedList('discover', '全部')}
+                        >
+                          前往发现流
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {visiblePosts.map((post) => {
                 const watched = isPostAuthorWatched(post);
@@ -2312,13 +2382,15 @@ export const SquareView = memo(function SquareView({
                 <input
                   ref={manualAuthorInputRef}
                   type="text"
-                  maxLength={SQUARE_AUTHOR_INPUT_MAX_LEN}
+                  maxLength={SQUARE_AUTHOR_URL_INPUT_MAX_LEN}
                   value={manualAuthorInput}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setManualAuthorInput(
-                      stripControlChars(e.target.value).slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN),
-                    )
-                  }
+                      stripControlChars(e.target.value).slice(0, SQUARE_AUTHOR_URL_INPUT_MAX_LEN),
+                    );
+                    setCreatorErrorMsg(null);
+                    setCreatorStatusMsg(null);
+                  }}
                   placeholder="粘贴博主主页链接、作者 ID 或 @用户名"
                   aria-label="广场作者 ID 或用户名"
                   style={{ fontSize: 12 }}

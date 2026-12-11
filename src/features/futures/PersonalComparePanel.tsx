@@ -23,6 +23,7 @@ export interface PersonalComparePanelProps {
   onRunPersonalComparison: () => void;
   onChangeSymbol: (symbol: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
+  onNavigateCopy?: () => void;
 }
 
 export function PersonalComparePanel({
@@ -36,6 +37,7 @@ export function PersonalComparePanel({
   onRunPersonalComparison,
   onChangeSymbol,
   onOpenDrawer,
+  onNavigateCopy,
 }: PersonalComparePanelProps) {
   return (
     <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -311,11 +313,35 @@ export function PersonalComparePanel({
                 {!comparisonReport && !compareError && (
                   <tr>
                     <td colSpan={8} style={{ color: 'var(--color-SecondaryText)', padding: '16px 12px' }}>
-                      {comparingPersonal
-                        ? '正在拉取个人只读持仓并与对标带单员计算仓位偏差...'
-                        : !hasTargetComparePid
-                          ? '尚未选定对标带单员：请先在「跟单交易」将带单员加入监控，或在右侧计算器选择对标带单员。'
-                          : '就绪：点击上方「刷新个人持仓对照」立即核对仓位方向与占比偏差。'}
+                      {comparingPersonal ? (
+                        '正在拉取个人只读持仓并与对标带单员计算仓位偏差...'
+                      ) : !hasTargetComparePid ? (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <span>
+                            尚未选定对标带单员：请先在「跟单交易」将带单员加入监控，或在右侧计算器选择对标带单员。
+                          </span>
+                          {onNavigateCopy && (
+                            <button
+                              type="button"
+                              className="bn-btn-yellow"
+                              style={{ height: 28, fontSize: 12 }}
+                              onClick={onNavigateCopy}
+                            >
+                              前往跟单交易
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        '就绪：点击上方「刷新个人持仓对照」立即核对仓位方向与占比偏差。'
+                      )}
                     </td>
                   </tr>
                 )}

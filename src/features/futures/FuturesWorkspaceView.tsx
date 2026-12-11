@@ -405,6 +405,7 @@ interface FuturesWorkspaceProps {
   bottomTab: 'alerts' | 'watched_positions' | 'personal_compare';
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
   scrollToBottomSeq?: number;
+  traderOverlayJumpSeq?: number;
   resumeResyncSeq?: number;
   storageProfile?: string | null;
   storageProfileReady?: boolean;
@@ -2489,6 +2490,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
             onRunPersonalComparison={onRunPersonalComparison}
             onChangeSymbol={onChangeSymbol}
             onOpenDrawer={onOpenDrawer}
+            onNavigateCopy={onNavigateCopy}
           />
         </Suspense>
       )}
@@ -2522,6 +2524,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   bottomTab,
   onChangeBottomTab,
   scrollToBottomSeq = 0,
+  traderOverlayJumpSeq = 0,
   resumeResyncSeq = 0,
   storageProfile = null,
   storageProfileReady = true,
@@ -2646,6 +2649,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [showTraderOverlay, setShowTraderOverlay] = useState(
     initialViewPrefs?.showTraderOverlay ?? false,
   );
+  const prevTraderOverlayJumpSeqRef = useRef(traderOverlayJumpSeq);
+  useEffect(() => {
+    if (traderOverlayJumpSeq > 0 && traderOverlayJumpSeq !== prevTraderOverlayJumpSeqRef.current) {
+      prevTraderOverlayJumpSeqRef.current = traderOverlayJumpSeq;
+      setShowTraderOverlay(true);
+    }
+  }, [traderOverlayJumpSeq]);
   const [fitTraderOverlay, setFitTraderOverlay] = useState(
     initialViewPrefs?.fitTraderOverlay ?? false,
   );

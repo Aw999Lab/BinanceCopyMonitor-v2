@@ -63,6 +63,8 @@ interface CopyTradingProps {
   onOpenNetworkSettings?: () => void;
   voicePhoneEnabled?: boolean;
   onOpenNotifySettings?: () => void;
+  popupEnabled?: boolean;
+  onEnablePopup?: () => void | Promise<void>;
 }
 
 function LeadDetailLoadingSkeleton({
@@ -200,6 +202,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   onOpenNetworkSettings,
   voicePhoneEnabled,
   onOpenNotifySettings,
+  popupEnabled,
+  onEnablePopup,
 }: CopyTradingProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -237,11 +241,12 @@ export const CopyTradingView = memo(function CopyTradingView({
   const [lobbyError, setLobbyError] = useState<string | null>(null);
   const [watchFeedback, setWatchFeedback] = useState<{
     card: LobbyTraderCard;
-    message: string;
+    tier: WatchTier;
   } | null>(null);
   const [confirmUnwatchPid, setConfirmUnwatchPid] = useState<string | null>(null);
   const [confirmWatchedTabUnwatchPid, setConfirmWatchedTabUnwatchPid] = useState<string | null>(null);
   const [watchedEmptyInput, setWatchedEmptyInput] = useState('');
+  const [watchedEmptyEnterHint, setWatchedEmptyEnterHint] = useState(false);
   const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const unwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const watchedTabUnwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -399,7 +404,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const getPortfolioInputHint = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (!trimmed || extractPortfolioIdFromInput(trimmed) !== null) return null;
-    if (/https?:\/\/|binance\.com|lead-details|portfolioId/i.test(trimmed)) {
+    if (/https?:\/\/|binance\.(?:com|info)|lead-details|portfolioId/i.test(trimmed)) {
       return '未能从输入中识别到有效的带单 Portfolio ID（需包含 /lead-details/数字ID 或 portfolioId=数字ID，通常为 15 位以上纯数字），请核对链接是否完整。';
     }
     if (/^\d{6,14}$/.test(trimmed)) {
@@ -413,7 +418,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const isDirectPortfolioId = directPortfolioId !== null;
   const searchFormatHint = getPortfolioInputHint(trimmedSearch);
   const looksLikeUrlInput =
-    !isDirectPortfolioId && /https?:\/\/|binance\.com|lead-details|portfolioId/i.test(trimmedSearch);
+    !isDirectPortfolioId && /https?:\/\/|binance\.(?:com|info)|lead-details|portfolioId/i.test(trimmedSearch);
   const effectiveSearchInput = isDirectPortfolioId || looksLikeUrlInput ? '' : trimmedSearch.slice(0, 64);
 
   const trimmedWatchedEmptyInput = watchedEmptyInput.trim().slice(0, 256);
@@ -1025,17 +1030,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         onRefreshWatched(nextList);
       }
       setConfirmUnwatchPid(null);
-      setWatchFeedback(
-        tier === 'VipSubSecond'
-          ? {
-              card,
-              message: `已将「${card.nickname}」升级为 1s 重点监控（已开启语音电话直呼${voicePhoneEnabled === false ? '；需在「通知与电话」开启总开关后生效' : ''}）。`,
-            }
-          : {
-              card,
-              message: `已将「${card.nickname}」加入 15s 观察池（仅弹窗提醒，未开电话）。如需 1s 重点监控并开启语音电话，可点击右侧升级或进入详情页调整。`,
-            },
-      );
+      setWatchFeedback({ card, tier });
     } catch (err) {
       setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -1541,7 +1536,14 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           )}
 
-          {watchFeedback && (
+          {watchFeedback && (() => {
+            const feedbackMessage =
+              watchFeedback.tier === 'VipSubSecond'
+                ? `已将「${watchFeedback.card.nickname}」升级为 1s 重点监控（已开启语音电话直呼${voicePhoneEnabled === false ? '；需在「通知与电话」开启总开关后生效' : ''}${popupEnabled === false ? '；桌面弹窗当前未开启' : ''}）。`
+                : popupEnabled === false
+                  ? `已将「${watchFeedback.card.nickname}」加入 15s 观察池（未开电话；桌面弹窗当前未开启，新信号暂仅写入提醒记录）。如需 1s 重点监控并开启语音电话，可点击右侧升级或进入详情页调整。`
+                  : `已将「${watchFeedback.card.nickname}」加入 15s 观察池（仅弹窗提醒，未开电话）。如需 1s 重点监控并开启语音电话，可点击右侧升级或进入详情页调整。`;
+            return (
             <div
               role="status"
               className="ct-watch-feedback"
@@ -1560,9 +1562,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                 flexWrap: 'wrap',
               }}
             >
-              <span>{watchFeedback.message}</span>
+              <span>{feedbackMessage}</span>
               <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
-                {!watchFeedback.message.includes('升级为 1s') && (
+                {watchFeedback.tier !== 'VipSubSecond' && (
                   <button
                     type="button"
                     className="bn-btn-yellow"
@@ -1575,7 +1577,17 @@ export const CopyTradingView = memo(function CopyTradingView({
                     升级 1s 重点监控
                   </button>
                 )}
-                {watchFeedback.message.includes('升级为 1s') &&
+                {popupEnabled === false && onEnablePopup && (
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                    onClick={() => void onEnablePopup()}
+                  >
+                    开启桌面弹窗
+                  </button>
+                )}
+                {watchFeedback.tier === 'VipSubSecond' &&
                   voicePhoneEnabled === false &&
                   onOpenNotifySettings && (
                     <button
@@ -1603,7 +1615,8 @@ export const CopyTradingView = memo(function CopyTradingView({
                 </button>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {pollerSyncError && !lobbyError && (
             <div
@@ -1747,11 +1760,43 @@ export const CopyTradingView = memo(function CopyTradingView({
             </section>
           )}
 
-          {!loadingLobby && sortedCards.length === 0 && !lobbyError && (
-            <div className="ct-empty-msg" style={{ color: 'var(--color-TertiaryText)' }}>
-              未查询到符合筛选条件的带单项目
-            </div>
-          )}
+          {!loadingLobby && sortedCards.length === 0 && !lobbyError && (() => {
+            const hasActiveLobbyFilters =
+              timeRange !== '30D' ||
+              dataType !== 'PNL' ||
+              hideFull ||
+              searchInput.trim() !== '';
+            return (
+              <div
+                className="ct-empty-msg"
+                style={{
+                  color: 'var(--color-TertiaryText)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 10,
+                }}
+              >
+                <span>未查询到符合筛选条件的带单项目</span>
+                {hasActiveLobbyFilters && (
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ height: 32, fontSize: 12 }}
+                    onClick={() => {
+                      setTimeRange('30D');
+                      setDataType('PNL');
+                      setHideFull(false);
+                      setSearchInput('');
+                      setDebouncedNickname('');
+                    }}
+                  >
+                    清空筛选条件
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         </>
       ) : (
         <div className="ct-table-wrap" style={{ marginTop: 16 }}>
@@ -1769,6 +1814,30 @@ export const CopyTradingView = memo(function CopyTradingView({
               }}
             >
               监控操作失败：{watchedActionError}
+            </div>
+          )}
+          {watched.length > 0 && popupEnabled === false && onEnablePopup && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 10,
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-PrimaryYellow)',
+                color: 'var(--color-PrimaryText)',
+                fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>桌面弹窗当前未开启，带单员开平仓新信号暂仅写入提醒记录，不会自动弹窗。</span>
+              <button type="button" className="bn-tiny-btn" onClick={() => void onEnablePopup()}>
+                开启桌面弹窗
+              </button>
             </div>
           )}
           {watched.length > 0 &&
@@ -1834,16 +1903,23 @@ export const CopyTradingView = memo(function CopyTradingView({
                     placeholder="粘贴带单主页链接或 15 位以上 Portfolio ID"
                     maxLength={256}
                     value={watchedEmptyInput}
-                    onChange={(e) => setWatchedEmptyInput(e.target.value.slice(0, 256))}
+                    onChange={(e) => {
+                      setWatchedEmptyInput(e.target.value.slice(0, 256));
+                      setWatchedEmptyEnterHint(false);
+                    }}
                     onKeyDown={(e) => {
                       if (isImeComposing(e) || hasModifierKey(e)) return;
-                      if (e.key === 'Enter' && watchedEmptyPortfolioId) {
-                        void openTraderDetail(watchedEmptyPortfolioId);
+                      if (e.key === 'Enter') {
+                        if (watchedEmptyPortfolioId) {
+                          void openTraderDetail(watchedEmptyPortfolioId);
+                        } else {
+                          setWatchedEmptyEnterHint(true);
+                        }
                       }
                     }}
                   />
                 </div>
-                {watchedEmptyPortfolioId && (
+                {watchedEmptyPortfolioId ? (
                   <button
                     type="button"
                     className="bn-btn-yellow"
@@ -1852,11 +1928,35 @@ export const CopyTradingView = memo(function CopyTradingView({
                   >
                     直达穿透
                   </button>
+                ) : (
+                  trimmedWatchedEmptyInput &&
+                  !watchedEmptyHint && (
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      style={{ height: 34 }}
+                      onClick={() => {
+                        setSearchInput(trimmedWatchedEmptyInput);
+                        setWatchedEmptyEnterHint(false);
+                        setLobbyTab('all');
+                      }}
+                    >
+                      带关键词去公域榜单搜索
+                    </button>
+                  )
                 )}
               </div>
-              {watchedEmptyHint && (
-                <div style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)' }}>
-                  {watchedEmptyHint}
+              {(watchedEmptyHint ||
+                (trimmedWatchedEmptyInput && !watchedEmptyPortfolioId) ||
+                watchedEmptyEnterHint) && (
+                <div
+                  role={watchedEmptyEnterHint ? 'status' : undefined}
+                  style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)' }}
+                >
+                  {watchedEmptyHint ??
+                    (trimmedWatchedEmptyInput
+                      ? '支持输入带单主页链接或 15 位以上 Portfolio ID；搜索昵称请点上方「去公域榜单挑选」或点击「带关键词去公域榜单搜索」。'
+                      : '请输入带单主页链接或 15 位以上 Portfolio ID。')}
                 </div>
               )}
             </div>
