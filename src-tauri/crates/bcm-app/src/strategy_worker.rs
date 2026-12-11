@@ -3,17 +3,49 @@ use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
     chain_address_key, compute_partial_2r_split, evaluate_signal_at_with_mode,
-    evaluate_with_ai_context_with_proxy, fetch_token_prices_usd_with_report_and_proxy,
+    evaluate_with_ai_full_context_with_proxy, fetch_token_prices_usd_with_report_and_proxy,
     fetch_token_prices_usd_with_report_proxy, scan_golden_dogs_with_report_and_proxy,
     scan_golden_dogs_with_report_proxy, AiDecision, AutoPosition, ExecutionMode,
-    MtmPriceFetchResult, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
-    TestnetOrderReceipt, TestnetOrderRequest,
+    MarketMicrostructureContext, MtmPriceFetchResult, SignalAction, StrategyConfig, StrategyPreset,
+    TestnetExecutor, TestnetOrderError, TestnetOrderReceipt, TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+
+fn build_microstructure_context(
+    overview: &bcm_anomaly::DerivativesOverview,
+) -> MarketMicrostructureContext {
+    let basis_pct = if overview.index_price > 0.0 && overview.mark_price.is_finite() {
+        (overview.mark_price / overview.index_price - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    let oi_change_4h_pct = if overview.oi_series.len() >= 5 {
+        let last = overview.oi_series[overview.oi_series.len() - 1].open_interest_usdt;
+        let prev4 = overview.oi_series[overview.oi_series.len() - 5].open_interest_usdt;
+        if prev4 > 0.0 {
+            (last / prev4 - 1.0) * 100.0
+        } else {
+            overview.oi_change_1h_pct
+        }
+    } else {
+        overview.oi_change_1h_pct
+    };
+    MarketMicrostructureContext {
+        funding_rate_pct: overview.funding_rate_pct,
+        basis_pct,
+        current_oi_usdt: overview.current_oi_usdt,
+        oi_change_1h_pct: overview.oi_change_1h_pct,
+        oi_change_4h_pct,
+        top_trader_long_pct: overview.top_trader_long_pct,
+        top_trader_ls_ratio: overview.top_trader_ls_ratio,
+        taker_bs_ratio: overview.taker_bs_ratio,
+    }
+}
 
 pub fn spawn_strategy_worker(app: AppHandle, state: Arc<AppCoreState>) {
     let app_worker = app.clone();
@@ -1577,7 +1609,10 @@ pub(crate) async fn process_symbol_bars_with_options(
     }
 
     let mut risk_mult = 1.0_f64;
-    if cfg.ai_filter.enabled && effective_allow_new_entries {
+    let should_run_signal_gate =
+        (cfg.ai_filter.enabled || cfg.preset == StrategyPreset::LiquiditySweepStructure)
+            && effective_allow_new_entries;
+    if should_run_signal_gate {
         let last_closed_close = closed_bars.last().map(|b| b.close).unwrap_or(latest_price);
         let unrealized_r = existing_pos
             .as_ref()
@@ -1607,10 +1642,27 @@ pub(crate) async fn process_symbol_bars_with_options(
                 .get_settings_sync()
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
+            let deriv_client = state.derivatives_client().await;
+            let Some(micro_res) = run_until_strategy_epoch_change(
+                state,
+                expected_epoch,
+                state.get_or_fetch_derivatives_overview_with_client(
+                    &deriv_client,
+                    sym,
+                    "1h",
+                    AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+                ),
+            )
+            .await
+            else {
+                return reconciled_dirty;
+            };
+            let micro_ctx = micro_res.ok().map(|ov| build_microstructure_context(&ov));
+
             let Some(verdict) = run_until_strategy_epoch_change(
                 state,
                 expected_epoch,
-                evaluate_with_ai_context_with_proxy(
+                evaluate_with_ai_full_context_with_proxy(
                     &cfg.ai_filter,
                     ai_key,
                     sym,
@@ -1618,6 +1670,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                     &sig,
                     latest_price,
                     Some(&cfg.event_catalyst),
+                    micro_ctx.as_ref(),
                     &proxy_mode,
                 ),
             )

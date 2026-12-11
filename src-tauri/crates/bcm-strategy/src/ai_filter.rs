@@ -1,5 +1,5 @@
 use crate::risk::{AiFilterConfig, EventCatalystBias, EventCatalystConfig, StrategyPreset};
-use crate::strategies::StrategySignal;
+use crate::strategies::{SignalAction, StrategySignal};
 use bcm_binance::SharedProxyHttpClient;
 use bcm_core::ProxyMode;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,111 @@ pub struct AiVerdict {
     pub confidence: f64,
     pub reason: String,
     pub used_fallback: bool,
+}
+
+/// Real-time derivatives microstructure snapshot (funding, basis, OI deltas, top-trader L/S, taker flow).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarketMicrostructureContext {
+    pub funding_rate_pct: f64,
+    pub basis_pct: f64,
+    pub current_oi_usdt: f64,
+    pub oi_change_1h_pct: f64,
+    pub oi_change_4h_pct: f64,
+    pub top_trader_long_pct: f64,
+    pub top_trader_ls_ratio: f64,
+    pub taker_bs_ratio: f64,
+}
+
+impl MarketMicrostructureContext {
+    pub fn format_prompt_line(&self) -> String {
+        format!(
+            " Microstructure(FR={:+.4}%, Basis={:+.3}%, OI=${:.1}M, OI_1h={:+.2}%, OI_4h={:+.2}%, TopLong={:.1}%(L/S={:.2}), TakerBS={:.2})",
+            self.funding_rate_pct,
+            self.basis_pct,
+            self.current_oi_usdt / 1_000_000.0,
+            self.oi_change_1h_pct,
+            self.oi_change_4h_pct,
+            self.top_trader_long_pct,
+            self.top_trader_ls_ratio,
+            self.taker_bs_ratio
+        )
+    }
+}
+
+/// Deterministic 0-token crowding & squeeze guard evaluated before LLM calls.
+/// Never loosens risk: only returns `Reject` or `ReduceHalf` when derivatives positioning is extreme.
+pub fn evaluate_crowding_guard(
+    action: SignalAction,
+    micro: &MarketMicrostructureContext,
+) -> Option<AiVerdict> {
+    if !micro.funding_rate_pct.is_finite()
+        || !micro.oi_change_4h_pct.is_finite()
+        || !micro.taker_bs_ratio.is_finite()
+    {
+        return None;
+    }
+
+    match action {
+        SignalAction::OpenLong => {
+            if micro.funding_rate_pct >= 0.03
+                && micro.oi_change_4h_pct >= 5.0
+                && micro.taker_bs_ratio > 0.0
+                && micro.taker_bs_ratio < 0.98
+            {
+                return Some(AiVerdict {
+                    decision: AiDecision::Reject,
+                    confidence: 0.9,
+                    reason: format!(
+                        "0-Token筹码熔断：高正费率({:+.4}%)+4h OI暴增({:+.1}%)+主动卖盘占优(Taker {:.2})，拦截拥挤抄底多单",
+                        micro.funding_rate_pct, micro.oi_change_4h_pct, micro.taker_bs_ratio
+                    ),
+                    used_fallback: false,
+                });
+            }
+            if micro.top_trader_long_pct >= 70.0
+                && micro.oi_change_4h_pct >= 3.0
+                && micro.taker_bs_ratio > 0.0
+                && micro.taker_bs_ratio < 0.95
+            {
+                return Some(AiVerdict {
+                    decision: AiDecision::ReduceHalf,
+                    confidence: 0.78,
+                    reason: format!(
+                        "0-Token筹码预警：大户多头高度拥挤({:.1}%)+4h OI({:+.1}%)+卖盘偏强(Taker {:.2})，多单仓位减半",
+                        micro.top_trader_long_pct, micro.oi_change_4h_pct, micro.taker_bs_ratio
+                    ),
+                    used_fallback: false,
+                });
+            }
+            None
+        }
+        SignalAction::OpenShort => {
+            if micro.funding_rate_pct <= -0.15 {
+                return Some(AiVerdict {
+                    decision: AiDecision::Reject,
+                    confidence: 0.92,
+                    reason: format!(
+                        "0-Token筹码熔断：极端负费率({:+.4}%)处于逼空结构，严禁逆势做空被抽费率",
+                        micro.funding_rate_pct
+                    ),
+                    used_fallback: false,
+                });
+            }
+            if micro.funding_rate_pct <= -0.05 && micro.taker_bs_ratio >= 1.05 {
+                return Some(AiVerdict {
+                    decision: AiDecision::ReduceHalf,
+                    confidence: 0.78,
+                    reason: format!(
+                        "0-Token筹码预警：负费率({:+.4}%)叠加主动买盘占优(Taker {:.2})，空单仓位减半防逼空",
+                        micro.funding_rate_pct, micro.taker_bs_ratio
+                    ),
+                    used_fallback: false,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Optional OpenAI-compatible AI signal filter. Never increases risk or bypasses RiskGuard.
@@ -76,7 +181,45 @@ pub async fn evaluate_with_ai_context_with_proxy(
     event_cfg: Option<&EventCatalystConfig>,
     proxy_mode: &ProxyMode,
 ) -> AiVerdict {
+    evaluate_with_ai_full_context_with_proxy(
+        cfg,
+        api_key,
+        symbol,
+        preset,
+        signal,
+        last_close,
+        event_cfg,
+        None,
+        proxy_mode,
+    )
+    .await
+}
+
+/// Full-context AI signal filter with live derivatives microstructure (OI, funding, basis, top L/S, taker flow)
+/// plus deterministic 0-token crowding pre-veto.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_with_ai_full_context_with_proxy(
+    cfg: &AiFilterConfig,
+    api_key: Option<&str>,
+    symbol: &str,
+    preset: StrategyPreset,
+    signal: &StrategySignal,
+    last_close: f64,
+    event_cfg: Option<&EventCatalystConfig>,
+    micro: Option<&MarketMicrostructureContext>,
+    proxy_mode: &ProxyMode,
+) -> AiVerdict {
+    let crowding_guard = micro.and_then(|m| evaluate_crowding_guard(signal.action, m));
+    if let Some(ref guard) = crowding_guard {
+        if guard.decision == AiDecision::Reject {
+            return guard.clone();
+        }
+    }
+
     if !cfg.enabled {
+        if let Some(guard) = crowding_guard {
+            return guard;
+        }
         return AiVerdict {
             decision: AiDecision::Allow,
             confidence: 1.0,
@@ -137,9 +280,13 @@ pub async fn evaluate_with_ai_context_with_proxy(
         })
         .unwrap_or_default();
 
+    let micro_note = micro
+        .map(MarketMicrostructureContext::format_prompt_line)
+        .unwrap_or_default();
+
     let prompt = format!(
-        "You are a conservative crypto futures risk filter. Respond ONLY with strict JSON {{\"decision\":\"Allow|ReduceHalf|Reject\",\"confidence\":0.0-1.0,\"reason\":\"short Chinese reason\"}}. \
-        Symbol={symbol}, Preset={}, Regime={:?}, Action={:?}, Price={last_close}, Stop={:?}, Target={:?}, Trigger={}{event_note}",
+        "You are a conservative crypto futures risk filter. Audit price structure AND derivatives microstructure (reject crowded knife-catching longs when funding/OI spike with weak taker buying, and reject shorts into deep negative funding squeezes). Respond ONLY with strict JSON {{\"decision\":\"Allow|ReduceHalf|Reject\",\"confidence\":0.0-1.0,\"reason\":\"short Chinese reason\"}}. \
+        Symbol={symbol}, Preset={}, Regime={:?}, Action={:?}, Price={last_close}, Stop={:?}, Target={:?}, Trigger={}{event_note}{micro_note}",
         preset.label_zh(),
         signal.regime,
         signal.action,
@@ -197,7 +344,14 @@ pub async fn evaluate_with_ai_context_with_proxy(
         };
     };
 
-    parse_ai_completion_json(&root)
+    let mut verdict = parse_ai_completion_json(&root);
+    if let Some(ref guard) = crowding_guard {
+        if guard.decision == AiDecision::ReduceHalf && verdict.decision == AiDecision::Allow {
+            verdict.decision = AiDecision::ReduceHalf;
+            verdict.reason = format!("{}（{}）", verdict.reason, guard.reason);
+        }
+    }
+    verdict
 }
 
 fn extract_ai_json_value(content: &str) -> Option<Value> {
@@ -497,5 +651,65 @@ mod tests {
         let v4 = parse_ai_completion_json(&unknown_verdict);
         assert!(v4.used_fallback, "unrecognized decision must flag used_fallback=true");
         assert_ne!(v4.decision, AiDecision::Allow, "unrecognized decision must not fail-open as Allow");
+    }
+
+    #[test]
+    fn test_crowding_guard_blocks_crowded_long_trap_and_extreme_short_squeeze() {
+        let crowded_long = MarketMicrostructureContext {
+            funding_rate_pct: 0.0349,
+            basis_pct: 0.207,
+            current_oi_usdt: 85_000_000.0,
+            oi_change_1h_pct: 1.8,
+            oi_change_4h_pct: 6.38,
+            top_trader_long_pct: 54.7,
+            top_trader_ls_ratio: 1.21,
+            taker_bs_ratio: 0.93,
+        };
+        let v_long = evaluate_crowding_guard(SignalAction::OpenLong, &crowded_long)
+            .expect("should reject crowded long trap");
+        assert_eq!(v_long.decision, AiDecision::Reject);
+        assert!(evaluate_crowding_guard(SignalAction::OpenShort, &crowded_long).is_none());
+
+        let crowded_top = MarketMicrostructureContext {
+            funding_rate_pct: 0.0011,
+            basis_pct: 0.028,
+            current_oi_usdt: 40_000_000.0,
+            oi_change_1h_pct: 0.9,
+            oi_change_4h_pct: 3.49,
+            top_trader_long_pct: 71.2,
+            top_trader_ls_ratio: 2.47,
+            taker_bs_ratio: 0.92,
+        };
+        let v_half = evaluate_crowding_guard(SignalAction::OpenLong, &crowded_top)
+            .expect("should reduce half when top traders >70% long");
+        assert_eq!(v_half.decision, AiDecision::ReduceHalf);
+
+        let neg_squeeze = MarketMicrostructureContext {
+            funding_rate_pct: -0.3001,
+            basis_pct: -0.956,
+            current_oi_usdt: 30_000_000.0,
+            oi_change_1h_pct: -0.4,
+            oi_change_4h_pct: -1.5,
+            top_trader_long_pct: 69.5,
+            top_trader_ls_ratio: 2.28,
+            taker_bs_ratio: 1.02,
+        };
+        let v_short = evaluate_crowding_guard(SignalAction::OpenShort, &neg_squeeze)
+            .expect("should reject short into -0.30% funding squeeze");
+        assert_eq!(v_short.decision, AiDecision::Reject);
+
+        let clean = MarketMicrostructureContext {
+            funding_rate_pct: 0.0006,
+            basis_pct: -0.022,
+            current_oi_usdt: 500_000_000.0,
+            oi_change_1h_pct: 0.1,
+            oi_change_4h_pct: 0.16,
+            top_trader_long_pct: 65.3,
+            top_trader_ls_ratio: 1.88,
+            taker_bs_ratio: 1.08,
+        };
+        assert!(evaluate_crowding_guard(SignalAction::OpenLong, &clean).is_none());
+        assert!(evaluate_crowding_guard(SignalAction::OpenShort, &clean).is_none());
+        assert!(clean.format_prompt_line().contains("FR=+0.0006%"));
     }
 }
