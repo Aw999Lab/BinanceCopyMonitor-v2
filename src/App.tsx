@@ -455,6 +455,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
   const [wsSubscribeFailures, setWsSubscribeFailures] = useState<string[]>([]);
+  const [mobileStatus, setMobileStatus] = useState<import('./bridge/types').MobileMonitoringStatus | null>(null);
+  const [androidNotifWarning, setAndroidNotifWarning] = useState<string | null>(null);
+  const [dismissedMobileAlertBanner, setDismissedMobileAlertBanner] = useState(false);
   const lastResumeSyncAtRef = useRef(Date.now());
   const isMountedRef = useRef(true);
   const settingsDirtyRef = useRef(false);
@@ -980,6 +983,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
+    let unlistenMobileStatus: (() => void) | undefined;
+    let unlistenAndroidNotifStatus: (() => void) | undefined;
     let endpointRefreshTimer: number | undefined;
     let endpointPeriodicTimer: number | undefined;
     setWsSubscribeFailures([]);
@@ -1308,6 +1313,55 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         },
       );
 
+    void bridge
+      .onMobileMonitoringStatus?.((st) => {
+        if (!mounted) return;
+        setMobileStatus(st);
+        if (st.postNotificationsGranted) {
+          setAndroidNotifWarning(null);
+        }
+        if (st.lastStopReason === 'timeout_data_sync_6h' && !st.foregroundServiceActive) {
+          setDismissedMobileAlertBanner(false);
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenMobileStatus = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onMobileMonitoringStatus subscribe failed:', err);
+        },
+      );
+
+    void bridge
+      .onAndroidNotificationStatus?.((ev) => {
+        if (!mounted) return;
+        if (ev.posted) {
+          setAndroidNotifWarning(null);
+          setMobileStatus((prev) =>
+            prev ? { ...prev, postNotificationsGranted: true } : prev,
+          );
+        } else if (ev.error) {
+          setAndroidNotifWarning(ev.error);
+          setDismissedMobileAlertBanner(false);
+          if (!ev.permissionGranted) {
+            setMobileStatus((prev) =>
+              prev ? { ...prev, postNotificationsGranted: false } : prev,
+            );
+          }
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenAndroidNotifStatus = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onAndroidNotificationStatus subscribe failed:', err);
+        },
+      );
+
     endpointPeriodicTimer = window.setInterval(() => {
       if (!mounted || proxySwitchingRef.current) return;
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -1337,6 +1391,47 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           setIgnoredUpdateVersion(v && v.trim() ? v.trim() : null);
         } catch {
           // Ignore storage read errors
+        }
+        if (!prof.sandbox && bridge.getMobileMonitoringStatus) {
+          void bridge
+            .getMobileMonitoringStatus()
+            .then(async (mst) => {
+              if (!mounted) return;
+              setMobileStatus(mst);
+              if (mst.supported && !mst.postNotificationsGranted && mst.sdkInt >= 33) {
+                let alreadyPrompted = false;
+                const promptKey = getProfileScopedStorageKey(
+                  'bcm.android_notif_perm_prompted',
+                  prof.profile,
+                );
+                try {
+                  alreadyPrompted = window.localStorage.getItem(promptKey) === '1';
+                } catch {
+                  // Ignore storage access errors
+                }
+                if (!alreadyPrompted && bridge.requestMobileNotificationPermission) {
+                  try {
+                    window.localStorage.setItem(promptKey, '1');
+                  } catch {
+                    // Ignore storage write errors
+                  }
+                  try {
+                    const updated = await bridge.requestMobileNotificationPermission();
+                    if (mounted) {
+                      setMobileStatus(updated);
+                      if (updated.postNotificationsGranted) {
+                        setAndroidNotifWarning(null);
+                      }
+                    }
+                  } catch (err) {
+                    console.warn('[bcm] startup requestMobileNotificationPermission failed:', err);
+                  }
+                }
+              }
+            })
+            .catch((err) => {
+              console.warn('[bcm] startup getMobileMonitoringStatus failed:', err);
+            });
         }
         if (!prof.sandbox) {
           const seq = ++updateCheckSeqRef.current;
@@ -1421,6 +1516,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlistenDeriv?.();
       unlistenSquarePost?.();
       unlistenUpdateProgress?.();
+      unlistenMobileStatus?.();
+      unlistenAndroidNotifStatus?.();
     };
   }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
 
@@ -2431,6 +2528,97 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           </div>
         </div>
       )}
+
+      {!dismissedMobileAlertBanner &&
+        (androidNotifWarning ||
+          (mobileStatus?.supported &&
+            ((!mobileStatus.postNotificationsGranted && mobileStatus.sdkInt >= 33) ||
+              (mobileStatus.lastStopReason === 'timeout_data_sync_6h' &&
+                !mobileStatus.foregroundServiceActive)))) && (
+          <div
+            role="status"
+            data-testid="android-mobile-alert-banner"
+            style={{
+              padding: '8px 16px',
+              background: 'rgba(240, 185, 11, 0.12)',
+              borderBottom: '1px solid var(--color-Line)',
+              color: 'var(--color-PrimaryYellow)',
+              fontSize: 12,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span>
+              {mobileStatus?.lastStopReason === 'timeout_data_sync_6h' &&
+              !mobileStatus.foregroundServiceActive
+                ? '安卓后台保活已达到 Android 15+ dataSync 每 24 小时 6 小时系统限制并暂停，请重新开启保活或配置 ntfy/微信强提醒。'
+                : androidNotifWarning ||
+                  'Android 系统通知权限未授予，切后台后将无法弹出状态栏行情与跟单告警，请授予通知权限。'}
+            </span>
+            <div style={{ display: 'flex', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+              {mobileStatus?.supported &&
+                !mobileStatus.postNotificationsGranted &&
+                bridge.requestMobileNotificationPermission && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => {
+                      void bridge
+                        .requestMobileNotificationPermission!()
+                        .then((st) => {
+                          setMobileStatus(st);
+                          if (st.postNotificationsGranted) {
+                            setAndroidNotifWarning(null);
+                          }
+                        })
+                        .catch((err) => {
+                          console.warn('[bcm] banner requestMobileNotificationPermission failed:', err);
+                        });
+                    }}
+                  >
+                    开启通知权限
+                  </button>
+                )}
+              {mobileStatus?.lastStopReason === 'timeout_data_sync_6h' &&
+                !mobileStatus.foregroundServiceActive &&
+                bridge.setMobileBackgroundService && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => {
+                      void bridge
+                        .setMobileBackgroundService!(true)
+                        .then((st) => {
+                          setMobileStatus(st);
+                        })
+                        .catch((err) => {
+                          console.warn('[bcm] banner resume keepalive failed:', err);
+                        });
+                    }}
+                  >
+                    恢复后台保活
+                  </button>
+                )}
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => openDrawer('notify')}
+              >
+                前往通知设置
+              </button>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => setDismissedMobileAlertBanner(true)}
+              >
+                知道了
+              </button>
+            </div>
+          </div>
+        )}
 
       {isOffline && (
         <div

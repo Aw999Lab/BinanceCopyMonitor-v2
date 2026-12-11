@@ -138,6 +138,12 @@ const rawDefaultBridge: BcmBridge = {
     }
   },
 
+  async saveSecretsBatch(entries: import('./types').SecretBatchEntry[]) {
+    if (isTauriRuntime()) {
+      await invoke('save_secrets_batch', { entries });
+    }
+  },
+
   async getSecretStatus() {
     if (isTauriRuntime()) {
       return invoke<SecretStatus>('get_secret_status');
@@ -1246,6 +1252,29 @@ const rawDefaultBridge: BcmBridge = {
       ignoringBatteryOptimizations: true,
       sdkInt: 0,
     };
+  },
+
+  async onMobileMonitoringStatus(cb: (status: MobileMonitoringStatus) => void) {
+    if (isTauriRuntime()) {
+      return listen<MobileMonitoringStatus>('mobile-monitoring-status', (ev) => {
+        cb(ev.payload);
+      });
+    }
+    return () => {};
+  },
+
+  async onAndroidNotificationStatus(
+    cb: (status: import('./types').AndroidNotificationStatusEvent) => void,
+  ) {
+    if (isTauriRuntime()) {
+      return listen<import('./types').AndroidNotificationStatusEvent>(
+        'android-notification-status',
+        (ev) => {
+          cb(ev.payload);
+        },
+      );
+    }
+    return () => {};
   },
 };
 

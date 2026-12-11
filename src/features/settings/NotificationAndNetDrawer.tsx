@@ -1,6 +1,10 @@
 import { memo, useEffect, useId, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
-import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
+import {
+  formatSecretStatusLabel,
+  saveSecretsAtomically,
+  summarizeUndecryptableKeys,
+} from '../../bridge/secretFormat';
 import {
   handleTablistKeyDown,
   hasModifierKey,
@@ -411,20 +415,41 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           );
         }
       });
-    if (bridge.getMobileMonitoringStatus) {
-      void bridge
-        .getMobileMonitoringStatus()
-        .then((mst) => {
-          if (!cancelled) setMobileStatus(mst);
-        })
-        .catch((err) => {
-          console.warn('[bcm] getMobileMonitoringStatus failed:', err);
-        });
-    }
     return () => {
       cancelled = true;
     };
   }, [open, bridge, initialSecretStatus, initialSecretStatusUpdatedAtMs, onSecretStatusChange]);
+
+  useEffect(() => {
+    if (!open || !bridge.getMobileMonitoringStatus) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .getMobileMonitoringStatus()
+      .then((mst) => {
+        if (!cancelled) setMobileStatus(mst);
+      })
+      .catch((err) => {
+        console.warn('[bcm] getMobileMonitoringStatus failed:', err);
+      });
+    void bridge
+      .onMobileMonitoringStatus?.((mst) => {
+        if (!cancelled) setMobileStatus(mst);
+      })
+      ?.then(
+        (fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onMobileMonitoringStatus failed:', err);
+        },
+      );
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [open, bridge]);
 
   useEffect(() => {
     if (!open) return;
@@ -543,9 +568,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const seq = ++secretActionSeqRef.current;
     secretActionPendingRef.current = true;
     try {
-      for (const k of keys) {
-        await bridge.saveSecret(k, '');
-      }
+      await saveSecretsAtomically(
+        bridge,
+        keys.map((k) => ({ key: k, value: '' })),
+      );
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
@@ -684,21 +710,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const epoch = openEpochRef.current;
     const seq = ++secretActionSeqRef.current;
     secretActionPendingRef.current = true;
-    let savedAny = false;
+    const entries: Array<{ key: SecretKey; value: string }> = [];
+    if (token) entries.push({ key: 'wxpusher_app_token', value: token });
+    if (uid) entries.push({ key: 'wxpusher_uid', value: uid });
     try {
-      if (token) {
-        await bridge.saveSecret('wxpusher_app_token', token);
-        if (isDrawerEpochActive(epoch)) {
-          setWxAppTokenInput('');
-        }
-        savedAny = true;
-      }
-      if (uid) {
-        await bridge.saveSecret('wxpusher_uid', uid);
-        if (isDrawerEpochActive(epoch)) {
-          setWxUidInput('');
-        }
-        savedAny = true;
+      await saveSecretsAtomically(bridge, entries);
+      if (isDrawerEpochActive(epoch)) {
+        if (token) setWxAppTokenInput('');
+        if (uid) setWxUidInput('');
       }
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       const st = await refreshSecrets(epoch);
@@ -719,11 +738,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         setFeedbackMsg('WxPusher AppToken 已加密保存（请继续补充 UID 后即可测试）');
       }
     } catch (err) {
-      if (savedAny && isDrawerEpochActive(epoch)) {
-        await refreshSecrets(epoch).catch((refreshErr) => {
-          console.warn('[bcm] refreshSecrets after WxPusher error failed:', refreshErr);
-        });
-      }
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
@@ -767,25 +781,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const epoch = openEpochRef.current;
     const seq = ++secretActionSeqRef.current;
     secretActionPendingRef.current = true;
-    let savedAny = false;
+    const entries: Array<{ key: SecretKey; value: string }> = [];
+    if (key) entries.push({ key: 'binance_readonly_api_key', value: key });
+    if (sec) entries.push({ key: 'binance_readonly_api_secret', value: sec });
     try {
-      if (key) {
-        await bridge.saveSecret('binance_readonly_api_key', key);
-        savedAny = true;
-        if (isDrawerEpochActive(epoch)) {
-          setBnReadOnlyKeyInput('');
-        }
+      await saveSecretsAtomically(bridge, entries);
+      if (isDrawerEpochActive(epoch)) {
+        if (key) setBnReadOnlyKeyInput('');
+        if (sec) setBnReadOnlySecretInput('');
       }
-      if (sec) {
-        await bridge.saveSecret('binance_readonly_api_secret', sec);
-        savedAny = true;
-        if (isDrawerEpochActive(epoch)) {
-          setBnReadOnlySecretInput('');
-        }
-      }
-      if (savedAny) {
-        onPersonalReadonlySecretsMutated?.();
-      }
+      onPersonalReadonlySecretsMutated?.();
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
@@ -795,11 +800,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         : '（请开启上方「启用个人只读 API 仓位对照」开关后即可测试或对照）';
       setFeedbackMsg(`个人只读 Binance API 密钥已通过 ${backend} 加密保存${switchHint}`);
     } catch (err) {
-      if (savedAny && isDrawerEpochActive(epoch)) {
-        await refreshSecrets(epoch).catch((refreshErr) => {
-          console.warn('[bcm] refreshSecrets after readonly API error failed:', refreshErr);
-        });
-      }
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
@@ -818,11 +818,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const epoch = openEpochRef.current;
     const seq = ++secretActionSeqRef.current;
     secretActionPendingRef.current = true;
-    let clearedAny = false;
     try {
-      await bridge.saveSecret('binance_readonly_api_key', '');
-      clearedAny = true;
-      await bridge.saveSecret('binance_readonly_api_secret', '');
+      await saveSecretsAtomically(bridge, [
+        { key: 'binance_readonly_api_key', value: '' },
+        { key: 'binance_readonly_api_secret', value: '' },
+      ]);
       onPersonalReadonlySecretsMutated?.();
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       await refreshSecrets(epoch);
@@ -831,14 +831,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
       }
     } catch (err) {
-      if (clearedAny) {
-        onPersonalReadonlySecretsMutated?.();
-      }
-      if (isDrawerEpochActive(epoch)) {
-        await refreshSecrets(epoch).catch((refreshErr) => {
-          console.warn('[bcm] refreshSecrets after clear readonly API error failed:', refreshErr);
-        });
-      }
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     } finally {
@@ -1764,6 +1756,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       </button>
                     )}
                   </div>
+                  {mobileStatus.lastStopReason === 'timeout_data_sync_6h' && !mobileStatus.foregroundServiceActive && (
+                    <div
+                      data-testid="android-timeout-warning"
+                      style={{
+                        fontSize: 11,
+                        lineHeight: '16px',
+                        color: 'var(--color-PrimaryYellow)',
+                        background: 'rgba(240, 185, 11, 0.1)',
+                        border: '1px solid rgba(240, 185, 11, 0.35)',
+                        borderRadius: 4,
+                        padding: '6px 8px',
+                      }}
+                    >
+                      受 Android 15+ 系统 dataSync 前台服务每 24 小时 6 小时配额限制，后台保活已自动暂停；可点击下方开关尝试恢复，或配置下方 ntfy/微信强提醒兜底。
+                    </div>
+                  )}
                   <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                     <span>
                       开启后台保活前台服务（常驻通知防杀后台）
@@ -1775,15 +1783,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       type="checkbox"
                       aria-label="开启安卓后台保活前台服务"
                       disabled={!settingsReady || mobileBusy || !bridge.setMobileBackgroundService}
-                      checked={Boolean(settings.android_bg_keepalive_enabled || mobileStatus.foregroundServiceActive)}
+                      checked={mobileStatus.foregroundServiceActive}
                       onChange={(e) => {
                         const nextEnabled = e.target.checked;
                         void runMobileAction(
                           () => bridge.setMobileBackgroundService!(nextEnabled),
-                          (st) =>
-                            st.foregroundServiceActive
-                              ? '已启动安卓后台持续监控服务'
-                              : '已停止安卓后台持续监控服务',
+                          (st) => {
+                            if (nextEnabled && st.foregroundServiceActive) {
+                              return st.postNotificationsGranted
+                                ? '已启动安卓后台持续监控服务'
+                                : '已启动安卓后台持续监控服务，但系统通知权限未授予（请点击上方「开启系统通知权限」）';
+                            }
+                            if (nextEnabled && !st.foregroundServiceActive) {
+                              return '安卓后台监控服务未能立即启动，请检查系统通知权限或稍后重试';
+                            }
+                            return '已停止安卓后台持续监控服务';
+                          },
                         );
                       }}
                       style={{ accentColor: '#FCD535', flexShrink: 0 }}

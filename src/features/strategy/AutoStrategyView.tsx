@@ -1,7 +1,11 @@
 import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import './strategy.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
-import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
+import {
+  formatSecretStatusLabel,
+  saveSecretsAtomically,
+  summarizeUndecryptableKeys,
+} from '../../bridge/secretFormat';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
@@ -981,12 +985,16 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   const persistSecretsAndRefreshStatus = async (entries: SecretSaveEntry[]) => {
     const secSeq = ++secretStatusSeqRef.current;
-    for (const entry of entries) {
-      const trimmed = entry.raw.trim();
-      if (!trimmed) continue;
-      await bridge.saveSecret(entry.key, trimmed);
-      if (!mountedRef.current) return;
-      entry.clear();
+    const toSave = entries
+      .map((entry) => ({ entry, trimmed: entry.raw.trim() }))
+      .filter((item) => item.trimmed.length > 0);
+    await saveSecretsAtomically(
+      bridge,
+      toSave.map((item) => ({ key: item.entry.key, value: item.trimmed })),
+    );
+    if (!mountedRef.current) return;
+    for (const item of toSave) {
+      item.entry.clear();
     }
     try {
       const refreshed = await bridge.getSecretStatus();

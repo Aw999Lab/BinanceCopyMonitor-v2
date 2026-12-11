@@ -218,6 +218,18 @@ export interface MobileMonitoringStatus {
   foregroundServiceActive: boolean;
   ignoringBatteryOptimizations: boolean;
   sdkInt: number;
+  lastStopReason?: string | null;
+}
+
+export interface AndroidNotificationStatusEvent {
+  posted: boolean;
+  permissionGranted: boolean;
+  error?: string;
+}
+
+export interface SecretBatchEntry {
+  key: SecretKey;
+  value: string;
 }
 
 export interface BcmBridge {
@@ -228,6 +240,7 @@ export interface BcmBridge {
   saveSettings(settings: AppSettings): Promise<void>;
   onSettingsUpdated?(cb: (settings: AppSettings) => void): Promise<() => void>;
   saveSecret(key: SecretKey, value: string): Promise<void>;
+  saveSecretsBatch?(entries: SecretBatchEntry[]): Promise<void>;
   getSecretStatus(): Promise<SecretStatus>;
   testChannel(kind: ChannelKind): Promise<TestChannelResult>;
   testCoinGlassApiKey?(): Promise<TestChannelResult>;
@@ -334,4 +347,6 @@ export interface BcmBridge {
   setMobileBackgroundService?(enabled: boolean): Promise<MobileMonitoringStatus>;
   openMobileBatteryOptimizationSettings?(): Promise<MobileMonitoringStatus>;
   openMobileNotificationSettings?(): Promise<MobileMonitoringStatus>;
+  onMobileMonitoringStatus?(cb: (status: MobileMonitoringStatus) => void): Promise<() => void>;
+  onAndroidNotificationStatus?(cb: (status: AndroidNotificationStatusEvent) => void): Promise<() => void>;
 }

@@ -75,6 +75,21 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     }
   };
 
+  const saveSecretsBatch: NonNullable<BcmBridge['saveSecretsBatch']> = async (entries) => {
+    invalidateAll();
+    try {
+      if (bridge.saveSecretsBatch) {
+        await bridge.saveSecretsBatch(entries);
+      } else {
+        for (const entry of entries) {
+          await bridge.saveSecret(entry.key, entry.value);
+        }
+      }
+    } finally {
+      invalidateAll();
+    }
+  };
+
   const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period, force) => {
     const callRaw = () =>
       period === undefined
@@ -143,6 +158,7 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
       if (prop === 'getSecretStatus') return getSecretStatus;
       if (prop === 'saveSettings') return saveSettings;
       if (prop === 'saveSecret') return saveSecret;
+      if (prop === 'saveSecretsBatch') return saveSecretsBatch;
       const val = Reflect.get(target, prop, receiver);
       return typeof val === 'function' ? val.bind(target) : val;
     },

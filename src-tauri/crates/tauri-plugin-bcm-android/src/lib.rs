@@ -15,6 +15,28 @@ pub struct MobileMonitoringStatus {
     pub foreground_service_active: bool,
     pub ignoring_battery_optimizations: bool,
     pub sdk_int: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidNativeEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_service_active: Option<bool>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+struct NativeEventsResponse {
+    #[serde(default)]
+    events: Vec<AndroidNativeEvent>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,7 +79,23 @@ impl<R: Runtime> BcmAndroid<R> {
             foreground_service_active: false,
             ignoring_battery_optimizations: true,
             sdk_int: 0,
+            last_stop_reason: None,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn await_native_events(&self) -> Result<Vec<AndroidNativeEvent>, String> {
+        let res: NativeEventsResponse = self
+            .mobile_handle
+            .run_mobile_plugin_async("awaitNativeEvents", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("监听安卓原生状态事件失败: {e}"))?;
+        Ok(res.events)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn await_native_events(&self) -> Result<Vec<AndroidNativeEvent>, String> {
+        Ok(Vec::new())
     }
 
     #[cfg(target_os = "android")]
@@ -187,6 +225,7 @@ mod tests {
         assert!(manifest.contains("android.permission.FOREGROUND_SERVICE"));
         assert!(manifest.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"));
         assert!(manifest.contains("android.permission.WAKE_LOCK"));
+        assert!(manifest.contains("android.permission.ACCESS_NETWORK_STATE"));
         assert!(manifest.contains(r#"android:foregroundServiceType="dataSync""#));
         assert!(manifest.contains("BcmMonitorForegroundService"));
 
@@ -195,10 +234,16 @@ mod tests {
         assert!(kt_plugin.contains("requestNotificationPermission"));
         assert!(kt_plugin.contains("startForegroundService"));
         assert!(kt_plugin.contains("openBatteryOptimizationSettings"));
+        assert!(kt_plugin.contains("awaitNativeEvents"));
+        assert!(kt_plugin.contains("NetworkCallback"));
+        assert!(kt_plugin.contains("allocateNotificationId"));
 
         let kt_service = include_str!("../android/src/main/java/BcmMonitorForegroundService.kt");
         assert!(kt_service.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"));
         assert!(kt_service.contains("PARTIAL_WAKE_LOCK"));
+        assert!(kt_service.contains("WifiManager.WifiLock"));
+        assert!(kt_service.contains("awaitNextStart"));
+        assert!(kt_service.contains("timeout_data_sync_6h"));
         assert!(kt_service.contains("BCM Terminal 正在后台监控行情与跟单"));
     }
 
@@ -210,11 +255,13 @@ mod tests {
             foreground_service_active: true,
             ignoring_battery_optimizations: false,
             sdk_int: 34,
+            last_stop_reason: Some("timeout_data_sync_6h".into()),
         };
         let json = serde_json::to_string(&st).expect("serialize");
         assert!(json.contains(r#""postNotificationsGranted":false"#));
         assert!(json.contains(r#""foregroundServiceActive":true"#));
         assert!(json.contains(r#""ignoringBatteryOptimizations":false"#));
         assert!(json.contains(r#""sdkInt":34"#));
+        assert!(json.contains(r#""lastStopReason":"timeout_data_sync_6h""#));
     }
 }

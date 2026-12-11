@@ -128,6 +128,18 @@ pub struct LocalKeyAeadCipher {
     rng: ring::rand::SystemRandom,
 }
 
+pub struct LocalKeyAeadInit {
+    pub cipher: LocalKeyAeadCipher,
+    pub created_new_key: bool,
+    pub quarantined_corrupt_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MasterKeyStatus {
+    pub created_new_key: bool,
+    pub quarantined_corrupt_key: bool,
+}
+
 impl LocalKeyAeadCipher {
     pub fn from_key_bytes(key_bytes: &[u8; 32]) -> Result<Self, StorageError> {
         let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key_bytes)
@@ -148,16 +160,23 @@ impl LocalKeyAeadCipher {
     }
 
     pub fn from_or_create_key_file(key_path: &std::path::Path) -> Result<Self, StorageError> {
-        Self::from_or_create_key_file_with_options(key_path, true)
+        Ok(Self::from_or_create_key_file_with_status(key_path)?.cipher)
     }
 
-    pub(crate) fn from_or_create_key_file_with_options(
+    pub fn from_or_create_key_file_with_status(
+        key_path: &std::path::Path,
+    ) -> Result<LocalKeyAeadInit, StorageError> {
+        Self::from_or_create_key_file_with_options_and_status(key_path, true)
+    }
+
+    pub(crate) fn from_or_create_key_file_with_options_and_status(
         key_path: &std::path::Path,
         allow_hard_link: bool,
-    ) -> Result<Self, StorageError> {
+    ) -> Result<LocalKeyAeadInit, StorageError> {
         use ring::rand::SecureRandom;
         use std::io::Write;
 
+        let mut quarantined_corrupt_key = false;
         match std::fs::symlink_metadata(key_path) {
             Ok(_meta) => {
                 #[cfg(unix)]
@@ -178,7 +197,11 @@ impl LocalKeyAeadCipher {
                         if raw.len() == 32 {
                             let mut arr = Zeroizing::new([0u8; 32]);
                             arr.copy_from_slice(&raw);
-                            return Self::from_key_bytes(&arr);
+                            return Ok(LocalKeyAeadInit {
+                                cipher: Self::from_key_bytes(&arr)?,
+                                created_new_key: false,
+                                quarantined_corrupt_key: false,
+                            });
                         }
                         drop(raw);
                         if crate::quarantine_file_with_timestamp(
@@ -191,6 +214,7 @@ impl LocalKeyAeadCipher {
                                 "failed to quarantine corrupted master key".into(),
                             ));
                         }
+                        quarantined_corrupt_key = true;
                         eprintln!(
                             "[bcm-storage] quarantined corrupted .master.key and regenerating clean key"
                         );
@@ -326,12 +350,20 @@ impl LocalKeyAeadCipher {
             if raw.len() == 32 {
                 let mut arr = Zeroizing::new([0u8; 32]);
                 arr.copy_from_slice(&raw);
-                return Self::from_key_bytes(&arr);
+                return Ok(LocalKeyAeadInit {
+                    cipher: Self::from_key_bytes(&arr)?,
+                    created_new_key: false,
+                    quarantined_corrupt_key,
+                });
             }
             return Err(StorageError::SecretDecryptFailed);
         }
 
-        Self::from_key_bytes(&key_bytes)
+        Ok(LocalKeyAeadInit {
+            cipher: Self::from_key_bytes(&key_bytes)?,
+            created_new_key: true,
+            quarantined_corrupt_key,
+        })
     }
 }
 
@@ -384,16 +416,30 @@ impl SecretCipher for LocalKeyAeadCipher {
 pub fn platform_cipher_for_db(
     db_path: &std::path::Path,
 ) -> Result<std::sync::Arc<dyn SecretCipher>, StorageError> {
+    Ok(platform_cipher_for_db_with_status(db_path)?.0)
+}
+
+pub fn platform_cipher_for_db_with_status(
+    db_path: &std::path::Path,
+) -> Result<(std::sync::Arc<dyn SecretCipher>, MasterKeyStatus), StorageError> {
     #[cfg(windows)]
     {
         let _ = db_path;
-        Ok(std::sync::Arc::new(DpapiCipher))
+        Ok((
+            std::sync::Arc::new(DpapiCipher),
+            MasterKeyStatus::default(),
+        ))
     }
     #[cfg(not(windows))]
     {
         let key_path = db_path.with_extension("master.key");
-        Ok(std::sync::Arc::new(
-            LocalKeyAeadCipher::from_or_create_key_file(&key_path)?,
+        let init = LocalKeyAeadCipher::from_or_create_key_file_with_status(&key_path)?;
+        Ok((
+            std::sync::Arc::new(init.cipher),
+            MasterKeyStatus {
+                created_new_key: init.created_new_key,
+                quarantined_corrupt_key: init.quarantined_corrupt_key,
+            },
         ))
     }
 }
