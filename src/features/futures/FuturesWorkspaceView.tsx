@@ -43,7 +43,6 @@ import {
 } from '../../design-system/icons';
 import {
   type BenchmarkSymbolPositionSummary,
-  type CopySizerPrefs,
   type EntryPriceDiffEvaluation,
   MAX_COPY_CAPITAL_USDT,
   MAX_STOP_LOSS_PCT,
@@ -57,7 +56,7 @@ import {
   evaluateEntryPriceDiff,
   getCopySizerStorageKey,
   isKnownSymbolTradeSpec,
-  loadCopySizerPrefs,
+  loadCopySizerStorageState,
   parseCopySizerStorageRaw,
   saveCopySizerPrefs,
   summarizeBenchmarkSymbolPositions,
@@ -373,7 +372,11 @@ export interface FuturesViewPrefs {
   copyRatio: number;
   capitalInput: string;
   stopLossPctInput: string;
+  pendingCopySizerFields?: Array<'capitalInput' | 'copyRatio' | 'stopLossPctInput'>;
 }
+
+const COPY_SIZER_FUTURE_VERSION_WARNING =
+  '检测到高版本客户端写入的算仓偏好，已开启只读保护以防降级覆盖（升级客户端后可继续保存）';
 
 const MARKET_CACHE_TTL_MS = 5_000;
 const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
@@ -2953,9 +2956,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     initialViewPrefs?.showMaLines ?? true,
   );
 
-  const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() =>
-    storageProfileReady ? loadCopySizerPrefs(storageProfile) : { ...DEFAULT_COPY_SIZER_PREFS },
+  const [initialCopySizerState] = useState(() =>
+    storageProfileReady
+      ? loadCopySizerStorageState(storageProfile)
+      : { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: false, futureVersion: false },
   );
+  const initialCopySizerPrefs = initialCopySizerState.prefs;
   const [copyRatio, setCopyRatio] = useState<number>(
     initialViewPrefs?.copyRatio ?? initialCopySizerPrefs.copyRatio,
   );
@@ -2965,12 +2971,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [stopLossPctInput, setStopLossPctInput] = useState<string>(
     initialViewPrefs?.stopLossPctInput ?? initialCopySizerPrefs.stopLossPctInput,
   );
-  const [copySizerStorageWarning, setCopySizerStorageWarning] = useState<string | null>(null);
-  const hasEditedCopySizerRef = useRef(false);
+  const [copySizerStorageWarning, setCopySizerStorageWarning] = useState<string | null>(() =>
+    initialCopySizerState.futureVersion ? COPY_SIZER_FUTURE_VERSION_WARNING : null,
+  );
+  const initialPendingCopyFields = initialViewPrefs?.pendingCopySizerFields;
+  const hasEditedCopySizerRef = useRef(
+    Boolean(initialPendingCopyFields && initialPendingCopyFields.length > 0),
+  );
   const userEditedCopyFieldsRef = useRef<Set<'capitalInput' | 'copyRatio' | 'stopLossPctInput'>>(
-    new Set(),
+    new Set(initialPendingCopyFields ?? []),
   );
   const hydratedCopySizerKeyRef = useRef<string | null>(
+    storageProfileReady ? getCopySizerStorageKey(storageProfile) : null,
+  );
+  const [hydratedCopySizerStorageKey, setHydratedCopySizerStorageKey] = useState<string | null>(() =>
     storageProfileReady ? getCopySizerStorageKey(storageProfile) : null,
   );
   const handleCapitalInputChange = useCallback((val: string) => {
@@ -3238,9 +3252,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     midTab,
     depthMode,
     tickMult,
-    ...(hydratedCopySizerKeyRef.current !== null || hasEditedCopySizerRef.current
+    ...(hydratedCopySizerKeyRef.current !== null
       ? { copyRatio, capitalInput, stopLossPctInput }
-      : {}),
+      : {
+          ...(userEditedCopyFieldsRef.current.has('copyRatio') ? { copyRatio } : {}),
+          ...(userEditedCopyFieldsRef.current.has('capitalInput') ? { capitalInput } : {}),
+          ...(userEditedCopyFieldsRef.current.has('stopLossPctInput')
+            ? { stopLossPctInput }
+            : {}),
+          ...(userEditedCopyFieldsRef.current.size > 0
+            ? { pendingCopySizerFields: Array.from(userEditedCopyFieldsRef.current) }
+            : {}),
+        }),
   });
 
   const currentMarketKey = `${activeSymbolNorm}:${interval}`;
@@ -3290,9 +3313,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     midTab,
     depthMode,
     tickMult,
-    ...(hydratedCopySizerKeyRef.current !== null || hasEditedCopySizerRef.current
+    ...(hydratedCopySizerKeyRef.current !== null
       ? { copyRatio, capitalInput, stopLossPctInput }
-      : {}),
+      : {
+          ...(userEditedCopyFieldsRef.current.has('copyRatio') ? { copyRatio } : {}),
+          ...(userEditedCopyFieldsRef.current.has('capitalInput') ? { capitalInput } : {}),
+          ...(userEditedCopyFieldsRef.current.has('stopLossPctInput')
+            ? { stopLossPctInput }
+            : {}),
+          ...(userEditedCopyFieldsRef.current.size > 0
+            ? { pendingCopySizerFields: Array.from(userEditedCopyFieldsRef.current) }
+            : {}),
+        }),
   };
 
   const persistLiveMarketToCache = (
@@ -3729,6 +3761,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       return;
     }
     void loadMarketData(activeSymbolNorm, interval, true);
+    retryDerivativesRef.current?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resumeResyncSeq]);
 
@@ -3746,7 +3779,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const targetKey = getCopySizerStorageKey(storageProfile);
     if (hydratedCopySizerKeyRef.current === targetKey) return;
     hydratedCopySizerKeyRef.current = targetKey;
-    const loaded = loadCopySizerPrefs(storageProfile);
+    const loadedState = loadCopySizerStorageState(storageProfile);
+    const loaded = loadedState.prefs;
+    if (loadedState.futureVersion) {
+      setCopySizerStorageWarning(COPY_SIZER_FUTURE_VERSION_WARNING);
+    } else {
+      setCopySizerStorageWarning((prev) =>
+        prev === COPY_SIZER_FUTURE_VERSION_WARNING ? null : prev,
+      );
+    }
     if (!userEditedCopyFieldsRef.current.has('capitalInput')) {
       setCapitalInput(initialViewPrefs?.capitalInput ?? loaded.capitalInput);
     }
@@ -3756,6 +3797,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     if (!userEditedCopyFieldsRef.current.has('stopLossPctInput')) {
       setStopLossPctInput(initialViewPrefs?.stopLossPctInput ?? loaded.stopLossPctInput);
     }
+    setHydratedCopySizerStorageKey(targetKey);
   }, [storageProfile, storageProfileReady, initialViewPrefs]);
 
   useEffect(() => {
@@ -3765,6 +3807,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (ev.key !== targetKey) return;
       const parsed = parseCopySizerStorageRaw(ev.newValue);
       if (parsed.parseFailed) return;
+      if (parsed.futureVersion) {
+        setCopySizerStorageWarning(COPY_SIZER_FUTURE_VERSION_WARNING);
+      } else {
+        setCopySizerStorageWarning((prev) =>
+          prev === COPY_SIZER_FUTURE_VERSION_WARNING ? null : prev,
+        );
+      }
       hasEditedCopySizerRef.current = false;
       userEditedCopyFieldsRef.current.clear();
       setCapitalInput(parsed.prefs.capitalInput);
@@ -3777,6 +3826,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   useEffect(() => {
     if (!storageProfileReady || !hasEditedCopySizerRef.current) return;
+    const targetKey = getCopySizerStorageKey(storageProfile);
+    if (hydratedCopySizerStorageKey !== targetKey) return;
     const saved = saveCopySizerPrefs(
       {
         capitalInput,
@@ -3788,13 +3839,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setCopySizerStorageWarning(
       saved.ok
         ? null
-        : '本地算仓偏好保存失败（存储空间受限或已禁用），当前设置仅在本次会话保留',
+        : saved.futureVersionBlocked
+          ? COPY_SIZER_FUTURE_VERSION_WARNING
+          : '本地算仓偏好保存失败（存储空间受限或已禁用），当前设置仅在本次会话保留',
     );
     onChangeViewPrefs?.(viewPrefsRef.current);
-  }, [capitalInput, copyRatio, stopLossPctInput, onChangeViewPrefs, storageProfile, storageProfileReady]);
+  }, [
+    capitalInput,
+    copyRatio,
+    stopLossPctInput,
+    onChangeViewPrefs,
+    storageProfile,
+    storageProfileReady,
+    hydratedCopySizerStorageKey,
+  ]);
 
   useEffect(() => {
     return () => {
+      cleanupDragRef.current?.();
       marketReqSeq.current += 1;
       derivReqSeq.current += 1;
       compareReqSeq.current += 1;

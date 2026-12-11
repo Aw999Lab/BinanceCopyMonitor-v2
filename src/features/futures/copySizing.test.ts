@@ -488,7 +488,10 @@ describe('copySizerPrefs persistence (#133)', () => {
 
     const parsed = parseCopySizerStorageRaw(futureRaw);
     expect(parsed.futureVersion).toBe(true);
-    expect(saveCopySizerPrefs({ capitalInput: '1000' })).toEqual({ ok: false });
+    expect(saveCopySizerPrefs({ capitalInput: '1000' })).toEqual({
+      ok: false,
+      futureVersionBlocked: true,
+    });
     expect(window.localStorage.getItem(COPY_SIZER_STORAGE_KEY)).toBe(futureRaw);
   });
 

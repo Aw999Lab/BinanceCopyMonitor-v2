@@ -678,21 +678,32 @@ export function parseCopySizerStorageRaw(raw: string | null): {
   }
 }
 
-/** Load persisted proportional copy-sizer preferences from localStorage. */
-export function loadCopySizerPrefs(profile?: string | null): CopySizerPrefs {
+export interface CopySizerStorageState {
+  prefs: CopySizerPrefs;
+  parseFailed: boolean;
+  futureVersion: boolean;
+}
+
+/** Load persisted proportional copy-sizer preferences and schema status from localStorage. */
+export function loadCopySizerStorageState(profile?: string | null): CopySizerStorageState {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return { ...DEFAULT_COPY_SIZER_PREFS };
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: false, futureVersion: false };
   }
   try {
-    return parseCopySizerStorageRaw(window.localStorage.getItem(getCopySizerStorageKey(profile)))
-      .prefs;
+    return parseCopySizerStorageRaw(window.localStorage.getItem(getCopySizerStorageKey(profile)));
   } catch {
-    return { ...DEFAULT_COPY_SIZER_PREFS };
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true, futureVersion: false };
   }
+}
+
+/** Load persisted proportional copy-sizer preferences from localStorage. */
+export function loadCopySizerPrefs(profile?: string | null): CopySizerPrefs {
+  return loadCopySizerStorageState(profile).prefs;
 }
 
 export interface StorageSaveResult {
   ok: boolean;
+  futureVersionBlocked?: boolean;
 }
 
 /** Persist valid copy-sizer fields to localStorage in versioned envelope without overwriting prior valid values with empty drafts or future schemas. */
@@ -708,7 +719,7 @@ export function saveCopySizerPrefs(
     const existingRaw = window.localStorage.getItem(key);
     const existingParsed = parseCopySizerStorageRaw(existingRaw);
     if (existingParsed.futureVersion) {
-      return { ok: false };
+      return { ok: false, futureVersionBlocked: true };
     }
     const next = sanitizeCopySizerPrefs(prefs, existingParsed.prefs);
     const envelope: CopySizerStorageEnvelope = {

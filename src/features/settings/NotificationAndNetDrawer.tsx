@@ -221,6 +221,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const installUpdateBtnRef = useRef<HTMLButtonElement | null>(null);
   const restoreInstallTriggerFocusRef = useRef(false);
   const prevConfirmingInstallRef = useRef(false);
+  const confirmInstallClickLockRef = useRef(false);
+  const clampedUpdatePercent =
+    updateProgress?.percent != null && Number.isFinite(updateProgress.percent)
+      ? Math.max(0, Math.min(100, updateProgress.percent))
+      : null;
   const confirmingInstallOpen = Boolean(
     confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate,
   );
@@ -236,7 +241,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       openReleaseSeqRef.current += 1;
       setOpenReleaseError(null);
     }
-  }, [open, activeTab, updateInfo?.supported, updateInfo?.update_available, installingUpdate]);
+    if (!confirmingInstall && !installingUpdate) {
+      confirmInstallClickLockRef.current = false;
+    }
+  }, [open, activeTab, updateInfo?.supported, updateInfo?.update_available, installingUpdate, confirmingInstall]);
 
   useEffect(() => {
     if (confirmingInstallOpen && !prevConfirmingInstallRef.current) {
@@ -3044,8 +3052,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
                     <span style={{ color: 'var(--color-SecondaryText)' }}>正在下载并校验更新包签名...</span>
                     <span className="num" style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                      {updateProgress?.total_bytes && updateProgress?.percent != null
-                        ? `${updateProgress.percent}% · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
+                      {updateProgress?.total_bytes && clampedUpdatePercent !== null
+                        ? `${clampedUpdatePercent}% · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
                         : updateProgress && updateProgress.downloaded_bytes > 0
                           ? `已下载 ${formatBytesMb(updateProgress.downloaded_bytes)}`
                           : '准备下载中...'}
@@ -3056,8 +3064,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     aria-label="在线更新下载进度"
                     aria-valuemin={0}
                     aria-valuemax={100}
-                    {...(updateProgress?.total_bytes && updateProgress?.percent != null
-                      ? { 'aria-valuenow': updateProgress.percent }
+                    {...(updateProgress?.total_bytes && clampedUpdatePercent !== null
+                      ? { 'aria-valuenow': clampedUpdatePercent }
                       : {})}
                     style={{
                       height: 8,
@@ -3066,10 +3074,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       overflow: 'hidden',
                     }}
                   >
-                    {updateProgress?.total_bytes && updateProgress?.percent != null ? (
+                    {updateProgress?.total_bytes && clampedUpdatePercent !== null ? (
                       <div
                         style={{
-                          width: `${updateProgress.percent}%`,
+                          width: `${clampedUpdatePercent}%`,
                           height: '100%',
                           background: 'var(--color-BtnBg)',
                           transition: prefersReducedMotion() ? 'none' : 'width 150ms linear',
@@ -3152,7 +3160,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     <button
                       type="button"
                       className="bn-btn-yellow"
+                      disabled={installingUpdate}
                       onClick={() => {
+                        if (installingUpdate || confirmInstallClickLockRef.current) return;
+                        confirmInstallClickLockRef.current = true;
                         restoreInstallTriggerFocusRef.current = false;
                         setConfirmingInstall(false);
                         drawerRef.current?.focus({ preventScroll: true });
@@ -3181,7 +3192,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     className="bn-btn-yellow"
                     style={{ flex: 1, minWidth: 160 }}
                     disabled={checkingUpdate || installingUpdate}
-                    onClick={() => setConfirmingInstall(true)}
+                    onClick={() => {
+                      confirmInstallClickLockRef.current = false;
+                      setConfirmingInstall(true);
+                    }}
                   >
                     {installingUpdate ? '正在下载并安装...' : '立即在线更新并重启'}
                   </button>

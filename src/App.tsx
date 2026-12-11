@@ -451,6 +451,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [lazyResetSeq, setLazyResetSeq] = useState(0);
   const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
   const [onlineResyncSeq, setOnlineResyncSeq] = useState(0);
+  const [sleepWakeEpoch, setSleepWakeEpoch] = useState(0);
   const [isOffline, setIsOffline] = useState<boolean>(
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
@@ -533,8 +534,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const updateInfoRef = useRef<AppUpdateInfo | null>(null);
   updateInfoRef.current = updateInfo;
   const updateCheckSeqRef = useRef(0);
-  const manualUpdateCheckSeqRef = useRef(0);
+  const updateInFlightSeqRef = useRef(0);
   const checkingUpdateInFlightRef = useRef(false);
+  const installingUpdateInFlightRef = useRef(false);
   const initialUpdateCheckFailedRef = useRef(false);
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
@@ -835,14 +837,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             }
             const merged: AppSettings = { ...s, theme: pendingTheme };
             const seq = ++settingsSaveSeqRef.current;
-            pendingThemeOverrideRef.current = null;
-    settingsDirtyRef.current = true;
+            lastSettingsOpKindRef.current = 'theme';
+            settingsDirtyRef.current = true;
             settingsRef.current = merged;
             setSettings(merged);
             document.documentElement.setAttribute(
               'data-theme',
               merged.theme === 'Light' ? 'light' : 'dark',
             );
+            settingsSaveInFlightRef.current += 1;
             void bridge
               .saveSettings(merged)
               .then(() => {
@@ -868,10 +871,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                     '主题切换已即时生效，但写入本地配置失败，重启后可能恢复原主题',
                   );
                 }
+              })
+              .finally(() => {
+                settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
               });
             return;
           }
-          if (!settingsDirtyRef.current || options?.forceDiskRefresh) {
+          if (!settingsDirtyRef.current || (options?.forceDiskRefresh && settingsSaveInFlightRef.current === 0)) {
             settingsDirtyRef.current = false;
             document.documentElement.setAttribute(
               'data-theme',
@@ -1454,7 +1460,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
     void bridge
       .onAppUpdateProgress((progress) => {
-        if (!mounted) return;
+        if (!mounted || !installingUpdateInFlightRef.current) return;
         setUpdateProgress(progress);
       })
       .then(
@@ -1598,7 +1604,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               console.warn('[bcm] startup getMobileMonitoringStatus failed:', err);
             });
         }
-        if (!prof.sandbox) {
+        if (!prof.sandbox && !checkingUpdateInFlightRef.current) {
           const seq = ++updateCheckSeqRef.current;
           setBackgroundCheckingUpdate(true);
           void bridge
@@ -1624,24 +1630,26 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         if (!mounted) return;
         setActiveRuntimeStorageProfile(null);
         setRuntimeProfileLoaded(true);
-        const seq = ++updateCheckSeqRef.current;
-        setBackgroundCheckingUpdate(true);
-        void bridge
-          .checkAppUpdate()
-          .then((info) => {
-            if (!mounted || seq !== updateCheckSeqRef.current) return;
-            initialUpdateCheckFailedRef.current = false;
-            setUpdateInfo(info);
-          })
-          .catch((err) => {
-            console.warn('[bcm] background checkAppUpdate fallback failed:', err);
-            if (mounted) initialUpdateCheckFailedRef.current = true;
-          })
-          .finally(() => {
-            if (mounted && seq === updateCheckSeqRef.current) {
-              setBackgroundCheckingUpdate(false);
-            }
-          });
+        if (!checkingUpdateInFlightRef.current) {
+          const seq = ++updateCheckSeqRef.current;
+          setBackgroundCheckingUpdate(true);
+          void bridge
+            .checkAppUpdate()
+            .then((info) => {
+              if (!mounted || seq !== updateCheckSeqRef.current) return;
+              initialUpdateCheckFailedRef.current = false;
+              setUpdateInfo(info);
+            })
+            .catch((err) => {
+              console.warn('[bcm] background checkAppUpdate fallback failed:', err);
+              if (mounted) initialUpdateCheckFailedRef.current = true;
+            })
+            .finally(() => {
+              if (mounted && seq === updateCheckSeqRef.current) {
+                setBackgroundCheckingUpdate(false);
+              }
+            });
+        }
       });
 
     void bridge
@@ -1689,8 +1697,58 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     };
   }, [bridge, loadColdTabPersistedLists, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
 
+  const invalidateCrossTabCaches = useCallback(() => {
+    invalidateCoalescedBridge(bridge);
+    futuresMarketCacheRef.current.clear();
+    futuresDerivCacheRef.current.clear();
+    setBtcDerivativesUpdatedAtMs(0);
+    setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      memeRadarState: null,
+      memeRadarUpdatedAtMs: 0,
+    };
+    squareContextRef.current = {
+      ...squareContextRef.current,
+      feedFetchedAtMs: 0,
+      pageIndex: 1,
+      hasMoreFeed: false,
+    };
+  }, [bridge]);
+
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const refreshBtcAndAnomaly = (label: string) => {
+      const resyncBtcEpoch = btcDerivEpochRef.current;
+      void bridge
+        .getDerivativesOverview('BTCUSDT', '5m', true)
+        .then((btcOv) => {
+          if (isMountedRef.current && btcOv && btcDerivEpochRef.current === resyncBtcEpoch) {
+            const resyncNow = Date.now();
+            setLruMapEntry(
+              futuresDerivCacheRef.current,
+              'BTCUSDT',
+              { overview: btcOv, updatedAtMs: resyncNow },
+              MAX_FUTURES_DERIV_CACHE_ENTRIES,
+            );
+            setBtcDerivatives(btcOv);
+            setBtcDerivativesUpdatedAtMs(resyncNow);
+          }
+        })
+        .catch((err) => {
+          console.warn(`[bcm] ${label} getDerivativesOverview failed:`, err);
+        });
+      void bridge
+        .getAnomalyWsStatus?.()
+        .then((status) => {
+          if (isMountedRef.current && status) {
+            anomalyStore.setWsStatus(status);
+          }
+        })
+        .catch((err) => {
+          console.warn(`[bcm] ${label} getAnomalyWsStatus failed:`, err);
+        });
+    };
     const triggerResumeResync = (forceImmediate: boolean) => {
       const now = Date.now();
       const elapsed = now - lastResumeSyncAtRef.current;
@@ -1702,42 +1760,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         void loadSettingsFromBridge();
       }
       if (forceImmediate) {
-        invalidateCoalescedBridge(bridge);
+        invalidateCrossTabCaches();
         void loadStartupPersistedLists(undefined, { includeCold: true });
-        const resyncBtcEpoch = btcDerivEpochRef.current;
-        void bridge
-          .getDerivativesOverview('BTCUSDT', '5m', true)
-          .then((btcOv) => {
-            if (isMountedRef.current && btcOv && btcDerivEpochRef.current === resyncBtcEpoch) {
-              const resyncNow = Date.now();
-              setLruMapEntry(
-                futuresDerivCacheRef.current,
-                'BTCUSDT',
-                { overview: btcOv, updatedAtMs: resyncNow },
-                MAX_FUTURES_DERIV_CACHE_ENTRIES,
-              );
-              setBtcDerivatives(btcOv);
-              setBtcDerivativesUpdatedAtMs(resyncNow);
-            }
-          })
-          .catch((err) => {
-            console.warn('[bcm] online resync getDerivativesOverview failed:', err);
-          });
-        void bridge
-          .getAnomalyWsStatus?.()
-          .then((status) => {
-            if (isMountedRef.current && status) {
-              anomalyStore.setWsStatus(status);
-            }
-          })
-          .catch((err) => {
-            console.warn('[bcm] online resync getAnomalyWsStatus failed:', err);
-          });
+        refreshBtcAndAnomaly('online resync');
         if (
           initialUpdateCheckFailedRef.current &&
           !runtimeProfileRef.current.sandbox &&
           !checkingUpdateInFlightRef.current
         ) {
+          checkingUpdateInFlightRef.current = true;
+          const inFlightSeq = ++updateInFlightSeqRef.current;
           const seq = ++updateCheckSeqRef.current;
           setBackgroundCheckingUpdate(true);
           void bridge
@@ -1752,6 +1784,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               console.warn('[bcm] online resync checkAppUpdate failed:', err);
             })
             .finally(() => {
+              if (inFlightSeq === updateInFlightSeqRef.current) {
+                checkingUpdateInFlightRef.current = false;
+              }
               if (isMountedRef.current && seq === updateCheckSeqRef.current) {
                 setBackgroundCheckingUpdate(false);
               }
@@ -1761,6 +1796,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         return;
       }
       if (elapsed >= 120_000) {
+        invalidateCrossTabCaches();
+        void bridge
+          .getInitialTicks()
+          .then((ticks) => {
+            if (isMountedRef.current) {
+              tickerStore.setInitial(ticks);
+            }
+          })
+          .catch((err) => {
+            console.warn('[bcm] resume getInitialTicks failed:', err);
+          });
+        refreshBtcAndAnomaly('resume');
         const resyncAlertsSeq = ++alertsSeqRef.current;
         void bridge
           .listAlerts(10)
@@ -1787,6 +1834,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .catch((err) => {
             console.warn('[bcm] resume getEndpointHealth failed:', err);
           });
+        setSleepWakeEpoch((n) => n + 1);
       }
       if (sectionRef.current === 'futures') {
         setResumeResyncSeq((n) => n + 1);
@@ -1817,7 +1865,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [anomalyStore, bridge, loadSettingsFromBridge, loadStartupPersistedLists]);
+  }, [anomalyStore, bridge, invalidateCrossTabCaches, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
 
   useEffect(() => {
     const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
@@ -1867,8 +1915,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleCheckUpdate = useCallback(async () => {
     if (checkingUpdateInFlightRef.current) return;
     checkingUpdateInFlightRef.current = true;
+    const inFlightSeq = ++updateInFlightSeqRef.current;
     const seq = ++updateCheckSeqRef.current;
-    const manualSeq = ++manualUpdateCheckSeqRef.current;
     setBackgroundCheckingUpdate(false);
     setCheckingUpdate(true);
     setUpdateError(null);
@@ -1882,7 +1930,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }));
     } finally {
-      if (manualSeq === manualUpdateCheckSeqRef.current) {
+      if (inFlightSeq === updateInFlightSeqRef.current) {
         checkingUpdateInFlightRef.current = false;
       }
       if (isMountedRef.current && seq === updateCheckSeqRef.current) {
@@ -1892,25 +1940,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, [bridge]);
 
   const handleProxyReapplied = useCallback(() => {
-    invalidateCoalescedBridge(bridge);
     endpointHealthSeqRef.current += 1;
+    invalidateCrossTabCaches();
     setProxyCacheEpoch((n) => n + 1);
-    futuresMarketCacheRef.current.clear();
-    futuresDerivCacheRef.current.clear();
-    setBtcDerivativesUpdatedAtMs(0);
-    setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
-    strategyCacheRef.current = {
-      ...strategyCacheRef.current,
-      memeRadarState: null,
-      memeRadarUpdatedAtMs: 0,
-    };
-    squareContextRef.current = {
-      ...squareContextRef.current,
-      feedFetchedAtMs: 0,
-      pageIndex: 1,
-      hasMoreFeed: false,
-    };
-  }, [bridge]);
+  }, [invalidateCrossTabCaches]);
 
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
@@ -1928,8 +1961,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       setSettings(next);
       applyThemeAttribute(next.theme);
       pendingThemeOverrideRef.current = null;
-    settingsDirtyRef.current = true;
-      pendingThemeOverrideRef.current = null;
+      settingsDirtyRef.current = true;
       try {
         const prevProxyMode = lastPersistedSettingsRef.current.proxy_mode;
         settingsSaveInFlightRef.current += 1;
@@ -1940,6 +1972,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         if (seq > lastPersistedSeqRef.current) {
           lastPersistedSeqRef.current = seq;
           lastPersistedSettingsRef.current = next;
+        }
+        if (seq === settingsSaveSeqRef.current) {
+          settingsDirtyRef.current = false;
         }
         setRuntimeProfile((prev) => {
           if (!prev.startup_warnings?.length) return prev;
@@ -1952,7 +1987,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         });
         if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
           handleProxyReapplied();
-          if (!updateInfoRef.current && !runtimeProfileRef.current.sandbox) {
+          if (
+            !updateInfoRef.current &&
+            !runtimeProfileRef.current.sandbox &&
+            !checkingUpdateInFlightRef.current
+          ) {
+            checkingUpdateInFlightRef.current = true;
+            const inFlightSeq = ++updateInFlightSeqRef.current;
             const checkSeq = ++updateCheckSeqRef.current;
             setBackgroundCheckingUpdate(false);
             setCheckingUpdate(true);
@@ -1972,6 +2013,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 }
               })
               .finally(() => {
+                if (inFlightSeq === updateInFlightSeqRef.current) {
+                  checkingUpdateInFlightRef.current = false;
+                }
                 if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
                   setCheckingUpdate(false);
                 }
@@ -2029,6 +2073,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         lastPersistedSeqRef.current = seq;
         lastPersistedSettingsRef.current = next;
       }
+      if (seq === settingsSaveSeqRef.current) {
+        settingsDirtyRef.current = false;
+      }
     } catch {
       // If an unpersisted invalid draft (e.g. pending custom proxy) rode along, fall back to
       // persisting the theme change on top of the last known valid settings so invalid drafts don't stick.
@@ -2043,6 +2090,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             lastPersistedSettingsRef.current = fallback;
           }
           if (seq === settingsSaveSeqRef.current) {
+            settingsDirtyRef.current = false;
             settingsRef.current = fallback;
             setSettings(fallback);
             applyThemeAttribute(nextTheme);
@@ -2135,12 +2183,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, [handleRetryOpenDb]);
 
   const handleInstallUpdate = useCallback(async () => {
+    if (installingUpdateInFlightRef.current) return;
+    installingUpdateInFlightRef.current = true;
     setInstallingUpdate(true);
     setUpdateError(null);
     setUpdateNotice(null);
     setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: null });
     try {
       const installed = await bridge.installAppUpdate();
+      if (!isMountedRef.current) return;
       setInstallingUpdate(false);
       setUpdateProgress(null);
       if (!installed) {
@@ -2160,9 +2211,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         setUpdateNotice('已启动安装程序，请按系统提示完成更新；若已取消安装或被拦截，可随时点击重试');
       }
     } catch (err) {
+      if (!isMountedRef.current) return;
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }));
       setInstallingUpdate(false);
       setUpdateProgress(null);
+    } finally {
+      installingUpdateInFlightRef.current = false;
     }
   }, [bridge]);
 
@@ -2994,7 +3048,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onActiveTraderChange={handleActiveCopyTraderChange}
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
-              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               onOpenNetworkSettings={handleOpenNetworkDrawer}
               voicePhoneEnabled={settings.voice_phone_enabled}
               onOpenNotifySettings={handleOpenSettingsDrawer}
@@ -3037,7 +3091,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               getCachedDerivatives={getCachedDerivatives}
               onCacheDerivatives={handleCacheDerivatives}
               proxyMode={settings.proxy_mode}
-              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               onOpenNetworkSettings={handleOpenNetworkDrawer}
             />
           </Suspense>
@@ -3068,7 +3122,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onJumpToFuturesChart={handleJumpToFuturesChart}
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
-              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
               onOpenNetworkSettings={handleOpenNetworkDrawer}
@@ -3113,7 +3167,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onBacktestStart={handleStartStrategyBacktest}
               onBacktestPatch={handlePatchStrategyBacktest}
               backtestSyncSeq={strategyBacktestSyncSeq}
-              cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
+              cacheEpoch={proxyCacheEpoch + onlineResyncSeq + sleepWakeEpoch}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={handleOpenNetworkDrawer}
               onSecretStatusChange={handleSecretStatusChange}
