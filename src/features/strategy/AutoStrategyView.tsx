@@ -1245,8 +1245,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           }}
         >
           <span>{errorMessage ?? statusMessage}</span>
-          {errorMessage && (
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          {errorMessage && (onOpenNetworkSettings || stateLoadError) && (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               {stateLoadError && (
                 <button
                   type="button"

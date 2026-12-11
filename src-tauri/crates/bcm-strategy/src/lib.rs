@@ -18,10 +18,13 @@ pub use backtest::{
 pub use onchain::{
     chain_address_key, fetch_token_prices_usd, fetch_token_prices_usd_with_base_url,
     fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
+    fetch_token_prices_usd_with_report_and_proxy, fetch_token_prices_usd_with_report_proxy,
     is_valid_token_address_for_chain, normalize_chain_address, sample_sandbox_candidates,
     scan_golden_dogs, scan_golden_dogs_with_base_urls, scan_golden_dogs_with_base_urls_and_proxy,
-    scan_golden_dogs_with_proxy, score_golden_dog, ClosedMemeTrade, GoldenDogCandidate,
-    MemeSecurityAudit, MemeSniperConfig, MemeSniperPortfolio, OnchainChain, PaperMemePosition,
+    scan_golden_dogs_with_proxy, scan_golden_dogs_with_report_and_proxy,
+    scan_golden_dogs_with_report_proxy, score_golden_dog, ClosedMemeTrade, GoldenDogCandidate,
+    MemeSecurityAudit, MemeSniperConfig, MemeSniperPortfolio, MtmPriceFetchResult, OnchainChain,
+    OnchainScanOutcome, PaperMemePosition,
 };
 pub use paper::{AutoPosition, PaperLedgerSnapshot, PaperPortfolio, TAKER_FEE_RATE};
 pub use risk::{

@@ -1,15 +1,15 @@
 use crate::coinglass::LiquidationOrderTick;
 use bcm_core::{
     coin_m_contract_size_usd, compute_futures_notional_usdt, default_symbol_trade_spec,
-    format_by_precision, format_smart_price, smart_price_decimals, AlertCategory, AlertEvent,
-    AlertSeverity, TickerTick,
+    deserialize_unit_enum_with_fallback, format_by_precision, format_smart_price,
+    smart_price_decimals, AlertCategory, AlertEvent, AlertSeverity, TickerTick,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum AnomalyKind {
@@ -23,6 +23,28 @@ pub enum AnomalyKind {
     ExtremeFunding,
     OiSurge,
     PriceTargetHit,
+}
+
+impl<'de> Deserialize<'de> for AnomalyKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("RapidPump", Self::RapidPump),
+                ("RapidDump", Self::RapidDump),
+                ("IntegerBreakout", Self::IntegerBreakout),
+                ("StageExtreme", Self::StageExtreme),
+                ("WhaleTrade", Self::WhaleTrade),
+                ("VolumeSurge", Self::VolumeSurge),
+                ("LargeLiquidation", Self::LargeLiquidation),
+                ("ExtremeFunding", Self::ExtremeFunding),
+                ("OiSurge", Self::OiSurge),
+                ("PriceTargetHit", Self::PriceTargetHit),
+            ],
+            Self::RapidPump,
+            "AnomalyKind",
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3181,5 +3203,13 @@ mod tests {
             "fresh tick crossing below target must trigger PriceTargetHit"
         );
         assert!(!rules[0].enabled);
+    }
+
+    #[test]
+    fn test_anomaly_kind_unknown_variant_falls_back_cleanly() {
+        let parsed: AnomalyKind =
+            serde_json::from_str(r#""FutureOrderbookSpoof""#).expect("unknown AnomalyKind");
+        assert_eq!(parsed, AnomalyKind::RapidPump);
+        assert!(serde_json::from_str::<AnomalyKind>("123").is_err());
     }
 }

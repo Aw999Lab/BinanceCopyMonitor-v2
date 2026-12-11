@@ -115,28 +115,40 @@ export function parseAcademyStorageRaw(raw: string | null): {
   ids: string[];
   quizSelection: Record<string, number>;
   parseFailed: boolean;
+  futureVersion: boolean;
 } {
-  if (!raw) return { ids: [], quizSelection: {}, parseFailed: false };
+  if (!raw) return { ids: [], quizSelection: {}, parseFailed: false, futureVersion: false };
   try {
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return { ids: sanitizeCompletedIds(parsed), quizSelection: {}, parseFailed: false };
-    }
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      Array.isArray((parsed as Partial<AcademyStorageEnvelope>).completedIds)
-    ) {
-      const env = parsed as Partial<AcademyStorageEnvelope>;
       return {
-        ids: sanitizeCompletedIds(env.completedIds ?? []),
-        quizSelection: sanitizeQuizSelection(env.quizSelection),
+        ids: sanitizeCompletedIds(parsed),
+        quizSelection: {},
         parseFailed: false,
+        futureVersion: false,
       };
     }
-    return { ids: [], quizSelection: {}, parseFailed: true };
+    if (parsed && typeof parsed === 'object') {
+      const env = parsed as Partial<AcademyStorageEnvelope>;
+      const futureVersion =
+        typeof env.version === 'number' &&
+        Number.isFinite(env.version) &&
+        env.version > ACADEMY_STORAGE_VERSION;
+      if (Array.isArray(env.completedIds)) {
+        return {
+          ids: sanitizeCompletedIds(env.completedIds),
+          quizSelection: sanitizeQuizSelection(env.quizSelection),
+          parseFailed: false,
+          futureVersion,
+        };
+      }
+      if (futureVersion) {
+        return { ids: [], quizSelection: {}, parseFailed: false, futureVersion: true };
+      }
+    }
+    return { ids: [], quizSelection: {}, parseFailed: true, futureVersion: false };
   } catch {
-    return { ids: [], quizSelection: {}, parseFailed: true };
+    return { ids: [], quizSelection: {}, parseFailed: true, futureVersion: false };
   }
 }
 
@@ -152,14 +164,15 @@ function loadAcademyStorageState(profile?: string | null): {
   ids: string[];
   quizSelection: Record<string, number>;
   parseFailed: boolean;
+  futureVersion: boolean;
 } {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return { ids: [], quizSelection: {}, parseFailed: false };
+    return { ids: [], quizSelection: {}, parseFailed: false, futureVersion: false };
   }
   try {
     return parseAcademyStorageRaw(window.localStorage.getItem(getAcademyStorageKey(profile)));
   } catch {
-    return { ids: [], quizSelection: {}, parseFailed: true };
+    return { ids: [], quizSelection: {}, parseFailed: true, futureVersion: false };
   }
 }
 
@@ -167,18 +180,24 @@ function saveAcademyStorageState(
   ids: string[],
   quizSelection: Record<string, number>,
   profile?: string | null,
-): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
+): { ok: boolean; futureVersionBlocked: boolean } {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { ok: false, futureVersionBlocked: false };
+  }
   try {
+    const key = getAcademyStorageKey(profile);
+    if (parseAcademyStorageRaw(window.localStorage.getItem(key)).futureVersion) {
+      return { ok: false, futureVersionBlocked: true };
+    }
     const payload: AcademyStorageEnvelope = {
       version: ACADEMY_STORAGE_VERSION,
       completedIds: sanitizeCompletedIds(ids),
       quizSelection: sanitizeQuizSelection(quizSelection),
     };
-    window.localStorage.setItem(getAcademyStorageKey(profile), JSON.stringify(payload));
-    return true;
+    window.localStorage.setItem(key, JSON.stringify(payload));
+    return { ok: true, futureVersionBlocked: false };
   } catch {
-    return false;
+    return { ok: false, futureVersionBlocked: false };
   }
 }
 
@@ -204,14 +223,19 @@ export const AcademyView = memo(function AcademyView({
     ids: string[];
     quizSelection: Record<string, number>;
     parseFailed: boolean;
+    futureVersion: boolean;
   } | null>(null);
   if (initialStorageRef.current === null) {
     initialStorageRef.current = storageProfileReady
       ? loadAcademyStorageState(storageProfile)
-      : { ids: [], quizSelection: {}, parseFailed: false };
+      : { ids: [], quizSelection: {}, parseFailed: false, futureVersion: false };
   }
   const [completedIds, setCompletedIds] = useState<string[]>(() => initialStorageRef.current!.ids);
-  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(() =>
+    initialStorageRef.current!.futureVersion
+      ? '检测到高版本客户端写入的学习进度，已开启只读保护以防降级覆盖（升级客户端后可继续保存）'
+      : null,
+  );
   const hydratedAcademyKeyRef = useRef<string | null>(
     storageProfileReady ? getAcademyStorageKey(storageProfile) : null,
   );
@@ -285,6 +309,11 @@ export const AcademyView = memo(function AcademyView({
     if (hydratedAcademyKeyRef.current === targetKey) return;
     hydratedAcademyKeyRef.current = targetKey;
     const baseState = loadAcademyStorageState(storageProfile);
+    if (baseState.futureVersion) {
+      setStorageWarning(
+        '检测到高版本客户端写入的学习进度，已开启只读保护以防降级覆盖（升级客户端后可继续保存）',
+      );
+    }
     const { added, removed } = pendingToggleDeltaRef.current;
     const pendingQuiz = pendingQuizDeltaRef.current;
     const hasPendingQuiz = Object.keys(pendingQuiz).length > 0;
@@ -314,11 +343,13 @@ export const AcademyView = memo(function AcademyView({
     if (!userMutatedRef.current || !storageProfileReady) {
       return;
     }
-    const ok = saveAcademyStorageState(completedIds, quizSelection, storageProfile);
+    const res = saveAcademyStorageState(completedIds, quizSelection, storageProfile);
     setStorageWarning(
-      ok
+      res.ok
         ? null
-        : '本地学习进度保存失败（存储空间受限或已禁用），本次已完成课程仅在当前会话保留',
+        : res.futureVersionBlocked
+          ? '检测到高版本客户端写入的学习进度，已开启只读保护以防降级覆盖（升级客户端后可继续保存）'
+          : '本地学习进度保存失败（存储空间受限或已禁用），本次已完成课程仅在当前会话保留',
     );
   }, [completedIds, quizSelection, storageProfile, storageProfileReady]);
 

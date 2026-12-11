@@ -2,12 +2,12 @@ use crate::indicators::{
     adx_at, adx_series, atr_series, bollinger_at, donchian_prev, ema_series, rsi_series,
 };
 use crate::risk::{EventCatalystBias, EventCatalystConfig, RiskGuard, StrategyPreset};
-use bcm_core::{KlineBar, PositionSideLabel};
+use bcm_core::{deserialize_unit_enum_with_fallback, KlineBar, PositionSideLabel};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum MarketRegime {
@@ -15,6 +15,22 @@ pub enum MarketRegime {
     Ranging,
     ExtremeVolatility,
     Warmup,
+}
+
+impl<'de> Deserialize<'de> for MarketRegime {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("Trending", Self::Trending),
+                ("Ranging", Self::Ranging),
+                ("ExtremeVolatility", Self::ExtremeVolatility),
+                ("Warmup", Self::Warmup),
+            ],
+            Self::Ranging,
+            "MarketRegime",
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

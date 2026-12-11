@@ -615,7 +615,9 @@ pub struct AppCoreState {
     pub bapi_pool: RwLock<Arc<EndpointPool>>,
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
+    pub latest_tick_received_at: Arc<RwLock<HashMap<String, Instant>>>,
     pub latest_mark_prices: Arc<RwLock<HashMap<String, (f64, i64)>>>,
+    pub latest_mark_price_received_at: Arc<RwLock<HashMap<String, Instant>>>,
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
     pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
@@ -659,6 +661,7 @@ pub struct AppCoreState {
     pub paper_portfolio: RwLock<PaperPortfolio>,
     pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
     pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
+    pub strategy_testnet_rate_limited: AtomicBool,
     pub strategy_epoch: AtomicU64,
     pub strategy_cycle_lock: tokio::sync::Mutex<()>,
     pub strategy_op_lock: tokio::sync::Mutex<()>,
@@ -821,6 +824,17 @@ fn spawn_anomaly_status_forwarder(
             }
         }
     });
+}
+
+struct HydratedCoreTables {
+    settings: AppSettings,
+    settings_persistence_locked: bool,
+    custom_proxy_secret_locked: bool,
+    anomaly_cfg: AnomalyRuleConfig,
+    anomaly_cfg_persistence_locked: bool,
+    price_rules: Vec<PriceAlertRule>,
+    watched_traders: Vec<WatchedTraderRecord>,
+    warnings: Vec<String>,
 }
 
 impl AppCoreState {
@@ -1239,6 +1253,117 @@ impl AppCoreState {
         self.restart_ws_stream_async(next_proxy).await;
     }
 
+    fn hydrate_core_tables(storage: &Storage) -> HydratedCoreTables {
+        let mut warnings: Vec<String> = Vec::new();
+        let mut settings_persistence_locked = false;
+        let mut custom_proxy_secret_locked = false;
+        let mut anomaly_cfg_persistence_locked = false;
+
+        let settings = match storage.load_settings_with_status() {
+            Ok(loaded) => {
+                if let Some(issue) = loaded.custom_proxy_secret_issue {
+                    custom_proxy_secret_locked = true;
+                    let msg = Self::format_custom_proxy_secret_warning(&issue);
+                    eprintln!("[bcm-app] {msg}");
+                    warnings.push(msg);
+                }
+                loaded.settings
+            }
+            Err(err) => {
+                settings_persistence_locked = true;
+                let mut backed_up_note = false;
+                if matches!(err, bcm_storage::StorageError::Json(_)) {
+                    match storage.load_raw_settings_json() {
+                        Ok(Some(raw)) => match storage.save_corrupt_backup("kv_settings", &raw) {
+                            Ok(()) => backed_up_note = true,
+                            Err(be) => {
+                                eprintln!("[bcm-app] failed to backup corrupt kv_settings: {be}");
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(re) => {
+                            eprintln!("[bcm-app] failed to read raw kv_settings for backup: {re}");
+                        }
+                    }
+                }
+                let msg = if backed_up_note {
+                    format!("启动读取基础配置失败（已备份原配置并锁定磁盘写回，回退内存默认值）: {err}")
+                } else {
+                    format!("启动读取基础配置失败（已回退内存默认值并锁定磁盘写回以保护原数据）: {err}")
+                };
+                eprintln!("[bcm-app] {msg}");
+                warnings.push(msg);
+                AppSettings::default()
+            }
+        };
+
+        let anomaly_cfg = match storage.get_anomaly_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                anomaly_cfg_persistence_locked = true;
+                let mut backed_up_note = false;
+                if matches!(err, bcm_storage::StorageError::Json(_)) {
+                    match storage.load_raw_anomaly_config_json() {
+                        Ok(Some(raw)) => {
+                            match storage.save_corrupt_backup("kv_anomaly_config", &raw) {
+                                Ok(()) => backed_up_note = true,
+                                Err(be) => {
+                                    eprintln!(
+                                        "[bcm-app] failed to backup corrupt kv_anomaly_config: {be}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(re) => {
+                            eprintln!(
+                                "[bcm-app] failed to read raw kv_anomaly_config for backup: {re}"
+                            );
+                        }
+                    }
+                }
+                let msg = if backed_up_note {
+                    format!("启动读取异动规则配置失败（已备份原配置并锁定磁盘写回，回退内存默认值）: {err}")
+                } else {
+                    format!("启动读取异动规则配置失败（已回退内存默认值并锁定磁盘写回以保护原数据）: {err}")
+                };
+                eprintln!("[bcm-app] {msg}");
+                warnings.push(msg);
+                AnomalyRuleConfig::default()
+            }
+        };
+
+        let price_rules = match storage.list_price_alert_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                let msg = format!("启动读取价格预警规则失败: {err}");
+                eprintln!("[bcm-app] {msg}");
+                warnings.push(msg);
+                Vec::new()
+            }
+        };
+        let watched_traders = match storage.list_watched_traders() {
+            Ok(traders) => sanitize_watched_traders(traders),
+            Err(err) => {
+                let msg = format!("启动读取监控带单员列表失败: {err}");
+                eprintln!("[bcm-app] {msg}");
+                warnings.push(msg);
+                Vec::new()
+            }
+        };
+
+        HydratedCoreTables {
+            settings,
+            settings_persistence_locked,
+            custom_proxy_secret_locked,
+            anomaly_cfg,
+            anomaly_cfg_persistence_locked,
+            price_rules,
+            watched_traders,
+            warnings,
+        }
+    }
+
     pub(crate) fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
         let mut startup_warnings: Vec<String> = Vec::new();
         if let Some(newer_ver) = storage.newer_schema_version() {
@@ -1246,9 +1371,6 @@ impl AppCoreState {
                 "检测到本地数据库架构版本 (v{newer_ver}) 高于当前客户端版本，为避免降级覆盖新版数据结构，建议升级客户端至最新版本"
             ));
         }
-        let mut settings_persistence_locked = false;
-        let mut custom_proxy_secret_locked = false;
-        let mut anomaly_cfg_persistence_locked = false;
         let mut initial_strategy_logs: VecDeque<StrategyLogEntry> = VecDeque::new();
         let mut initial_meme_error: Option<String> = None;
 
@@ -1257,98 +1379,15 @@ impl AppCoreState {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
-        let settings = match storage.load_settings_with_status() {
-            Ok(loaded) => {
-                if let Some(issue) = loaded.custom_proxy_secret_issue {
-                    custom_proxy_secret_locked = true;
-                    let msg = Self::format_custom_proxy_secret_warning(&issue);
-                    eprintln!("[bcm-app] {msg}");
-                    startup_warnings.push(msg);
-                }
-                loaded.settings
-            }
-            Err(err) => {
-                let msg = format!("启动读取基础配置失败（已回退内存默认值并保护原磁盘数据）: {err}");
-                eprintln!("[bcm-app] {msg}");
-                startup_warnings.push(msg);
-                if matches!(err, bcm_storage::StorageError::Json(_)) {
-                    let backed_up = match storage.load_raw_settings_json() {
-                        Ok(Some(raw)) => match storage.save_corrupt_backup("kv_settings", &raw) {
-                            Ok(()) => true,
-                            Err(be) => {
-                                eprintln!("[bcm-app] failed to backup corrupt kv_settings: {be}");
-                                false
-                            }
-                        },
-                        Ok(None) => true,
-                        Err(re) => {
-                            eprintln!("[bcm-app] failed to read raw kv_settings for backup: {re}");
-                            false
-                        }
-                    };
-                    if !backed_up {
-                        settings_persistence_locked = true;
-                    }
-                } else {
-                    settings_persistence_locked = true;
-                }
-                AppSettings::default()
-            }
-        };
-        let initial_anomaly_cfg = match storage.get_anomaly_config() {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                let msg = format!("启动读取异动规则配置失败（已回退内存默认值并保护原磁盘数据）: {err}");
-                eprintln!("[bcm-app] {msg}");
-                startup_warnings.push(msg);
-                if matches!(err, bcm_storage::StorageError::Json(_)) {
-                    let backed_up = match storage.load_raw_anomaly_config_json() {
-                        Ok(Some(raw)) => {
-                            match storage.save_corrupt_backup("kv_anomaly_config", &raw) {
-                                Ok(()) => true,
-                                Err(be) => {
-                                    eprintln!(
-                                        "[bcm-app] failed to backup corrupt kv_anomaly_config: {be}"
-                                    );
-                                    false
-                                }
-                            }
-                        }
-                        Ok(None) => true,
-                        Err(re) => {
-                            eprintln!(
-                                "[bcm-app] failed to read raw kv_anomaly_config for backup: {re}"
-                            );
-                            false
-                        }
-                    };
-                    if !backed_up {
-                        anomaly_cfg_persistence_locked = true;
-                    }
-                } else {
-                    anomaly_cfg_persistence_locked = true;
-                }
-                AnomalyRuleConfig::default()
-            }
-        };
-        let initial_price_rules = match storage.list_price_alert_rules() {
-            Ok(rules) => rules,
-            Err(err) => {
-                let msg = format!("启动读取价格预警规则失败: {err}");
-                eprintln!("[bcm-app] {msg}");
-                startup_warnings.push(msg);
-                Vec::new()
-            }
-        };
-        let initial_watched_traders = match storage.list_watched_traders() {
-            Ok(traders) => sanitize_watched_traders(traders),
-            Err(err) => {
-                let msg = format!("启动读取监控带单员列表失败: {err}");
-                eprintln!("[bcm-app] {msg}");
-                startup_warnings.push(msg);
-                Vec::new()
-            }
-        };
+        let core = Self::hydrate_core_tables(&storage);
+        startup_warnings.extend(core.warnings);
+        let settings = core.settings;
+        let settings_persistence_locked = core.settings_persistence_locked;
+        let custom_proxy_secret_locked = core.custom_proxy_secret_locked;
+        let initial_anomaly_cfg = core.anomaly_cfg;
+        let anomaly_cfg_persistence_locked = core.anomaly_cfg_persistence_locked;
+        let initial_price_rules = core.price_rules;
+        let initial_watched_traders = core.watched_traders;
         let initial_sys_sig = bcm_binance::current_system_proxy_signature();
         let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
         let egress_cooldowns = EgressCooldownRegistry::new();
@@ -1396,7 +1435,9 @@ impl AppCoreState {
                 initial_sys_sig.clone(),
             )),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
+            latest_tick_received_at: Arc::new(RwLock::new(HashMap::new())),
             latest_mark_prices: Arc::new(RwLock::new(HashMap::new())),
+            latest_mark_price_received_at: Arc::new(RwLock::new(HashMap::new())),
             ticker_tx,
             anomaly_ws_tx,
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
@@ -1440,6 +1481,7 @@ impl AppCoreState {
             paper_portfolio: RwLock::new(hydrated_portfolio),
             strategy_logs: RwLock::new(initial_strategy_logs),
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
+            strategy_testnet_rate_limited: AtomicBool::new(false),
             strategy_epoch: AtomicU64::new(0),
             strategy_cycle_lock: tokio::sync::Mutex::new(()),
             strategy_op_lock: tokio::sync::Mutex::new(()),
@@ -1552,42 +1594,37 @@ impl AppCoreState {
                 Storage::open(&target_for_io, cipher)
                     .map_err(|e| sanitize_db_error_summary(&e.to_string()))?,
             );
-            let loaded_settings = disk_storage
-                .load_settings_with_status()
-                .map_err(|e| e.to_string())?;
-            let settings = loaded_settings.settings;
-            let proxy_secret_issue = loaded_settings.custom_proxy_secret_issue;
-            let anomaly_cfg = disk_storage.get_anomaly_config().map_err(|e| e.to_string())?;
-            let price_rules = disk_storage.list_price_alert_rules().map_err(|e| e.to_string())?;
-            let watched_traders = disk_storage.list_watched_traders().map_err(|e| e.to_string())?;
+            let core = Self::hydrate_core_tables(&disk_storage);
             let strategy_hydrated = Self::hydrate_strategy_state(&disk_storage, now_ms);
             let meme_hydrated = Self::hydrate_meme_state(&disk_storage);
-            let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
-            let mut proxy_warnings: Vec<String> = Vec::new();
-            if let Some(ref issue) = proxy_secret_issue {
-                proxy_warnings.push(Self::format_custom_proxy_secret_warning(issue));
-            }
+            let proxy_changed = prev_proxy.as_ref() != Some(&core.settings.proxy_mode);
+            let mut warnings = core.warnings;
             let rebuilt_pools = if proxy_changed {
-                let (new_pool, new_bapi, pool_warn) =
-                    Self::build_startup_pools_with_fail_closed(&settings.proxy_mode, cooldowns)?;
+                let (new_pool, new_bapi, pool_warn) = Self::build_startup_pools_with_fail_closed(
+                    &core.settings.proxy_mode,
+                    cooldowns,
+                )?;
                 if let Some(msg) = pool_warn {
-                    if proxy_secret_issue.is_none() {
-                        proxy_warnings.push(msg);
+                    if !core.custom_proxy_secret_locked {
+                        warnings.push(msg);
                     }
                 }
-                let cg_prepared = DerivativesHttpPool::build_cg_client_for(&settings.proxy_mode);
+                let cg_prepared =
+                    DerivativesHttpPool::build_cg_client_for(&core.settings.proxy_mode);
                 Some((Arc::new(new_pool), Arc::new(new_bapi), cg_prepared))
             } else {
                 None
             };
             Ok::<_, String>((
                 disk_storage,
-                settings,
-                proxy_secret_issue.is_some(),
-                proxy_warnings,
-                anomaly_cfg,
-                price_rules,
-                watched_traders,
+                core.settings,
+                core.settings_persistence_locked,
+                core.custom_proxy_secret_locked,
+                core.anomaly_cfg,
+                core.anomaly_cfg_persistence_locked,
+                core.price_rules,
+                core.watched_traders,
+                warnings,
                 strategy_hydrated,
                 meme_hydrated,
                 rebuilt_pools,
@@ -1599,11 +1636,13 @@ impl AppCoreState {
         let (
             disk_storage,
             settings,
+            settings_locked,
             proxy_secret_locked,
-            proxy_warnings,
             anomaly_cfg,
+            anomaly_locked,
             price_rules,
             watched_traders,
+            reopen_warnings,
             (strat_cfg, strat_port, strat_locked, strat_warn),
             (meme_cfg, meme_port, meme_locked, meme_warn),
             rebuilt_pools,
@@ -1669,10 +1708,12 @@ impl AppCoreState {
         }
 
         self.db_degraded.store(false, Ordering::SeqCst);
-        self.settings_persistence_locked.store(false, Ordering::SeqCst);
+        self.settings_persistence_locked
+            .store(settings_locked, Ordering::SeqCst);
         self.custom_proxy_secret_locked
             .store(proxy_secret_locked, Ordering::SeqCst);
-        self.anomaly_cfg_persistence_locked.store(false, Ordering::SeqCst);
+        self.anomaly_cfg_persistence_locked
+            .store(anomaly_locked, Ordering::SeqCst);
         self.strategy_persistence_locked.store(strat_locked, Ordering::SeqCst);
         self.meme_persistence_locked.store(meme_locked, Ordering::SeqCst);
         if let Ok(mut s) = self.db_error_summary.write() {
@@ -1682,7 +1723,7 @@ impl AppCoreState {
             w.retain(|msg| {
                 !msg.contains("只读保护态") && !Self::is_custom_proxy_startup_warning(msg)
             });
-            for msg in proxy_warnings {
+            for msg in reopen_warnings {
                 if !w.contains(&msg) {
                     w.push(msg);
                 }
@@ -1713,6 +1754,7 @@ impl AppCoreState {
             .await;
         } else {
             self.refresh_runtime_system_proxy_pools(next_proxy).await;
+            self.clear_copy_and_trader_caches().await;
         }
         self.signal_watched_traders_changed();
         Ok(self.get_runtime_profile_info_with_version(app_version))
@@ -1888,16 +1930,20 @@ impl AppCoreState {
         }
     }
 
+    pub async fn clear_copy_and_trader_caches(&self) {
+        self.copy_lobby_cache.write().await.clear();
+        self.trader_snapshot_cache.write().await.clear();
+        self.latest_trader_snapshots.write().await.clear();
+        self.latest_trader_snapshot_epochs.write().await.clear();
+    }
+
     pub async fn bump_network_epoch_and_clear_caches(&self) {
         self.network_epoch.fetch_add(1, Ordering::SeqCst);
         self.derivatives_cache.write().await.clear();
         self.funding_cache.write().await.clear();
         self.funding_cache_updated_at_ms.store(0, Ordering::Relaxed);
         self.square_feed_cache.write().await.clear();
-        self.copy_lobby_cache.write().await.clear();
-        self.trader_snapshot_cache.write().await.clear();
-        self.latest_trader_snapshots.write().await.clear();
-        self.latest_trader_snapshot_epochs.write().await.clear();
+        self.clear_copy_and_trader_caches().await;
         self.network_epoch_notify.notify_waiters();
     }
 
@@ -2770,6 +2816,7 @@ impl AppCoreState {
 
         let ticker_tx = self.ticker_tx.clone();
         let mark_prices_store = self.latest_mark_prices.clone();
+        let mark_price_recv_store = self.latest_mark_price_received_at.clone();
         let global_status_tx = self.futures_ws_status_tx.clone();
         let sub_symbol = symbol.clone();
         let sub_interval = interval.clone();
@@ -3013,7 +3060,11 @@ impl AppCoreState {
                                         mark_prices_store
                                             .write()
                                             .await
-                                            .insert(sym_up, (mp.mark_price, now_ms));
+                                            .insert(sym_up.clone(), (mp.mark_price, now_ms));
+                                        mark_price_recv_store
+                                            .write()
+                                            .await
+                                            .insert(sym_up, Instant::now());
                                     }
                                 }
                                 if mp.symbol.eq_ignore_ascii_case(&sub_symbol) {
@@ -4778,9 +4829,26 @@ pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<
     })
 }
 
-pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: TickerTick) {
+impl AppCoreState {
+    pub async fn record_ticker_batch(&self, batch: Vec<TickerTick>) {
+        if batch.is_empty() {
+            return;
+        }
+        let now_inst = Instant::now();
+        let mut map = self.latest_ticks.write().await;
+        let mut recv = self.latest_tick_received_at.write().await;
+        for tick in batch {
+            let sym_up = tick.symbol.trim().to_ascii_uppercase();
+            if merge_ticker_into_map(&mut map, tick) && !sym_up.is_empty() {
+                recv.insert(sym_up, now_inst);
+            }
+        }
+    }
+}
+
+pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: TickerTick) -> bool {
     if !tick.last_price.is_finite() || tick.last_price <= 0.0 || tick.symbol.trim().is_empty() {
-        return;
+        return false;
     }
     let sym = tick.symbol.trim().to_ascii_uppercase();
     match map.get_mut(&sym) {
@@ -4800,7 +4868,7 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
                         existing.last_price
                     };
                 }
-                return;
+                return false;
             }
             if tick.open_price <= 0.0
                 && tick.high_price <= 0.0
@@ -4824,6 +4892,7 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
                     ..tick
                 };
             }
+            true
         }
         None => {
             map.insert(
@@ -4833,6 +4902,7 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
                     ..tick
                 },
             );
+            true
         }
     }
 }
@@ -10688,6 +10758,60 @@ mod tests {
         state
             .save_settings_sync(AppSettings::default())
             .expect("writes must unlock after recovery");
+    }
+
+    #[tokio::test]
+    async fn test_retry_open_persistent_db_survives_corrupt_settings_and_locks_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("retry_corrupt_json.sqlite3");
+        {
+            let seed = AppCoreState::open_at(&db_path).expect("seed open");
+            drop(seed);
+            let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            raw_conn
+                .execute(
+                    "INSERT INTO kv_settings (id, json) VALUES (1, '{corrupt-retry-settings')",
+                    [],
+                )
+                .expect("seed corrupt settings");
+            raw_conn
+                .execute(
+                    "INSERT INTO kv_anomaly_config (id, json) VALUES (1, '{corrupt-retry-anomaly')",
+                    [],
+                )
+                .expect("seed corrupt anomaly");
+        }
+
+        let state = AppCoreState::new_in_memory().expect("in-memory fallback");
+        state.mark_db_degraded(&db_path, "database is locked");
+        let recovered = state
+            .retry_open_persistent_db_with_version("0.5.30")
+            .await
+            .expect("retry_open_persistent_db must survive corrupt kv_settings/kv_anomaly_config");
+        assert!(!recovered.db_degraded);
+        let warnings = recovered.startup_warnings.expect("warnings populated");
+        assert!(warnings.iter().any(|w| w.contains("基础配置")));
+        assert!(warnings.iter().any(|w| w.contains("异动规则")));
+        assert!(
+            state.settings_persistence_locked.load(Ordering::SeqCst),
+            "corrupt kv_settings must keep settings_persistence_locked = true even after backup"
+        );
+        assert!(
+            state.anomaly_cfg_persistence_locked.load(Ordering::SeqCst),
+            "corrupt kv_anomaly_config must keep anomaly_cfg_persistence_locked = true even after backup"
+        );
+        assert!(
+            state.save_settings_sync(AppSettings::default()).is_err(),
+            "locked settings must refuse default overwrite"
+        );
+        assert_eq!(
+            state
+                .active_storage()
+                .load_corrupt_backup("kv_settings")
+                .expect("load backup")
+                .as_deref(),
+            Some("{corrupt-retry-settings")
+        );
     }
 
     #[test]

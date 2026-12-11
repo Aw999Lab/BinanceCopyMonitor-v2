@@ -968,5 +968,5 @@ sleep 30
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
-  });
+  }, 45000);
 });

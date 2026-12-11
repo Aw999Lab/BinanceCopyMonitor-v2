@@ -8,6 +8,7 @@ import {
   estimatePositionLiquidationPrice,
   evaluateEntryPriceDiff,
   loadCopySizerPrefs,
+  parseCopySizerStorageRaw,
   quantizeToStep,
   saveCopySizerPrefs,
 } from './copySizing';
@@ -474,5 +475,19 @@ describe('copySizerPrefs persistence (#133)', () => {
     );
     expect(exploded.suggested_qty).toBe(0);
     expect(exploded.warning).toContain('上限');
+  });
+
+  it('protects higher-version localStorage copy sizer schema from downgrade overwrite (#463)', () => {
+    const futureRaw = JSON.stringify({
+      version: 99,
+      prefs: { capitalInput: '50000', copyRatio: 0.8, stopLossPctInput: '3.0' },
+      futureField: 'keep-intact',
+    });
+    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, futureRaw);
+
+    const parsed = parseCopySizerStorageRaw(futureRaw);
+    expect(parsed.futureVersion).toBe(true);
+    expect(saveCopySizerPrefs({ capitalInput: '1000' })).toEqual({ ok: false });
+    expect(window.localStorage.getItem(COPY_SIZER_STORAGE_KEY)).toBe(futureRaw);
   });
 });

@@ -61,7 +61,7 @@ pub fn chain_address_key(chain: &str, address: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum OnchainChain {
@@ -70,6 +70,22 @@ pub enum OnchainChain {
     Solana,
     Bsc,
     Base,
+}
+
+impl<'de> Deserialize<'de> for OnchainChain {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        bcm_core::deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("All", Self::All),
+                ("Solana", Self::Solana),
+                ("Bsc", Self::Bsc),
+                ("Base", Self::Base),
+            ],
+            Self::All,
+            "OnchainChain",
+        )
+    }
 }
 
 impl OnchainChain {
@@ -1043,6 +1059,28 @@ fn value_u32(v: &Value, path: &[&str]) -> u32 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MtmPriceFetchResult {
+    pub prices: HashMap<String, f64>,
+    pub missing_keys: Vec<String>,
+    pub rate_limited_retry_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OnchainScanOutcome {
+    pub result: Result<Vec<GoldenDogCandidate>, String>,
+    pub rate_limited_retry_secs: Option<u64>,
+}
+
+fn parse_retry_after_secs(resp: &reqwest::Response) -> u64 {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(15, 180)
+}
+
 pub async fn scan_golden_dogs(
     chain: OnchainChain,
     cfg: &MemeSniperConfig,
@@ -1058,6 +1096,24 @@ pub async fn scan_golden_dogs_with_proxy(
     proxy_mode: &ProxyMode,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
     scan_golden_dogs_with_base_urls_and_proxy(
+        chain,
+        cfg,
+        now_ms,
+        DEFAULT_DEXSCREENER_BASE,
+        DEFAULT_RUGCHECK_BASE,
+        DEFAULT_GOPLUS_BASE,
+        proxy_mode,
+    )
+    .await
+}
+
+pub async fn scan_golden_dogs_with_report_proxy(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+    proxy_mode: &ProxyMode,
+) -> OnchainScanOutcome {
+    scan_golden_dogs_with_report_and_proxy(
         chain,
         cfg,
         now_ms,
@@ -1098,20 +1154,48 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     goplus_base: &str,
     proxy_mode: &ProxyMode,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
+    scan_golden_dogs_with_report_and_proxy(
+        chain,
+        cfg,
+        now_ms,
+        dex_base,
+        rugcheck_base,
+        goplus_base,
+        proxy_mode,
+    )
+    .await
+    .result
+}
+
+pub async fn scan_golden_dogs_with_report_and_proxy(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+    dex_base: &str,
+    rugcheck_base: &str,
+    goplus_base: &str,
+    proxy_mode: &ProxyMode,
+) -> OnchainScanOutcome {
     let dex_base = dex_base.trim_end_matches('/');
     let rugcheck_base = rugcheck_base.trim_end_matches('/');
     let goplus_base = goplus_base.trim_end_matches('/');
     let clean = cfg.clone().sanitize();
-    let clients = std::sync::Arc::new(
-        ONCHAIN_SCAN_HTTP_POOL
-            .get_or_build_async(
-                proxy_mode,
-                Duration::from_secs(8),
-                Some(bcm_binance::CLIENT_USER_AGENT),
-            )
-            .await
-            .map_err(|_| "链上扫链 HTTP 客户端初始化失败，请检查代理配置".to_string())?,
-    );
+    let clients = match ONCHAIN_SCAN_HTTP_POOL
+        .get_or_build_async(
+            proxy_mode,
+            Duration::from_secs(8),
+            Some(bcm_binance::CLIENT_USER_AGENT),
+        )
+        .await
+    {
+        Ok(c) => std::sync::Arc::new(c),
+        Err(_) => {
+            return OnchainScanOutcome {
+                result: Err("链上扫链 HTTP 客户端初始化失败，请检查代理配置".to_string()),
+                rate_limited_retry_secs: None,
+            };
+        }
+    };
 
     let boosts_url = format!("{dex_base}/token-boosts/latest/v1");
     let profiles_url = format!("{dex_base}/token-profiles/latest/v1");
@@ -1123,8 +1207,14 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     let mut by_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen_chain_addrs: HashSet<(String, String)> = HashSet::new();
     let mut any_feed_ok = false;
+    let mut rate_limited_retry_secs: Option<u64> = None;
 
     for resp in [boost_res, prof_res].into_iter().flatten() {
+        if resp.status().as_u16() == 429 {
+            let secs = parse_retry_after_secs(&resp);
+            rate_limited_retry_secs = Some(rate_limited_retry_secs.unwrap_or(0).max(secs));
+            continue;
+        }
         if resp.status().is_success() {
             if let Ok(arr) = resp.json::<Vec<Value>>().await {
                 any_feed_ok = true;
@@ -1153,14 +1243,21 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     }
 
     if !any_feed_ok {
-        return Err("DexScreener 链上热榜拉取失败（网络超时或接口限流）".into());
+        let msg = match rate_limited_retry_secs {
+            Some(secs) => format!("DexScreener 链上热榜触发限流 (HTTP 429)，退避 {secs}s"),
+            None => "DexScreener 链上热榜拉取失败（网络超时或接口限流）".into(),
+        };
+        return OnchainScanOutcome {
+            result: Err(msg),
+            rate_limited_retry_secs,
+        };
     }
 
     // Deduplicate highest-liquidity pair per (chain, token_address)
     let had_addresses = !by_chain.is_empty();
     let mut any_tokens_ok = false;
     let mut best_pairs: HashMap<(String, String), Value> = HashMap::new();
-    for (ch, addrs) in by_chain {
+    'chain_loop: for (ch, addrs) in by_chain {
         let addr_vec: Vec<String> = addrs.into_iter().take(50).collect();
         for chunk in addr_vec.chunks(25) {
             let chunk_set: HashSet<String> = chunk.iter().cloned().collect();
@@ -1172,6 +1269,11 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
             else {
                 continue;
             };
+            if resp.status().as_u16() == 429 {
+                let secs = parse_retry_after_secs(&resp);
+                rate_limited_retry_secs = Some(rate_limited_retry_secs.unwrap_or(0).max(secs));
+                break 'chain_loop;
+            }
             if !resp.status().is_success() {
                 continue;
             }
@@ -1196,7 +1298,14 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     }
 
     if had_addresses && !any_tokens_ok {
-        return Err("DexScreener 代币详情接口请求失败（网络超时或接口限流）".into());
+        let msg = match rate_limited_retry_secs {
+            Some(secs) => format!("DexScreener 代币详情接口触发限流 (HTTP 429)，退避 {secs}s"),
+            None => "DexScreener 代币详情接口请求失败（网络超时或接口限流）".into(),
+        };
+        return OnchainScanOutcome {
+            result: Err(msg),
+            rate_limited_retry_secs,
+        };
     }
 
     // Pre-filter strictly against configured liquidity/FDV thresholds and distribute quotas across chains
@@ -1342,7 +1451,15 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
         });
     }
 
-    let mut candidates = collect_audit_join_set(&mut join_set).await?;
+    let mut candidates = match collect_audit_join_set(&mut join_set).await {
+        Ok(c) => c,
+        Err(err) => {
+            return OnchainScanOutcome {
+                result: Err(err),
+                rate_limited_retry_secs,
+            };
+        }
+    };
 
     candidates.sort_by(|a, b| {
         b.audit
@@ -1357,7 +1474,10 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
             .then_with(|| a.chain.cmp(&b.chain))
             .then_with(|| a.token_address.cmp(&b.token_address))
     });
-    Ok(candidates)
+    OnchainScanOutcome {
+        result: Ok(candidates),
+        rate_limited_retry_secs,
+    }
 }
 
 fn rugcheck_warn_is_high_risk(lower: &str) -> bool {
@@ -1870,6 +1990,14 @@ pub async fn fetch_token_prices_usd_with_proxy(
         .await
 }
 
+pub async fn fetch_token_prices_usd_with_report_proxy(
+    pairs: &[(String, String)],
+    proxy_mode: &ProxyMode,
+) -> MtmPriceFetchResult {
+    fetch_token_prices_usd_with_report_and_proxy(pairs, DEFAULT_DEXSCREENER_BASE, proxy_mode)
+        .await
+}
+
 pub async fn fetch_token_prices_usd_with_base_url(
     pairs: &[(String, String)],
     dex_base: &str,
@@ -1883,9 +2011,34 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
     dex_base: &str,
     proxy_mode: &ProxyMode,
 ) -> HashMap<String, f64> {
+    fetch_token_prices_usd_with_report_and_proxy(pairs, dex_base, proxy_mode)
+        .await
+        .prices
+}
+
+pub async fn fetch_token_prices_usd_with_report_and_proxy(
+    pairs: &[(String, String)],
+    dex_base: &str,
+    proxy_mode: &ProxyMode,
+) -> MtmPriceFetchResult {
     let mut best_by_addr: HashMap<String, (f64, f64)> = HashMap::new();
     if pairs.is_empty() {
-        return HashMap::new();
+        return MtmPriceFetchResult::default();
+    }
+    let mut by_chain: HashMap<String, Vec<String>> = HashMap::new();
+    let mut requested_keys: Vec<String> = Vec::new();
+    let mut seen_req_keys: HashSet<String> = HashSet::new();
+    for (ch, addr) in pairs {
+        let ch_norm = ch.trim().to_ascii_lowercase();
+        let addr_trim = addr.trim();
+        if is_valid_token_address_for_chain(&ch_norm, addr_trim) {
+            let norm_addr = normalize_chain_address(&ch_norm, addr_trim);
+            let key = chain_address_key(&ch_norm, &norm_addr);
+            if seen_req_keys.insert(key.clone()) {
+                requested_keys.push(key);
+                by_chain.entry(ch_norm).or_default().push(norm_addr);
+            }
+        }
     }
     let Ok(clients) = ONCHAIN_PRICE_HTTP_POOL
         .get_or_build_async(
@@ -1895,21 +2048,15 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
         )
         .await
     else {
-        return HashMap::new();
+        return MtmPriceFetchResult {
+            prices: HashMap::new(),
+            missing_keys: requested_keys,
+            rate_limited_retry_secs: None,
+        };
     };
     let dex_base = dex_base.trim_end_matches('/');
-    let mut by_chain: HashMap<String, Vec<String>> = HashMap::new();
-    for (ch, addr) in pairs {
-        let ch_norm = ch.trim().to_ascii_lowercase();
-        let addr_trim = addr.trim();
-        if is_valid_token_address_for_chain(&ch_norm, addr_trim) {
-            by_chain
-                .entry(ch_norm.clone())
-                .or_default()
-                .push(normalize_chain_address(&ch_norm, addr_trim));
-        }
-    }
-    for (ch, addrs) in by_chain {
+    let mut rate_limited_retry_secs: Option<u64> = None;
+    'chain_loop: for (ch, addrs) in by_chain {
         for chunk in addrs.chunks(25) {
             let chunk_set: HashSet<String> = chunk.iter().cloned().collect();
             let url = format!("{dex_base}/tokens/v1/{ch}/{}", chunk.join(","));
@@ -1919,6 +2066,11 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
             else {
                 continue;
             };
+            if resp.status().as_u16() == 429 {
+                let secs = parse_retry_after_secs(&resp);
+                rate_limited_retry_secs = Some(rate_limited_retry_secs.unwrap_or(0).max(secs));
+                break 'chain_loop;
+            }
             if !resp.status().is_success() {
                 continue;
             }
@@ -1942,10 +2094,19 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
             }
         }
     }
-    best_by_addr
+    let prices: HashMap<String, f64> = best_by_addr
         .into_iter()
         .map(|(addr, (_, px))| (addr, px))
-        .collect()
+        .collect();
+    let missing_keys: Vec<String> = requested_keys
+        .into_iter()
+        .filter(|k| !prices.contains_key(k))
+        .collect();
+    MtmPriceFetchResult {
+        prices,
+        missing_keys,
+        rate_limited_retry_secs,
+    }
 }
 
 /// Deterministic fixture candidates for isolated dogfood sandbox (zero outbound HTTP).
@@ -2934,5 +3095,101 @@ mod tests {
             err.contains("审计子任务异常中断"),
             "expected structured panic error message, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_onchain_429_aborts_remaining_chunks_and_reports_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let tokens_hits = Arc::new(AtomicUsize::new(0));
+        let tokens_hits_c = tokens_hits.clone();
+
+        // Generate 30 valid Solana base58 addresses so chunks(25) produces 2 chunks
+        let b58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mints: Vec<String> = (0..30)
+            .map(|i| {
+                let c1 = b58[i / b58.len()] as char;
+                let c2 = b58[i % b58.len()] as char;
+                format!("So11111111111111111111111111111111111111{c1}{c2}")
+            })
+            .collect();
+        let boost_items: Vec<Value> = mints
+            .iter()
+            .map(|m| serde_json::json!({ "chainId": "solana", "tokenAddress": m }))
+            .collect();
+        let boosts_json = serde_json::to_string(&boost_items).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let th = tokens_hits_c.clone();
+                let bj = boosts_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("");
+                    if line.contains("/token-boosts/") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bj}",
+                            bj.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if line.contains("/token-profiles/") {
+                        let body = "[]";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if line.contains("/tokens/v1/") {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"error":"rate limited"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = MemeSniperConfig::default();
+        let outcome = scan_golden_dogs_with_report_and_proxy(
+            OnchainChain::Solana,
+            &cfg,
+            1_700_020_000_000,
+            &base,
+            &base,
+            &base,
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(outcome.rate_limited_retry_secs, Some(45));
+        let err = outcome.result.expect_err("429 on tokens/v1 must error");
+        assert!(err.contains("429"), "expected 429 error detail, got: {err}");
+        assert_eq!(
+            tokens_hits.load(Ordering::SeqCst),
+            1,
+            "429 on chunk 1 must abort remaining chunks instead of hammering chunk 2"
+        );
+
+        let mtm_res = fetch_token_prices_usd_with_report_and_proxy(
+            &[
+                ("solana".into(), mints[0].clone()),
+                ("solana".into(), mints[1].clone()),
+            ],
+            &base,
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert_eq!(mtm_res.rate_limited_retry_secs, Some(45));
+        assert!(mtm_res.prices.is_empty());
+        assert_eq!(mtm_res.missing_keys.len(), 2);
     }
 }

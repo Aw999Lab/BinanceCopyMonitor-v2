@@ -9,7 +9,29 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Deserializes a unit enum string variant, falling back to `fallback` on unknown variant names
+/// while still rejecting malformed JSON or non-string types.
+pub fn deserialize_unit_enum_with_fallback<'de, D, T>(
+    deserializer: D,
+    variants: &[(&str, T)],
+    fallback: T,
+    type_name: &str,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Copy,
+{
+    let raw = String::deserialize(deserializer)?;
+    for &(name, val) in variants {
+        if raw == name {
+            return Ok(val);
+        }
+    }
+    eprintln!("[bcm-core] unknown {type_name} variant '{raw}'; falling back to default");
+    Ok(fallback)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum ThemeMode {
@@ -18,7 +40,18 @@ pub enum ThemeMode {
     Light,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[("Dark", Self::Dark), ("Light", Self::Light)],
+            Self::Dark,
+            "ThemeMode",
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -29,13 +62,62 @@ pub enum ProxyMode {
     CustomProxy { url: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for ProxyMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum ProxyModeWire {
+            DirectFirstAuto,
+            SystemProxy,
+            CustomProxy { url: String },
+        }
+
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let Some(obj) = val.as_object() else {
+            return Err(serde::de::Error::custom("expected ProxyMode JSON object"));
+        };
+        let Some(kind) = obj.get("kind").and_then(|v| v.as_str()) else {
+            return Err(serde::de::Error::custom("missing ProxyMode kind string"));
+        };
+        match kind {
+            "direct_first_auto" | "system_proxy" | "custom_proxy" => {
+                match serde_json::from_value::<ProxyModeWire>(val) {
+                    Ok(ProxyModeWire::DirectFirstAuto) => Ok(Self::DirectFirstAuto),
+                    Ok(ProxyModeWire::SystemProxy) => Ok(Self::SystemProxy),
+                    Ok(ProxyModeWire::CustomProxy { url }) => Ok(Self::CustomProxy { url }),
+                    Err(e) => Err(serde::de::Error::custom(e)),
+                }
+            }
+            other => {
+                eprintln!("[bcm-core] unknown ProxyMode kind '{other}'; falling back to DirectFirstAuto");
+                Ok(Self::DirectFirstAuto)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum AlertSeverity {
     Info,
     Important,
     CriticalPhone,
+}
+
+impl<'de> Deserialize<'de> for AlertSeverity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("Info", Self::Info),
+                ("Important", Self::Important),
+                ("CriticalPhone", Self::CriticalPhone),
+            ],
+            Self::Info,
+            "AlertSeverity",
+        )
+    }
 }
 
 impl AlertSeverity {
@@ -48,7 +130,7 @@ impl AlertSeverity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum AlertCategory {
@@ -56,6 +138,22 @@ pub enum AlertCategory {
     MarketAnomaly,
     SquarePost,
     SystemTest,
+}
+
+impl<'de> Deserialize<'de> for AlertCategory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("TraderAction", Self::TraderAction),
+                ("MarketAnomaly", Self::MarketAnomaly),
+                ("SquarePost", Self::SquarePost),
+                ("SystemTest", Self::SystemTest),
+            ],
+            Self::MarketAnomaly,
+            "AlertCategory",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,13 +223,27 @@ pub struct EndpointHealth {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum VoicePhoneProvider {
     #[default]
     PushPlusVoice,
     Miaotixing,
+}
+
+impl<'de> Deserialize<'de> for VoicePhoneProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("PushPlusVoice", Self::PushPlusVoice),
+                ("Miaotixing", Self::Miaotixing),
+            ],
+            Self::PushPlusVoice,
+            "VoicePhoneProvider",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,5 +814,38 @@ mod tests {
         assert_eq!(rt.ntfy_enabled, None);
         assert_eq!(rt.alert_sound_mode, None);
         assert_eq!(rt.android_bg_keepalive_enabled, None);
+    }
+
+    #[test]
+    fn test_core_enums_fallback_gracefully_on_unknown_future_variants_while_rejecting_bad_json() {
+        let future_settings = r#"{
+            "theme": "OledHighContrast",
+            "proxy_mode": { "kind": "future_mesh_tunnel", "endpoint": "x" },
+            "voice_phone_provider": "AliyunVoiceV2",
+            "tts_enabled": false
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(future_settings).expect("unknown enum variants must fall back");
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.proxy_mode, ProxyMode::DirectFirstAuto);
+        assert_eq!(parsed.voice_phone_provider, VoicePhoneProvider::PushPlusVoice);
+        assert!(!parsed.tts_enabled);
+
+        let future_event = r#"{
+            "id": "ev-future",
+            "category": "FutureCategory",
+            "severity": "FutureUrgent",
+            "title": "t",
+            "summary": "s",
+            "timestamp_ms": 100
+        }"#;
+        let ev: AlertEvent =
+            serde_json::from_str(future_event).expect("unknown alert enums must fall back");
+        assert_eq!(ev.category, AlertCategory::MarketAnomaly);
+        assert_eq!(ev.severity, AlertSeverity::Info);
+
+        assert!(serde_json::from_str::<AppSettings>(r#"{"theme": 123}"#).is_err());
+        assert!(serde_json::from_str::<AppSettings>("{corrupt-json").is_err());
+        assert!(serde_json::from_str::<ProxyMode>(r#"{"kind":"custom_proxy"}"#).is_err());
     }
 }

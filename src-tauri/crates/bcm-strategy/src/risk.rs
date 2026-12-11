@@ -1,12 +1,12 @@
 use bcm_core::{
-    effective_precision, estimate_position_liquidation_price, quantize_to_step, PositionSideLabel,
-    SymbolTradeSpec, TraderPosition,
+    deserialize_unit_enum_with_fallback, effective_precision, estimate_position_liquidation_price,
+    quantize_to_step, PositionSideLabel, SymbolTradeSpec, TraderPosition,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum StrategyPreset {
@@ -16,6 +16,23 @@ pub enum StrategyPreset {
     MeanReversion,
     CompoundRollingExp,
     EventDrivenAoying,
+}
+
+impl<'de> Deserialize<'de> for StrategyPreset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("RegimeAdaptive", Self::RegimeAdaptive),
+                ("TrendBreakout", Self::TrendBreakout),
+                ("MeanReversion", Self::MeanReversion),
+                ("CompoundRollingExp", Self::CompoundRollingExp),
+                ("EventDrivenAoying", Self::EventDrivenAoying),
+            ],
+            Self::RegimeAdaptive,
+            "StrategyPreset",
+        )
+    }
 }
 
 impl StrategyPreset {
@@ -44,7 +61,7 @@ impl StrategyPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum EventCatalystBias {
@@ -52,6 +69,21 @@ pub enum EventCatalystBias {
     Neutral,
     Bullish,
     Bearish,
+}
+
+impl<'de> Deserialize<'de> for EventCatalystBias {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("Neutral", Self::Neutral),
+                ("Bullish", Self::Bullish),
+                ("Bearish", Self::Bearish),
+            ],
+            Self::Neutral,
+            "EventCatalystBias",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -64,13 +96,27 @@ pub struct EventCatalystConfig {
     pub pause_before_macro_event: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum ExecutionMode {
     #[default]
     Paper,
     BinanceTestnet,
+}
+
+impl<'de> Deserialize<'de> for ExecutionMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("Paper", Self::Paper),
+                ("BinanceTestnet", Self::BinanceTestnet),
+            ],
+            Self::Paper,
+            "ExecutionMode",
+        )
+    }
 }
 
 impl ExecutionMode {
@@ -774,5 +820,20 @@ mod tests {
         let clean = RiskGuard::sanitize_config(cfg);
         assert!(clean.ai_filter.model.chars().count() <= 128);
         assert!(!clean.ai_filter.model.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn test_strategy_enums_fallback_on_unknown_future_variants() {
+        let json = r#"{
+            "preset": "FutureAlphaV9",
+            "mode": "LiveMainnetV2",
+            "event_catalyst": { "bias": "SuperBullish" }
+        }"#;
+        let cfg: StrategyConfig =
+            serde_json::from_str(json).expect("unknown strategy enums must fall back safely");
+        assert_eq!(cfg.preset, StrategyPreset::RegimeAdaptive);
+        assert_eq!(cfg.mode, ExecutionMode::Paper);
+        assert_eq!(cfg.event_catalyst.bias, EventCatalystBias::Neutral);
+        assert!(serde_json::from_str::<StrategyPreset>("42").is_err());
     }
 }

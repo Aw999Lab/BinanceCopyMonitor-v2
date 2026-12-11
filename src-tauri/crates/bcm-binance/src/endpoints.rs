@@ -3,7 +3,7 @@ use bcm_core::{EndpointHealth, ProxyMode};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1619,6 +1619,16 @@ impl RedirectMode {
     }
 }
 
+/// Fallback retry policy for `ProxyHttpClients`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackPolicy {
+    /// Idempotent GET/HEAD requests: retry via fallback on any transport error.
+    AnyTransportError,
+    /// Non-idempotent POST/DELETE requests: retry via fallback ONLY when establishing the connection
+    /// failed before any request bytes were sent (`err.is_connect()`), never on read/body timeouts.
+    ConnectErrorOnly,
+}
+
 /// Shared proxy-aware HTTP client pair (`primary` + optional `SystemProxy` fallback for `DirectFirstAuto`).
 #[derive(Debug, Clone)]
 pub struct ProxyHttpClients {
@@ -1626,6 +1636,7 @@ pub struct ProxyHttpClients {
     system_proxy_sig: Option<String>,
     pub primary: reqwest::Client,
     pub fallback: Option<reqwest::Client>,
+    prefer_fallback: Arc<AtomicBool>,
     #[cfg(test)]
     skip_loopback_fallback: bool,
 }
@@ -1813,6 +1824,7 @@ impl ProxyHttpClients {
             system_proxy_sig: sys_sig,
             primary,
             fallback,
+            prefer_fallback: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             skip_loopback_fallback: !explicit_proxy_url,
         })
@@ -1824,6 +1836,7 @@ impl ProxyHttpClients {
             system_proxy_sig: None,
             primary: client,
             fallback: None,
+            prefer_fallback: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             skip_loopback_fallback: true,
         }
@@ -1843,45 +1856,107 @@ impl ProxyHttpClients {
         &self.proxy_mode
     }
 
-    pub async fn send_request_with_fallback<F>(
+    pub fn prefer_fallback_active(&self) -> bool {
+        self.prefer_fallback.load(Ordering::Acquire)
+    }
+
+    fn active_fallback_client(&self, url: &str) -> Option<&reqwest::Client> {
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
+        self.fallback
+            .as_ref()
+            .filter(|_| !skip_loopback || !is_loopback_url(url))
+    }
+
+    fn can_retry_error(policy: FallbackPolicy, err: &reqwest::Error) -> bool {
+        match policy {
+            FallbackPolicy::AnyTransportError => true,
+            FallbackPolicy::ConnectErrorOnly => err.is_connect() && !err.is_body() && !err.is_decode(),
+        }
+    }
+
+    async fn send_with_policy<F>(
         &self,
         url: &str,
+        policy: FallbackPolicy,
         mut build_req: F,
     ) -> Result<reqwest::Response, reqwest::Error>
     where
         F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
     {
-        #[cfg(test)]
-        let skip_loopback = self.skip_loopback_fallback;
-        #[cfg(not(test))]
-        let skip_loopback = true;
-        let fallback_client = self
-            .fallback
-            .as_ref()
-            .filter(|_| !skip_loopback || !is_loopback_url(url));
+        let fb_opt = self.active_fallback_client(url);
+        let (first_client, second_client, next_prefer) = if self.prefer_fallback.load(Ordering::Acquire) {
+            if let Some(fb) = fb_opt {
+                (fb, Some(&self.primary), false)
+            } else {
+                (&self.primary, None, true)
+            }
+        } else {
+            (&self.primary, fb_opt, true)
+        };
 
-        let primary_req = build_req(&self.primary).build()?;
+        let first_req = build_req(first_client).build()?;
         let is_idempotent = matches!(
-            primary_req.method(),
+            first_req.method(),
             &reqwest::Method::GET | &reqwest::Method::HEAD
         );
 
-        match self.primary.execute(primary_req).await {
+        match first_client.execute(first_req).await {
             Ok(resp) => {
-                if is_idempotent && matches!(resp.status().as_u16(), 451 | 403) {
-                    if let Some(fb) = fallback_client {
-                        return build_req(fb).send().await;
+                if matches!(policy, FallbackPolicy::AnyTransportError)
+                    && is_idempotent
+                    && matches!(resp.status().as_u16(), 451 | 403)
+                {
+                    if let Some(second) = second_client {
+                        return build_req(second).send().await;
                     }
                 }
                 Ok(resp)
             }
-            Err(primary_err) => {
-                if let Some(fb) = fallback_client {
-                    return build_req(fb).send().await;
+            Err(first_err) => {
+                if Self::can_retry_error(policy, &first_err) {
+                    if let Some(second) = second_client {
+                        return match build_req(second).send().await {
+                            Ok(resp) => {
+                                self.prefer_fallback.store(next_prefer, Ordering::Release);
+                                Ok(resp)
+                            }
+                            Err(second_err) => Err(second_err),
+                        };
+                    }
                 }
-                Err(primary_err)
+                Err(first_err)
             }
         }
+    }
+
+    pub async fn send_request_with_fallback<F>(
+        &self,
+        url: &str,
+        build_req: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        self.send_with_policy(url, FallbackPolicy::AnyTransportError, build_req)
+            .await
+    }
+
+    /// Sends a non-idempotent request (`POST`/`DELETE`) with `DirectFirstAuto` fallback strictly
+    /// limited to pre-send connection errors (`err.is_connect()`), preventing duplicate orders/alerts
+    /// after a read timeout when the server already accepted the request.
+    pub async fn send_non_idempotent_with_connect_fallback<F>(
+        &self,
+        url: &str,
+        build_req: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        self.send_with_policy(url, FallbackPolicy::ConnectErrorOnly, build_req)
+            .await
     }
 
     /// Fetches plain text (e.g. GitHub release manifest JSON) with optional `DirectFirstAuto`
@@ -3927,6 +4002,103 @@ mod proxy_client_tests {
 
         target_srv.abort();
         redir_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_proxy_http_clients_sticky_fallback_and_connect_only_non_idempotent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_c = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow");
+        let slow_addr = slow_listener.local_addr().expect("slow addr");
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_c = slow_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = slow_listener.accept().await {
+                slow_hits_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let slow_clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_millis(160),
+            None,
+            true,
+        )
+        .expect("slow clients");
+
+        // 1) Read timeout on non-idempotent POST must NOT trigger fallback
+        let slow_url = format!("http://{slow_addr}/order");
+        let err = slow_clients
+            .send_non_idempotent_with_connect_fallback(&slow_url, |c| c.post(&slow_url).body("x=1"))
+            .await;
+        assert!(err.is_err(), "read timeout must error");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+        assert!(!slow_clients.prefer_fallback_active());
+
+        // 2) Connect failure on dead port DOES fall back to proxy and flips prefer_fallback sticky.
+        // Use a >=3s timeout because Windows loopback RST on unbound ports arrives in ~1-1.5s.
+        let connect_clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(5),
+            None,
+            true,
+        )
+        .expect("connect clients");
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}/ping");
+
+        let resp1 = connect_clients
+            .send_non_idempotent_with_connect_fallback(&dead_url, |c| c.post(&dead_url).body("x=1"))
+            .await
+            .expect("connect failure must fall back to proxy");
+        assert!(resp1.status().is_success());
+        assert!(connect_clients.prefer_fallback_active());
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Subsequent request with sticky prefer_fallback skips slow direct server and hits proxy directly
+        let resp2 = connect_clients
+            .send_request_with_fallback(&slow_url, |c| c.get(&slow_url))
+            .await
+            .expect("sticky fallback must bypass slow direct server");
+        assert!(resp2.status().is_success());
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
     }
 }
 

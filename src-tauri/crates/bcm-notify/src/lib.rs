@@ -5,6 +5,7 @@ use bcm_binance::ProxyHttpClients;
 use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, ProxyMode, VoicePhoneProvider};
 use channels::{send_channel_payload, validate_channel_credentials};
 use cooldown::CooldownGuard;
+use futures_util::future::{join, join_all};
 use serde::{Deserialize, Serialize};
 use std::sync::{Once, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -290,31 +291,38 @@ impl NotificationBus {
         }
 
         let http_res = self.http_clients();
-        for kind in msg_channels {
+        let text_fut = async {
             match &http_res {
-                Ok(http) => match send_channel_payload(http, &self.endpoints, kind, event, secrets).await {
-                    Ok(()) => outcome.delivered.push(kind),
-                    Err(err) => outcome.errors.push((kind, err.to_string())),
-                },
-                Err(err) => outcome.errors.push((kind, err.to_string())),
+                Ok(http) => {
+                    let futs = msg_channels.iter().map(|&kind| async move {
+                        let res = send_channel_payload(http, &self.endpoints, kind, event, secrets).await;
+                        (kind, res)
+                    });
+                    join_all(futs).await
+                }
+                Err(err) => msg_channels
+                    .iter()
+                    .map(|&kind| (kind, Err(err.clone())))
+                    .collect(),
             }
-        }
+        };
 
-        if settings.voice_phone_enabled && event.severity == AlertSeverity::CriticalPhone {
+        let phone_fut = async {
+            if !(settings.voice_phone_enabled && event.severity == AlertSeverity::CriticalPhone) {
+                return None;
+            }
             let phone_kind = match settings.voice_phone_provider {
                 VoicePhoneProvider::PushPlusVoice => ChannelKind::VoicePhonePushPlus,
                 VoicePhoneProvider::Miaotixing => ChannelKind::VoicePhoneMiaotixing,
             };
 
             if let Err(err) = validate_channel_credentials(phone_kind, secrets) {
-                outcome.errors.push((phone_kind, err.to_string()));
-                return outcome;
+                return Some((phone_kind, Err(err)));
             }
             let http = match &http_res {
                 Ok(c) => c,
                 Err(err) => {
-                    outcome.errors.push((phone_kind, err.to_string()));
-                    return outcome;
+                    return Some((phone_kind, Err(err.clone())));
                 }
             };
 
@@ -336,16 +344,33 @@ impl NotificationBus {
                     )
                     .await
                     {
-                        Ok(()) => outcome.delivered.push(phone_kind),
+                        Ok(()) => Some((phone_kind, Ok(()))),
                         Err(err) => {
                             self.phone_cooldown.release(&cooldown_key);
-                            outcome.errors.push((phone_kind, err.to_string()));
+                            Some((phone_kind, Err(err)))
                         }
                     }
                 }
                 Err(_remaining) => {
-                    outcome.skipped_cooldown.push(phone_kind);
+                    // Cooldown skipped marker represented by returning None after pushing directly below?
+                    // Use an enum or handle via outcome assembly.
+                    Some((phone_kind, Err(NotifyError::CooldownActive { remaining_secs: _remaining })))
                 }
+            }
+        };
+
+        let (text_results, phone_result) = join(text_fut, phone_fut).await;
+        for (kind, res) in text_results {
+            match res {
+                Ok(()) => outcome.delivered.push(kind),
+                Err(err) => outcome.errors.push((kind, err.to_string())),
+            }
+        }
+        if let Some((phone_kind, res)) = phone_result {
+            match res {
+                Ok(()) => outcome.delivered.push(phone_kind),
+                Err(NotifyError::CooldownActive { .. }) => outcome.skipped_cooldown.push(phone_kind),
+                Err(err) => outcome.errors.push((phone_kind, err.to_string())),
             }
         }
 
@@ -1072,6 +1097,128 @@ mod tests {
             target_hits.load(Ordering::SeqCst),
             0,
             "switching to invalid CustomProxy must not send directly"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_runs_critical_phone_concurrently_without_waiting_for_slow_text_channel() {
+        let (feishu_url, feishu_hits, _) = spawn_capture_server(
+            "200 OK",
+            r#"{"code":0,"msg":"ok"}"#,
+            Duration::from_millis(350),
+        )
+        .await;
+        let (voice_url, voice_hits, _) = spawn_capture_server(
+            "200 OK",
+            r#"{"code":200,"msg":"ok"}"#,
+            Duration::ZERO,
+        )
+        .await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            test_no_proxy_client(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
+                pushplus_voice_url: format!("{voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+        let settings = AppSettings {
+            feishu_enabled: true,
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(Zeroizing::new(format!("{feishu_url}/hook"))),
+            pushplus_token: Some(Zeroizing::new("pp_tok_conc".into())),
+            ..ChannelSecrets::default()
+        };
+
+        let ev = sample_event(AlertSeverity::CriticalPhone, "BTCUSDT:conc");
+        let dispatch_fut = bus.dispatch(&ev, &settings, &secrets);
+        tokio::pin!(dispatch_fut);
+
+        // Poll until 180ms (well before Feishu's 350ms delay completes) — Voice phone MUST already be dialed!
+        let mut saw_voice_early = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(220) {
+            tokio::select! {
+                _ = &mut dispatch_fut => break,
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {
+                    if voice_hits.load(Ordering::SeqCst) == 1 && feishu_hits.load(Ordering::SeqCst) == 1 {
+                        // Voice response should already be done while Feishu is still sleeping
+                        saw_voice_early = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_voice_early,
+            "CriticalPhone must dispatch concurrently with slow text channels instead of waiting 350ms serially"
+        );
+        let outcome = dispatch_fut.await;
+        assert!(outcome.delivered.contains(&ChannelKind::FeishuWebhook));
+        assert!(outcome.delivered.contains(&ChannelKind::VoicePhonePushPlus));
+    }
+
+    #[tokio::test]
+    async fn test_notify_post_does_not_retry_fallback_on_read_timeout() {
+        let (slow_url, slow_hits, _) = spawn_capture_server(
+            "200 OK",
+            r#"{"code":200,"msg":"ok"}"#,
+            Duration::from_millis(450),
+        )
+        .await;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_c = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"code\":200,\"msg\":\"ok\"}")
+                    .await;
+            }
+        });
+
+        let http = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_millis(180),
+            None,
+            true,
+        )
+        .expect("clients");
+        let endpoints = NotifyEndpointOverrides {
+            pushplus_voice_url: format!("{slow_url}/voice"),
+            ..NotifyEndpointOverrides::default()
+        };
+        let secrets = ChannelSecrets {
+            pushplus_token: Some(Zeroizing::new("pp_tok_timeout".into())),
+            ..ChannelSecrets::default()
+        };
+        let ev = sample_event(AlertSeverity::CriticalPhone, "BTCUSDT:timeout");
+        let res = crate::channels::send_channel_payload(
+            &http,
+            &endpoints,
+            ChannelKind::VoicePhonePushPlus,
+            &ev,
+            &secrets,
+        )
+        .await;
+        assert!(res.is_err(), "read timeout must fail");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "voice POST must NEVER retry via fallback after read timeout"
         );
     }
 }

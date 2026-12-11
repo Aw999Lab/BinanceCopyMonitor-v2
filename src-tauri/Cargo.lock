@@ -335,6 +335,7 @@ dependencies = [
  "bcm-binance",
  "bcm-core",
  "bcm-notify",
+ "futures-util",
  "reqwest",
  "rustls",
  "serde",
