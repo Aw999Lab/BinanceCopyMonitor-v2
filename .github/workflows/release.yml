@@ -552,7 +552,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
-      issues: read
+      issues: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -631,6 +631,31 @@ jobs:
           name: BinanceCopyMonitor-v2-all-platforms
           path: release-assets/*
 
+      - name: Check Existing Draft Release Conflict
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TMP_RELEASES=$(mktemp)
+          trap 'rm -f "$TMP_RELEASES"' EXIT
+          if gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$TMP_RELEASES" 2>/dev/null; then
+            node -e '
+              const fs = require("fs");
+              const pages = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
+              const releases = Array.isArray(pages) ? pages.flat() : [];
+              const tag = process.env.RESOLVED_TAG;
+              const conflict = releases.find((r) => r && r.tag_name === tag && r.draft === true);
+              if (conflict) {
+                console.error(`::error::检测到仓库已存在同名草稿 Release（${tag}，draft: true，地址：${conflict.html_url || ""}）。GITHUB_TOKEN 无权越权覆盖预先创建的草稿 Release，请先删除该草稿 Release 后重新触发发版流水线。`);
+                process.exit(1);
+              }
+            ' < "$TMP_RELEASES"
+          else
+            echo "::warning::无法预检现有 Release 列表，将继续尝试发布（若存在同名草稿 Release 可能触发 403）。"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -643,3 +668,13 @@ jobs:
             release-assets/BinanceCopyMonitor-v2-*
             release-assets/SHA256SUMS
             release-assets/latest.json
+
+      - name: Close Shipped Issues for Stable Release
+        if: success() && steps.meta.outputs.tag != '' && github.event_name != 'workflow_dispatch'
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --close-shipped --summary "$GITHUB_STEP_SUMMARY"

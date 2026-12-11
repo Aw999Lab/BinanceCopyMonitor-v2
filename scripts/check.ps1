@@ -212,9 +212,36 @@ try {
         Write-Host "==> [4/6] SKIP cargo test (-SkipRust / -Fast)" -ForegroundColor Yellow
         Write-Host "==> [5/6] SKIP cargo clippy (-SkipRust / -Fast)" -ForegroundColor Yellow
     } else {
+        $bindingsBefore = @{}
+        Get-ChildItem -Path (Join-Path (Join-Path $RepoRoot "src-tauri") "crates") -Filter "*.ts" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "bindings" } |
+            ForEach-Object { $bindingsBefore[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+
         Write-Host ("==> [4/6] cargo test ({0})" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
         cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $bindingsAfter = @{}
+        Get-ChildItem -Path (Join-Path (Join-Path $RepoRoot "src-tauri") "crates") -Filter "*.ts" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "bindings" } |
+            ForEach-Object { $bindingsAfter[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+
+        $driftedBindings = @()
+        foreach ($k in $bindingsAfter.Keys) {
+            if (-not $bindingsBefore.ContainsKey($k) -or $bindingsBefore[$k] -ne $bindingsAfter[$k]) {
+                $driftedBindings += $k
+            }
+        }
+        foreach ($k in $bindingsBefore.Keys) {
+            if (-not $bindingsAfter.ContainsKey($k)) {
+                $driftedBindings += $k
+            }
+        }
+        if ($driftedBindings.Count -gt 0) {
+            Write-Host "TS-RS BINDINGS DRIFT DETECTED during cargo test (re-run typecheck and commit updated bindings/*.ts):" -ForegroundColor Red
+            $driftedBindings | Sort-Object | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            exit 1
+        }
 
         Write-Host ("==> [5/6] cargo clippy ({0}) -- -D warnings" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
         cargo clippy --manifest-path src-tauri/Cargo.toml @rustScopeArgs --all-targets -- -D warnings

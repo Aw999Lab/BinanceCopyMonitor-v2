@@ -115,7 +115,7 @@ pub struct TraderFullSnapshot {
     pub position_history: Vec<RawPositionHistory>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
     pub positions_fetched_at_ms: Option<i64>,
 }

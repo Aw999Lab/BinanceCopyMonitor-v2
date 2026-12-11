@@ -141,4 +141,36 @@ describe('ui-parity runner isolation and error classification (#316)', () => {
     });
     expect(goodCheck.passed).toBe(true);
   });
+
+  it('requires loaded @font-face + document.fonts.check instead of CSS string regex for BinanceNova (#481)', () => {
+    expect(typeof uiParity.evaluateBinanceNovaFontStatus).toBe('function');
+
+    // Declared in CSS, but woff2 404/offline so no loaded face -> must fail!
+    const failedDownload = uiParity.evaluateBinanceNovaFontStatus({
+      computedFontFamily: "BinanceNova, 'Inter', sans-serif",
+      fontFaces: [{ family: 'BinanceNova', status: 'error' }],
+      fontsCheckPassed: true,
+    });
+    expect(failedDownload.declared).toBe(true);
+    expect(failedDownload.loadedCount).toBe(0);
+    expect(failedDownload.failedCount).toBe(1);
+    expect(failedDownload.loaded).toBe(false);
+
+    // Declared in CSS, no @font-face registered -> must fail!
+    const missingFaces = uiParity.evaluateBinanceNovaFontStatus({
+      computedFontFamily: 'BinanceNova, Arial',
+      fontFaces: [],
+      fontsCheckPassed: true,
+    });
+    expect(missingFaces.loaded).toBe(false);
+
+    // Actually loaded face + fonts.check passed -> must pass!
+    const ok = uiParity.evaluateBinanceNovaFontStatus({
+      computedFontFamily: "BinanceNova, 'Inter', sans-serif",
+      fontFaces: [{ family: "'BinanceNova'", status: 'loaded' }],
+      fontsCheckPassed: true,
+    });
+    expect(ok.loaded).toBe(true);
+    expect(ok.loadedCount).toBe(1);
+  });
 });

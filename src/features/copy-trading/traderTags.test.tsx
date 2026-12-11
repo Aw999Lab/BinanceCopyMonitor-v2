@@ -175,6 +175,27 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     });
   }, 15000);
 
+  it('deduplicates redundant penetration/public tags against LeadTraderDetailView primary status badge (#471)', () => {
+    const snap = makeMockSnapshot(['隐藏仓位已穿透', '隐藏穿透', '公开实盘', 'VIP 1s 轮询']);
+    snap.position_show = false;
+    render(
+      <LeadTraderDetailView
+        snapshot={snap}
+        timeRange="30D"
+        onChangeTimeRange={vi.fn()}
+        watchedRecord={undefined}
+        onUpsertWatch={vi.fn()}
+        onRemoveWatch={vi.fn()}
+        onBack={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByText('隐藏穿透')).toHaveLength(1);
+    expect(screen.queryByText('隐藏仓位已穿透')).not.toBeInTheDocument();
+    expect(screen.queryByText('公开实盘')).not.toBeInTheDocument();
+    expect(screen.getByText('VIP 1s 轮询')).toBeInTheDocument();
+  });
+
   it('renders a consistent .ct-card-tags slot and .ct-card-bottom group on both tagged and untagged lobby cards (#189)', async () => {
     const taggedCard = { ...makeMockCard(['Tradfi', 'API_KEY_TRADE']), portfolio_id: '5108371059752839168', nickname: '带标签带单员' };
     const untaggedCard = { ...makeMockCard([]), portfolio_id: '5108371059752839169', nickname: '无标签带单员' };

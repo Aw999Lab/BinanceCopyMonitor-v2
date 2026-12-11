@@ -216,7 +216,7 @@ export const DEMO_TRADER_SNAPSHOTS: Record<string, TraderFullSnapshot> = {
     sharp_ratio: 3.42,
     win_orders: 245,
     total_orders: 312,
-    tags: ['隐藏仓位已穿透', 'VIP 1s 轮询'],
+    tags: ['VIP 1s 轮询', '趋势波段'],
     roi_curve: DEMO_LOBBY_CARDS[0].sparkline,
     coin_preferences: [
       { asset: 'BTC', ratio_pct: 62.5 },

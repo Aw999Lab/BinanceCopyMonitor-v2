@@ -33,10 +33,10 @@ describe('generate-release-notes', () => {
         dir: tmpDir,
         androidSigningMode: signingMode,
         commits: [
-          { sha: 'abcdef1234567890', subject: 'fix(ci): 启用 Android 持久化签名与 ubuntu runner NDK 门禁' },
+          { sha: 'abcdef1234567890', subject: 'fix(android): 启用 Android 持久化签名与安装校验 (#412)' },
           {
             sha: '1234567890abcdef',
-            subject: `fix(copy): 修复 ${fakeWinPath} 路径脱敏`,
+            subject: `fix(copy): 修复 ${fakeWinPath} 路径脱敏 (#415)`,
           },
         ],
       });
@@ -44,7 +44,9 @@ describe('generate-release-notes', () => {
       expect(notes).toContain('## 本版核心更新');
       expect(notes).toContain('## 下载与校验说明');
       expect(notes).not.toContain("What's Changed");
-      expect(notes).toContain('fix(ci): 启用 Android 持久化签名与 ubuntu runner NDK 门禁 (`abcdef1`)');
+      expect(notes).toContain('- 启用 Android 持久化签名与安装校验 (`abcdef1`)');
+      expect(notes).not.toContain('fix(android):');
+      expect(notes).not.toContain('(#412)');
       expect(notes).not.toContain('alice');
       expect(notes).toContain('持久化签名证书');
       expect(notes).toContain('BinanceCopyMonitor-v2-windows-amd64-setup.exe');
@@ -91,6 +93,9 @@ describe('generate-release-notes', () => {
         { sha: '0000006', subject: 'docs,test,ui: 同步文档与截图' },
         { sha: '0000007', subject: 'refactor(core): 内部结构整理' },
         { sha: '0000008', subject: 'style: 代码格式化' },
+        { sha: '0000009', subject: 'fix(ci): 内部 CI 脚本修复 (#501)' },
+        { sha: '0000010', subject: 'fix(dogfood): 内部巡检脚本修复 (#502)' },
+        { sha: '0000011', subject: 'fix(infra,scripts): 内部发布脚本加固 (#503)' },
         ...Array.from({ length: 33 }, (_, i) => ({
           sha: `abc00${String(i).padStart(2, '0')}`,
           subject: `fix(ui): 用户可见体验改进 #${i + 1}`,
@@ -111,6 +116,9 @@ describe('generate-release-notes', () => {
       expect(notes).not.toContain('docs,test,ui:');
       expect(notes).not.toContain('refactor(core):');
       expect(notes).not.toContain('style: 代码格式化');
+      expect(notes).not.toContain('内部 CI 脚本修复');
+      expect(notes).not.toContain('内部巡检脚本修复');
+      expect(notes).not.toContain('内部发布脚本加固');
       expect(notes).toContain('用户可见体验改进 #30');
       expect(notes).not.toContain('用户可见体验改进 #31');
       expect(notes).toContain('另有 3 条提交未展开');
@@ -129,14 +137,20 @@ describe('generate-release-notes', () => {
       tag: 'v0.5.28',
       commits: [
         { sha: '0000001', subject: 'chore(audit): 内部审计' },
-        { sha: 'abcdef1234567890', subject: `fix(updater): 修复 ${fakeWinPath} 更新日志透传` },
-        { sha: '1234567890abcdef', subject: 'feat(ui): 增强端内更新摘要滚动容器' },
+        { sha: '0000002', subject: 'fix(scripts): 内部脚本调整 (#499)' },
+        { sha: 'abcdef1234567890', subject: `fix(updater): 修复 ${fakeWinPath} 更新日志透传 (#500)` },
+        { sha: '1234567890abcdef', subject: 'feat,ui(copy): 增强端内更新摘要滚动容器 (#505)' },
       ],
     });
 
     expect(summary).toContain('BCM Terminal v0.5.28');
-    expect(summary).toContain('fix(updater): 修复');
-    expect(summary).toContain('feat(ui): 增强端内更新摘要滚动容器');
+    expect(summary).toContain('- 修复');
+    expect(summary).toContain('- 增强端内更新摘要滚动容器 (1234567)');
+    expect(summary).not.toContain('fix(updater):');
+    expect(summary).not.toContain('feat,ui(copy):');
+    expect(summary).not.toContain('(#500)');
+    expect(summary).not.toContain('(#505)');
+    expect(summary).not.toContain('内部脚本调整');
     expect(summary).not.toContain('chore(audit):');
     expect(summary).not.toContain('alice');
     expect(summary).not.toContain('SHA256SUMS');

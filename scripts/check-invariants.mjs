@@ -840,7 +840,7 @@ function isSilentErrorHandler(argMasked) {
 }
 
 /**
- * Runs 9 zero-token static invariants across a repo root.
+ * Runs 10 zero-token static invariants across a repo root.
  * Returns an array of `{ rule, file, line, message }` violations.
  */
 export function collectInvariantViolations(repoRoot) {
@@ -1023,20 +1023,26 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 4. All `<input type="number"` / `type={"number"}` in src/**/*.tsx (excluding tests) must have aria-label, aria-labelledby, or id
+  // 4. All numeric `<input>` (`type="number"` or `inputMode="decimal"|"numeric"`) in src/**/*.tsx (excluding tests) must have aria-label, aria-labelledby, or id
   const srcDir = path.join(repoRoot, 'src');
   for (const file of listFilesRec(srcDir, (_f, n) => n.endsWith('.tsx') && !/\.(test|spec)\.tsx$/.test(n))) {
     const raw = fs.readFileSync(file, 'utf8');
     const text = maskJsCommentsAndStringsPreservingLength(raw, { keepStrings: true });
     for (const { index, tag } of scanJsxInputTags(text)) {
-      if (/(?<![-\w])type\s*=\s*(?:["']number["']|\{\s*["']number["']\s*\})/.test(tag)) {
+      const hasNumberType = /(?<![-\w])type\s*=\s*(?:["']number["']|\{\s*["']number["']\s*\})/.test(tag);
+      const hasNumericInputMode =
+        /(?<![-\w])inputMode\s*=\s*(?:["'](?:decimal|numeric)["']|\{[^}]*["'](?:decimal|numeric)["'][^}]*\})/i.test(
+          tag,
+        );
+      if (hasNumberType || hasNumericInputMode) {
         const hasLabel = /(?<![-\w])(?:aria-label|aria-labelledby|id)\s*=/.test(tag);
         if (!hasLabel) {
           violations.push({
             rule: 'labelled-number-inputs',
             file: rel(repoRoot, file),
             line: findLineNumber(raw, index),
-            message: '<input type="number"> in src/**/*.tsx must define aria-label or id.',
+            message:
+              '<input type="number" | inputMode="decimal|numeric"> in src/**/*.tsx must define aria-label, aria-labelledby, or id.',
           });
         }
       }
@@ -1279,6 +1285,55 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
+  // 10. Rust struct fields annotated with `ts(optional)` must declare `skip_serializing_if` so None omits key instead of serializing `null` (#481)
+  if (fs.existsSync(cratesDir)) {
+    for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const crateSrc = path.join(cratesDir, entry.name, 'src');
+      for (const rsFile of listFilesRec(crateSrc, (_f, n) => n.endsWith('.rs'))) {
+        const raw = fs.readFileSync(rsFile, 'utf8');
+        const clean = maskRustCfgTestItems(stripCommentsAndStringsPreservingLines(raw));
+        const lines = clean.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const fieldMatch = lines[i].match(
+            /^\s*pub(?:\s*\([^)]*\))?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/,
+          );
+          if (!fieldMatch) continue;
+          let k = i - 1;
+          const attrLines = [];
+          let bracketDepth = 0;
+          while (k >= 0) {
+            const line = lines[k];
+            const trimmed = line.trim();
+            if (!trimmed) {
+              k--;
+              continue;
+            }
+            if (bracketDepth > 0 || trimmed.startsWith('#') || trimmed.endsWith(']')) {
+              attrLines.unshift(line);
+              for (let c = line.length - 1; c >= 0; c--) {
+                if (line[c] === ']') bracketDepth++;
+                else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+              }
+              k--;
+              continue;
+            }
+            break;
+          }
+          const header = attrLines.join('\n');
+          if (/\bts\s*\([^)]*\boptional\b/.test(header) && !/\bskip_serializing_if\b/.test(header)) {
+            violations.push({
+              rule: 'ts-optional-skip-serializing-if',
+              file: rel(repoRoot, rsFile),
+              line: i + 1,
+              message: `Field "${fieldMatch[1]}" uses ts(optional) without #[serde(skip_serializing_if = "Option::is_none")]; Rust will emit null instead of undefined.`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -1291,7 +1346,7 @@ export function runInvariantsCli(repoRoot = process.cwd()) {
     }
     return 1;
   }
-  console.log('check-invariants.mjs: all 9 static invariants passed');
+  console.log('check-invariants.mjs: all 10 static invariants passed');
   return 0;
 }
 

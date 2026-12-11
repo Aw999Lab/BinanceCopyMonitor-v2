@@ -358,7 +358,11 @@ export function LeadTraderDetailView({
     ) || 100;
   let cumulativeDash = 0;
 
-  const localizedTags = formatTraderTagEntries(snapshot.tags);
+  const primaryStatusLabel = snapshot.position_show ? '公开实盘' : '隐藏穿透';
+  const redundantDetailTags = new Set(['公开实盘', '隐藏穿透', '隐藏仓位已穿透']);
+  const localizedTags = formatTraderTagEntries(snapshot.tags).filter(
+    (tag) => !redundantDetailTags.has(tag.label),
+  );
 
   return (
     <main className="ct-container">
@@ -409,7 +413,7 @@ export function LeadTraderDetailView({
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <h1 style={{ fontSize: 22, fontWeight: 700, overflowWrap: 'anywhere', margin: 0 }}>{snapshot.nickname}</h1>
               <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
-                {snapshot.position_show ? '公开实盘' : '隐藏穿透'}
+                {primaryStatusLabel}
               </span>
               {localizedTags.map((tag) => (
                 <span

@@ -15,6 +15,8 @@ import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { FuturesMarkPriceUpdate } from '../../src-tauri/crates/bcm-core/bindings/FuturesMarkPriceUpdate';
 import type { MemeRadarDashboardState } from '../../src-tauri/crates/bcm-app/bindings/MemeRadarDashboardState';
+import type { PollerSyncSource } from '../../src-tauri/crates/bcm-app/bindings/PollerSyncSource';
+import type { PollerSyncStatus } from '../../src-tauri/crates/bcm-app/bindings/PollerSyncStatus';
 import type { RuntimeProfileInfo } from '../../src-tauri/crates/bcm-app/bindings/RuntimeProfileInfo';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { StrategyDashboardState } from '../../src-tauri/crates/bcm-app/bindings/StrategyDashboardState';
@@ -148,6 +150,8 @@ export type {
   PaperPortfolio,
   PersonalAccountSnapshot,
   PersonalPosition,
+  PollerSyncSource,
+  PollerSyncStatus,
   PortfolioStatus,
   PositionComparisonReport,
   PositionDeviationRow,
@@ -207,13 +211,6 @@ export type SecretKey =
   | 'binance_testnet_api_key'
   | 'binance_testnet_api_secret'
   | 'ai_filter_api_key';
-
-export interface PollerSyncStatus {
-  source: 'copy' | 'square';
-  ok: boolean;
-  error: string | null;
-  timestamp_ms: number;
-}
 
 export interface MobileMonitoringStatus {
   supported: boolean;

@@ -1,4 +1,4 @@
-use crate::commands::{acquire_inflight_lock, present_alert_on_host, AppCoreState};
+use crate::commands::{acquire_inflight_lock, present_alert_on_host, AppCoreState, PollerSyncSource, PollerSyncStatus};
 use bcm_binance::{
     merge_fast_orders_with_cached, sanitize_trusted_media_url_opt, BinanceNetError,
     CopyTradeClient, TraderFullSnapshot, FAST_RETAINED_ORDERS,
@@ -17,14 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
-
-#[derive(Debug, Clone, Serialize)]
-struct PollerSyncStatusPayload {
-    source: &'static str,
-    ok: bool,
-    error: Option<String>,
-    timestamp_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -637,8 +629,8 @@ async fn run_single_trader_poll(
                 if let Some(ref app_handle) = app {
                     let _ = app_handle.emit(
                         "poller-sync-status",
-                        PollerSyncStatusPayload {
-                            source: "copy",
+                        PollerSyncStatus {
+                            source: PollerSyncSource::Copy,
                             ok: true,
                             error: None,
                             timestamp_ms: current_epoch_ms(),
@@ -675,8 +667,8 @@ async fn run_single_trader_poll(
             if let Some(ref app_handle) = app {
                 let _ = app_handle.emit(
                     "poller-sync-status",
-                    PollerSyncStatusPayload {
-                        source: "copy",
+                    PollerSyncStatus {
+                        source: PollerSyncSource::Copy,
                         ok: false,
                         error: Some(err_msg),
                         timestamp_ms: err_now_ms,
@@ -869,8 +861,8 @@ async fn run_copy_tier_poller_with_client(
             if let Some(ref app_handle) = app {
                 let _ = app_handle.emit(
                     "poller-sync-status",
-                    PollerSyncStatusPayload {
-                        source: "copy",
+                    PollerSyncStatus {
+                        source: PollerSyncSource::Copy,
                         ok: true,
                         error: None,
                         timestamp_ms: current_epoch_ms(),

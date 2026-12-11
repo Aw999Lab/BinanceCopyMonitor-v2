@@ -454,4 +454,39 @@ describe('scripts/check-invariants.mjs', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('catches unlabelled inputMode="decimal|numeric" and ts(optional) without skip_serializing_if (#481)', () => {
+    const root = makeTmpRepo({
+      'src/features/strategy/NumericInputs.tsx': [
+        'export const NumericInputs = () => (',
+        '  <>',
+        '    <input type="text" inputMode="decimal" onChange={(e) => console.log(e.target.value)} value="1" />',
+        '    <input type="text" inputMode={cond ? "numeric" : "decimal"} value="2" />',
+        '    <input type="text" inputMode="numeric" aria-label="合法" value="3" />',
+        '  </>',
+        ');',
+      ].join('\n'),
+      'src-tauri/crates/bcm-core/src/lib.rs': [
+        'pub struct BadDto {',
+        '  #[serde(default)]',
+        '  #[cfg_attr(feature = "ts-export", ts(optional))]',
+        '  pub missing_skip: Option<String>,',
+        '  #[serde(default, skip_serializing_if = "Option::is_none")]',
+        '  #[cfg_attr(feature = "ts-export", ts(optional))]',
+        '  pub ok_field: Option<String>,',
+        '}',
+      ].join('\n'),
+      'docs/subsystems/README.md': '| **Core** | `src-tauri/crates/bcm-core/src/lib.rs` | ok |\n',
+    });
+    try {
+      const violations = collectInvariantViolations(root);
+      const numViolations = violations.filter((v) => v.rule === 'labelled-number-inputs');
+      const tsOptViolations = violations.filter((v) => v.rule === 'ts-optional-skip-serializing-if');
+      expect(numViolations.length).toBe(2);
+      expect(tsOptViolations).toHaveLength(1);
+      expect(tsOptViolations[0].message).toContain('missing_skip');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

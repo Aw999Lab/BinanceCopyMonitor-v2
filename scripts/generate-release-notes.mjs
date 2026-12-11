@@ -128,8 +128,10 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 300) {
 }
 
 const INTERNAL_COMMIT_SUBJECT_RE =
-  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|perf\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:)/i;
-const CONVENTIONAL_PREFIX_RE = /^[a-z]+(?:\([^)]*\))?!?:\s*/i;
+  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|(?:fix|perf)\s*\(\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁)(?:\s*,\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁))*\s*\)\s*:)/i;
+const CONVENTIONAL_PREFIX_RE =
+  /^[a-z]+(?:\s*\([^)]*\))?(?:\s*,\s*[a-z]+(?:\s*\([^)]*\))?)*!?:\s*/i;
+const TRAILING_PR_NUMBER_RE = /\s*\(\s*#[1-9]\d*\s*\)\s*$/;
 const CHINESE_CHAR_RE = /[\u4e00-\u9fff]/;
 const MAX_DISPLAY_COMMITS = 30;
 const MAX_UPDATER_COMMITS = 20;
@@ -175,8 +177,18 @@ function collectVisibleUserCommits(commits, maxDisplay = MAX_DISPLAY_COMMITS) {
   return { visibleCommits, omittedCount };
 }
 
+export function formatUserFacingSubject(rawSubject) {
+  return redactHomePaths(
+    String(rawSubject || '')
+      .trim()
+      .replace(CONVENTIONAL_PREFIX_RE, '')
+      .replace(TRAILING_PR_NUMBER_RE, '')
+      .trim(),
+  );
+}
+
 function formatCommitBullet({ sha, subject }, { backtickSha = true } = {}) {
-  const cleanSubject = redactHomePaths(String(subject || '').trim());
+  const cleanSubject = formatUserFacingSubject(subject);
   const shortSha = String(sha || '').trim().slice(0, 7);
   if (!shortSha) return `- ${cleanSubject}`;
   return backtickSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject} (${shortSha})`;

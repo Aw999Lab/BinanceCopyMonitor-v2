@@ -92,7 +92,14 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       /uses:\s*softprops\/action-gh-release@[0-9a-f]{40}[\s\S]*?release-assets\/SHA256SUMS\n\s+release-assets\/latest\.json\b/,
     );
     expect(releaseYml).toMatch(
-      /publish-release:\n[\s\S]*?\n\s+permissions:\n\s+contents:\s*write\n\s+issues:\s*read\b/,
+      /publish-release:\n[\s\S]*?\n\s+permissions:\n\s+contents:\s*write\n\s+issues:\s*write\b/,
+    );
+    expect(releaseYml).toContain('Check Existing Draft Release Conflict');
+    expect(releaseYml).toContain('gh api --paginate --slurp');
+    expect(releaseYml).not.toContain('"$RELEASES_JSON"');
+    expect(releaseYml).toContain('--close-shipped');
+    expect(releaseYml).toMatch(
+      /Close Shipped Issues for Stable Release[\s\S]{0,200}github\.event_name != 'workflow_dispatch'/,
     );
 
     expect(releaseYml).toContain('scripts/configure-gradle-network.sh');
@@ -151,6 +158,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain(
       'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings',
     );
+    expect(ciYml.match(/src-tauri\/crates\/\*\/bindings/g) || []).toHaveLength(3);
   });
 
   it('configures Gradle network resilience timeouts, retries, worker cap, and Maven fallback mirror', async () => {
@@ -231,8 +239,37 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       expect(lockMatch?.[1], `Cargo.lock ${crateName} version mismatch`).toBe(cargoVersion);
     }
 
-    const { verifyReleaseManifestVersions } = await import('./verify-release-version.mjs');
+    const { compareSemver, verifyReleaseManifestVersions, verifyTagNotLowerThanLatest } = await import(
+      './verify-release-version.mjs'
+    );
     expect(verifyReleaseManifestVersions(REPO_ROOT, cargoVersion)).toBe(cargoVersion);
+    expect(compareSemver('0.5.30', '0.5.31')).toBeLessThan(0);
+    expect(compareSemver('0.5.31', '0.5.31')).toBe(0);
+    expect(compareSemver('0.5.32', '0.5.31')).toBeGreaterThan(0);
+
+    const { execFileSync } = await import('node:child_process');
+    const os = await import('node:os');
+    const tmpGitRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ver-tag-'));
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      };
+      execFileSync('git', ['init'], { cwd: tmpGitRepo, env: gitEnv, stdio: 'pipe' });
+      fs.writeFileSync(path.join(tmpGitRepo, 'README.md'), 'test\n', 'utf8');
+      execFileSync('git', ['add', 'README.md'], { cwd: tmpGitRepo, env: gitEnv, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpGitRepo, env: gitEnv, stdio: 'pipe' });
+      execFileSync('git', ['tag', 'v0.5.31'], { cwd: tmpGitRepo, env: gitEnv, stdio: 'pipe' });
+
+      expect(() => verifyTagNotLowerThanLatest(tmpGitRepo, '0.5.30')).toThrow(/lower than latest/i);
+      expect(verifyTagNotLowerThanLatest(tmpGitRepo, '0.5.31')).toBe('0.5.31');
+      expect(verifyTagNotLowerThanLatest(tmpGitRepo, '0.5.32')).toBe('0.5.32');
+    } finally {
+      fs.rmSync(tmpGitRepo, { recursive: true, force: true });
+    }
 
     const signScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'sign-android-apk.sh'), 'utf8');
     expect(signScript).toContain('REQUIRE_ANDROID_KEYSTORE');

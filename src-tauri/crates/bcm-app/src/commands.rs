@@ -238,7 +238,7 @@ pub struct SecretStatus {
     pub has_wxpusher_app_token: bool,
     pub has_wxpusher_uid: bool,
     pub has_miaotixing_id: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub has_ntfy_topic_url: Option<bool>,
     #[serde(default)]
@@ -258,7 +258,7 @@ pub struct SecretStatus {
     pub wxpusher_app_token_masked: String,
     pub wxpusher_uid_masked: String,
     pub miaotixing_id_masked: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub ntfy_topic_url_masked: Option<String>,
     #[serde(default)]
@@ -275,7 +275,7 @@ pub struct SecretStatus {
     pub ai_filter_api_key_masked: String,
     #[serde(default)]
     pub secret_storage_backend: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub undecryptable_keys: Option<Vec<String>>,
 }
@@ -338,14 +338,34 @@ pub struct RuntimeProfileInfo {
     pub sandbox: bool,
     pub has_alert_overlay: bool,
     pub app_version: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub startup_warnings: Option<Vec<String>>,
     #[serde(default)]
     pub db_degraded: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub db_error_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+#[serde(rename_all = "lowercase")]
+pub enum PollerSyncSource {
+    Copy,
+    Square,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+pub struct PollerSyncStatus {
+    pub source: PollerSyncSource,
+    pub ok: bool,
+    pub error: Option<String>,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12257,5 +12277,67 @@ mod tests {
         .expect_err("hung download must time out");
         assert!(!err.1);
         assert!(err.0.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn secret_status_and_runtime_profile_omit_none_ts_optional_fields() {
+        let secret = SecretStatus {
+            has_feishu_webhook: false,
+            has_pushplus_token: false,
+            has_wxpusher_app_token: false,
+            has_wxpusher_uid: false,
+            has_miaotixing_id: false,
+            has_ntfy_topic_url: None,
+            has_coinglass_api_key: false,
+            has_binance_readonly_api_key: false,
+            has_binance_readonly_api_secret: false,
+            has_binance_testnet_api_key: false,
+            has_binance_testnet_api_secret: false,
+            has_ai_filter_api_key: false,
+            feishu_webhook_masked: String::new(),
+            pushplus_token_masked: String::new(),
+            wxpusher_app_token_masked: String::new(),
+            wxpusher_uid_masked: String::new(),
+            miaotixing_id_masked: String::new(),
+            ntfy_topic_url_masked: None,
+            coinglass_api_key_masked: String::new(),
+            binance_readonly_api_key_masked: String::new(),
+            binance_readonly_api_secret_masked: String::new(),
+            binance_testnet_api_key_masked: String::new(),
+            binance_testnet_api_secret_masked: String::new(),
+            ai_filter_api_key_masked: String::new(),
+            secret_storage_backend: "dpapi".into(),
+            undecryptable_keys: None,
+        };
+        let sv = serde_json::to_value(&secret).expect("serialize SecretStatus");
+        let sobj = sv.as_object().expect("json object");
+        assert!(!sobj.contains_key("has_ntfy_topic_url"));
+        assert!(!sobj.contains_key("ntfy_topic_url_masked"));
+        assert!(!sobj.contains_key("undecryptable_keys"));
+
+        let profile = RuntimeProfileInfo {
+            profile: None,
+            sandbox: false,
+            has_alert_overlay: true,
+            app_version: "0.5.30".into(),
+            startup_warnings: None,
+            db_degraded: false,
+            db_error_summary: None,
+        };
+        let pv = serde_json::to_value(&profile).expect("serialize RuntimeProfileInfo");
+        let pobj = pv.as_object().expect("json object");
+        assert!(!pobj.contains_key("startup_warnings"));
+        assert!(!pobj.contains_key("db_error_summary"));
+
+        let sync = PollerSyncStatus {
+            source: PollerSyncSource::Copy,
+            ok: false,
+            error: Some("timeout".into()),
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let yv = serde_json::to_value(&sync).expect("serialize PollerSyncStatus");
+        assert_eq!(yv["source"], "copy");
+        assert_eq!(yv["ok"], false);
+        assert_eq!(yv["error"], "timeout");
     }
 }
