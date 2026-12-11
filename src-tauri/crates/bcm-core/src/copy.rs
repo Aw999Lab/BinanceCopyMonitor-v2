@@ -1,5 +1,6 @@
 use crate::{
-    deserialize_unit_enum_with_fallback, AlertCategory, AlertEvent, AlertSeverity,
+    deserialize_unit_enum_with_fallback, finite_or, finite_or_zero, AlertCategory, AlertEvent,
+    AlertSeverity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -550,12 +551,9 @@ pub fn reconstruct_hidden_positions(
                 qty: 0.0,
                 avg_cost: 0.0,
             });
-            let new_qty = leg.qty + fill.executed_qty;
-            leg.avg_cost = if new_qty > 1e-12 {
-                (leg.qty * leg.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
-            } else {
-                fill.avg_price
-            };
+            let (new_qty, new_avg) =
+                safe_weighted_avg(leg.qty, leg.avg_cost, fill.executed_qty, fill.avg_price);
+            leg.avg_cost = new_avg;
             leg.qty = new_qty;
         } else {
             let prev_qty = legs
@@ -677,23 +675,36 @@ pub fn reconstruct_hidden_positions(
                     saw_both_in_window = true;
                 }
                 if is_open_dir {
-                    running_delta += fill.executed_qty;
+                    let next = running_delta + fill.executed_qty;
+                    if next.is_finite() {
+                        running_delta = next;
+                    }
                 } else {
-                    running_delta -= fill.executed_qty;
-                    window_close_qty += fill.executed_qty;
+                    let next = running_delta - fill.executed_qty;
+                    if next.is_finite() {
+                        running_delta = next;
+                    }
+                    let next_close = window_close_qty + fill.executed_qty;
+                    if next_close.is_finite() {
+                        window_close_qty = next_close;
+                    }
                 }
                 min_delta = min_delta.min(running_delta);
                 max_delta = max_delta.max(running_delta);
                 pre_update_fills.push((fill, is_open_dir));
             } else if !is_open_dir {
-                post_update_close_qty += fill.executed_qty;
+                let next_post = post_update_close_qty + fill.executed_qty;
+                if next_post.is_finite() {
+                    post_update_close_qty = next_post;
+                }
             }
         }
 
         let min_base = (-min_delta).max(0.0);
-        let max_base = (max_oi - max_delta).max(min_base);
-        let pre_window_closes = (ph.closed_volume.max(0.0) - window_close_qty).max(0.0);
-        let mut base_before_window = (max_oi - pre_window_closes).clamp(min_base, max_base);
+        let max_base = finite_or_zero((max_oi - max_delta).max(min_base));
+        let pre_window_closes = finite_or_zero((ph.closed_volume.max(0.0) - window_close_qty).max(0.0));
+        let mut base_before_window =
+            finite_or_zero((max_oi - pre_window_closes).clamp(min_base, max_base));
         if base_before_window + running_delta <= 1e-8 {
             // `Partially Closed` proves remaining qty at `ph.update_time_ms` is > 0 even when
             // multi-round cycling pushed `closed_volume >= max_open_interest` and fills aged out.
@@ -702,7 +713,8 @@ pub fn reconstruct_hidden_positions(
             } else {
                 (max_oi * 0.5).max(1e-6)
             };
-            base_before_window = (fallback_at_update - running_delta).clamp(min_base, max_base);
+            base_before_window =
+                finite_or_zero((fallback_at_update - running_delta).clamp(min_base, max_base));
         }
 
         let mut cur_side = *side;
@@ -712,12 +724,13 @@ pub fn reconstruct_hidden_positions(
         };
         for (fill, is_open_dir) in pre_update_fills {
             if is_open_dir {
-                let new_qty = rescued.qty + fill.executed_qty;
-                rescued.avg_cost = if new_qty > 1e-12 {
-                    (rescued.qty * rescued.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
-                } else {
-                    fill.avg_price
-                };
+                let (new_qty, new_avg) = safe_weighted_avg(
+                    rescued.qty,
+                    rescued.avg_cost,
+                    fill.executed_qty,
+                    fill.avg_price,
+                );
+                rescued.avg_cost = new_avg;
                 rescued.qty = new_qty;
             } else {
                 rescued.qty = (rescued.qty - fill.executed_qty).max(0.0);
@@ -762,12 +775,13 @@ pub fn reconstruct_hidden_positions(
                 continue;
             }
             if is_open {
-                let new_qty = rescued.qty + fill.executed_qty;
-                rescued.avg_cost = if new_qty > 1e-12 {
-                    (rescued.qty * rescued.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
-                } else {
-                    fill.avg_price
-                };
+                let (new_qty, new_avg) = safe_weighted_avg(
+                    rescued.qty,
+                    rescued.avg_cost,
+                    fill.executed_qty,
+                    fill.avg_price,
+                );
+                rescued.avg_cost = new_avg;
                 rescued.qty = new_qty;
             } else if is_both && rescued.qty > 1e-8 && fill.executed_qty > rescued.qty + 1e-8 {
                 let remainder = fill.executed_qty - rescued.qty;
@@ -801,7 +815,9 @@ pub fn reconstruct_hidden_positions(
 
     let mut out: Vec<TraderPosition> = legs
         .into_iter()
-        .filter(|(_, leg)| leg.qty > 1e-8 && leg.avg_cost.is_finite() && leg.avg_cost > 0.0)
+        .filter(|(_, leg)| {
+            leg.qty.is_finite() && leg.qty > 1e-8 && leg.avg_cost.is_finite() && leg.avg_cost > 0.0
+        })
         .map(|((symbol, side), leg)| {
             // Strictly use the replayed Binance Futures moving entry price (never overwrite with
             // lifetime cumulative position-history.avgCost, which includes already-closed fills).
@@ -813,10 +829,10 @@ pub fn reconstruct_hidden_positions(
                 .filter(|&m| m.is_finite() && m > 0.0)
                 .unwrap_or(entry_price);
 
-            let unrealized_pnl = match side {
+            let unrealized_pnl = finite_or_zero(match side {
                 PositionSideLabel::Long => leg.qty * (mark_price - entry_price),
                 PositionSideLabel::Short => leg.qty * (entry_price - mark_price),
-            };
+            });
 
             let leverage = inferred_lev_by_leg
                 .get(&(symbol.clone(), side))
@@ -825,8 +841,8 @@ pub fn reconstruct_hidden_positions(
 
             let eff_lev = default_roe_leverage(leverage);
             let init_margin = (leg.qty * entry_price) / eff_lev;
-            let roe_pct = if init_margin > 1e-8 {
-                unrealized_pnl / init_margin * 100.0
+            let roe_pct = if init_margin.is_finite() && init_margin > 1e-8 {
+                finite_or_zero(unrealized_pnl / init_margin * 100.0)
             } else {
                 0.0
             };
@@ -847,8 +863,8 @@ pub fn reconstruct_hidden_positions(
         .collect();
 
     out.sort_by(|a, b| {
-        let na = (a.qty * a.mark_price).abs();
-        let nb = (b.qty * b.mark_price).abs();
+        let na = finite_or_zero((a.qty * a.mark_price).abs());
+        let nb = finite_or_zero((b.qty * b.mark_price).abs());
         nb.partial_cmp(&na).unwrap_or(std::cmp::Ordering::Equal)
     });
     out
@@ -859,28 +875,32 @@ pub fn compute_three_tier_leverage(
     positions: &[TraderPosition],
 ) -> ThreeTierLeverage {
     const MIN_EQUITY_FOR_LEVERAGE_USDT: f64 = 0.01;
-    let total_notional_usdt: f64 = positions
-        .iter()
-        .filter_map(|p| {
-            if !p.qty.is_finite() {
-                return None;
-            }
-            let ref_px = if p.mark_price.is_finite() && p.mark_price > 0.0 {
-                p.mark_price
-            } else if p.entry_price.is_finite() && p.entry_price > 0.0 {
-                p.entry_price
-            } else {
-                return None;
-            };
-            let notional = (p.qty * ref_px).abs();
-            notional.is_finite().then_some(notional)
-        })
-        .sum();
-    let total_unrealized_pnl_usdt: f64 = positions
-        .iter()
-        .map(|p| p.unrealized_pnl)
-        .filter(|v| v.is_finite())
-        .sum();
+    let total_notional_usdt: f64 = finite_or_zero(
+        positions
+            .iter()
+            .filter_map(|p| {
+                if !p.qty.is_finite() {
+                    return None;
+                }
+                let ref_px = if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                    p.mark_price
+                } else if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                    p.entry_price
+                } else {
+                    return None;
+                };
+                let notional = (p.qty * ref_px).abs();
+                notional.is_finite().then_some(notional)
+            })
+            .sum(),
+    );
+    let total_unrealized_pnl_usdt: f64 = finite_or_zero(
+        positions
+            .iter()
+            .map(|p| p.unrealized_pnl)
+            .filter(|v| v.is_finite())
+            .sum(),
+    );
 
     if !margin_balance_usdt.is_finite() {
         return ThreeTierLeverage {
@@ -937,6 +957,25 @@ fn is_entry_kind(kind: TimelineActionKind) -> bool {
     )
 }
 
+/// Weighted average `((q1 * p1) + (q2 * p2)) / (q1 + q2)` guarded against intermediate
+/// `q * p` overflow to `Infinity` and `total_qty` overflow.
+fn safe_weighted_avg(q1: f64, p1: f64, q2: f64, p2: f64) -> (f64, f64) {
+    let raw_total = q1 + q2;
+    let total_qty = finite_or(raw_total, finite_or_zero(q1.max(q2)));
+    if total_qty <= 1e-12 {
+        return (total_qty, finite_or_zero(p2));
+    }
+    let direct = (q1 * p1 + q2 * p2) / raw_total;
+    let avg = if direct.is_finite() {
+        direct
+    } else if raw_total.is_finite() {
+        finite_or(p1 + (p2 - p1) * (q2 / raw_total), finite_or_zero(p2))
+    } else {
+        finite_or_zero(p2)
+    };
+    (total_qty, avg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_or_merge_timeline_node(
     nodes: &mut Vec<TimelineNode>,
@@ -953,26 +992,32 @@ fn push_or_merge_timeline_node(
     avg_cost_after: f64,
     merge_window_ms: i64,
 ) {
+    let safe_step_qty = finite_or_zero(step_qty);
+    let safe_avg_price = finite_or_zero(avg_price);
+    let safe_step_pnl = finite_or_zero(step_pnl);
+    let safe_qty_before = finite_or_zero(qty_before);
+    let safe_qty_after = finite_or_zero(qty_after);
+    let safe_avg_cost_after = finite_or_zero(avg_cost_after);
+
     if let Some(prev) = nodes.last_mut().filter(|prev| {
         prev.symbol == sym
             && prev.side == side
             && is_entry_kind(prev.action) == is_entry_kind(step_action)
             && ts.saturating_sub(prev.end_time_ms) <= merge_window_ms
+            && (prev.total_qty + safe_step_qty).is_finite()
+            && (prev.realized_pnl + safe_step_pnl).is_finite()
     }) {
-        let combined_qty = prev.total_qty + step_qty;
-        prev.avg_price = if combined_qty > 1e-12 {
-            (prev.total_qty * prev.avg_price + step_qty * avg_price) / combined_qty
-        } else {
-            avg_price
-        };
+        let (combined_qty, merged_avg) =
+            safe_weighted_avg(prev.total_qty, prev.avg_price, safe_step_qty, safe_avg_price);
+        prev.avg_price = merged_avg;
         prev.total_qty = combined_qty;
-        prev.realized_pnl += step_pnl;
+        prev.realized_pnl = finite_or(prev.realized_pnl + safe_step_pnl, prev.realized_pnl);
         prev.fill_count += 1;
         prev.end_time_ms = ts;
-        prev.qty_after = qty_after;
-        prev.avg_cost_after = avg_cost_after;
+        prev.qty_after = safe_qty_after;
+        prev.avg_cost_after = safe_avg_cost_after;
         if !is_entry_kind(prev.action) {
-            if prev.qty_before > 1e-8 && qty_after <= 1e-8 {
+            if prev.qty_before > 1e-8 && safe_qty_after <= 1e-8 {
                 prev.action = TimelineActionKind::FullClose;
             } else if prev.realized_pnl >= 0.0 {
                 prev.action = TimelineActionKind::ReduceTakeProfit;
@@ -989,12 +1034,12 @@ fn push_or_merge_timeline_node(
             start_time_ms: ts,
             end_time_ms: ts,
             fill_count: 1,
-            total_qty: step_qty,
-            avg_price,
-            realized_pnl: step_pnl,
-            qty_before,
-            qty_after,
-            avg_cost_after,
+            total_qty: safe_step_qty,
+            avg_price: safe_avg_price,
+            realized_pnl: safe_step_pnl,
+            qty_before: safe_qty_before,
+            qty_after: safe_qty_after,
+            avg_cost_after: safe_avg_cost_after,
         });
     }
 }
@@ -1046,12 +1091,9 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                 avg_cost: 0.0,
             });
             let qty_before = leg.qty;
-            let new_qty = leg.qty + fill.executed_qty;
-            leg.avg_cost = if new_qty > 1e-12 {
-                (leg.qty * leg.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
-            } else {
-                fill.avg_price
-            };
+            let (new_qty, new_avg) =
+                safe_weighted_avg(leg.qty, leg.avg_cost, fill.executed_qty, fill.avg_price);
+            leg.avg_cost = new_avg;
             leg.qty = new_qty;
             let step_action = if qty_before <= 1e-8 {
                 TimelineActionKind::OpenEntry
@@ -2530,5 +2572,54 @@ mod tests {
             "Expected remaining Short 6.0 after breakeven close 4.0 from 10.0, got {}",
             res_3[0].qty
         );
+    }
+
+    #[test]
+    fn test_issue_532_extreme_f64_arithmetic_never_produces_non_finite_or_json_null() {
+        let huge_orders = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1e200,
+                avg_price: 1e120,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1e200,
+                avg_price: 2e120,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".to_string(), 3e120);
+
+        let positions = reconstruct_hidden_positions(&huge_orders, &[], &marks);
+        assert_eq!(positions.len(), 1);
+        assert!(positions[0].entry_price.is_finite());
+        assert!(positions[0].unrealized_pnl.is_finite());
+        assert!(positions[0].roe_pct.is_finite());
+
+        let pos_json = serde_json::to_value(&positions[0]).expect("serialize position");
+        assert!(pos_json["unrealized_pnl"].is_number(), "got {pos_json}");
+        assert!(pos_json["roe_pct"].is_number(), "got {pos_json}");
+
+        let timeline = build_operation_timeline(&huge_orders, 15_000);
+        assert!(!timeline.is_empty());
+        for node in &timeline {
+            assert!(node.total_qty.is_finite());
+            assert!(node.avg_price.is_finite());
+            assert!(node.realized_pnl.is_finite());
+            let node_json = serde_json::to_value(node).expect("serialize timeline node");
+            assert!(node_json["avg_price"].is_number(), "got {node_json}");
+            assert!(node_json["total_qty"].is_number(), "got {node_json}");
+        }
     }
 }

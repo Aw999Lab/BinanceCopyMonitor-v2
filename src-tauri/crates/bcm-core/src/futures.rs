@@ -602,7 +602,8 @@ pub fn estimate_position_liquidation_price(
             Some((pos.entry_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).clamp(0.0, pos.entry_price))
         }
         PositionSideLabel::Short => {
-            Some((pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr))).max(pos.entry_price))
+            let raw = pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr));
+            Some(crate::finite_or(raw, pos.entry_price).max(pos.entry_price))
         }
     }
 }
@@ -1034,5 +1035,20 @@ mod tests {
             exploded.warning.as_deref().is_some_and(|w| w.contains("上限")),
             "astronomical leverage sizing must be blocked with cap warning, got {exploded:?}"
         );
+
+        let extreme_short = TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 1.0,
+            entry_price: f64::MAX / 1.1,
+            mark_price: f64::MAX / 1.1,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(2),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let liq_short = estimate_position_liquidation_price(&extreme_short, Some(2.0)).expect("liq");
+        assert!(liq_short.is_finite(), "short liq must stay finite, got {liq_short}");
     }
 }

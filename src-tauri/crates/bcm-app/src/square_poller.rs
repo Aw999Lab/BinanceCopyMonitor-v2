@@ -426,7 +426,16 @@ pub(crate) fn detect_new_square_posts_with_seen(
                         AlertSeverity::Important
                     };
                     let ts_ms = if post.published_at_sec > 0 {
-                        post.published_at_sec * 1_000
+                        match post.published_at_sec.checked_mul(1_000) {
+                            Some(ms) => ms,
+                            None => {
+                                eprintln!(
+                                    "[bcm-app] square_poller timestamp overflow for post_id={} author_id={} published_at_sec={}; falling back to now_ms",
+                                    post.id, creator.author_id, post.published_at_sec
+                                );
+                                now_ms
+                            }
+                        }
                     } else {
                         now_ms
                     };
@@ -475,22 +484,27 @@ pub(crate) fn persist_square_seen_updates_with_fallback(
     seen_fallback: &mut HashMap<String, (String, i64)>,
     updates: &[(String, String, i64)],
 ) -> Vec<String> {
-    let mut errors = Vec::new();
-    for (author_id, post_id, post_ts) in updates {
-        match storage.update_watched_square_creator_seen(author_id, post_id, *post_ts) {
-            Ok(_) => {
+    if updates.is_empty() {
+        return Vec::new();
+    }
+    match storage.update_watched_square_creators_seen_batch(updates) {
+        Ok(_) => {
+            for (author_id, _, _) in updates {
                 seen_fallback.remove(author_id);
             }
-            Err(err) => {
-                eprintln!(
-                    "[bcm-app] square_poller failed to persist seen state for {author_id}: {err}"
-                );
+            Vec::new()
+        }
+        Err(err) => {
+            eprintln!(
+                "[bcm-app] square_poller failed to batch-persist {} seen state(s): {err}",
+                updates.len()
+            );
+            for (author_id, post_id, post_ts) in updates {
                 seen_fallback.insert(author_id.clone(), (post_id.clone(), *post_ts));
-                errors.push(format!("{author_id}: {err}"));
             }
+            vec![format!("batch({} creators): {err}", updates.len())]
         }
     }
-    errors
 }
 
 pub fn square_poller_throttle_backoff(ip_banned: bool, rate_limited: bool) -> Option<Duration> {
@@ -740,29 +754,6 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
 
             if state.network_epoch() != poll_epoch {
                 continue;
-            }
-
-            let watched_ids: HashSet<String> = creators.iter().map(|c| c.author_id.clone()).collect();
-            let to_cache: Vec<(String, String, i64, String)> = combined
-                .iter()
-                .filter(|p| {
-                    watched_ids.contains(&p.author_id)
-                        || creators.iter().any(|c| matches_watched_creator(p, c))
-                })
-                .filter_map(|p| {
-                    serde_json::to_string(p)
-                        .ok()
-                        .map(|raw| (p.id.clone(), p.author_id.clone(), p.published_at_sec, raw))
-                })
-                .collect();
-            if !to_cache.is_empty() {
-                let storage_for_cache = state.active_storage();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = storage_for_cache.upsert_square_cached_posts(&to_cache) {
-                        eprintln!("[bcm-app] square_poller failed to cache square posts: {err}");
-                    }
-                })
-                .await;
             }
 
             let diff = detect_new_square_posts_with_seen(
@@ -1065,6 +1056,29 @@ mod tests {
         assert!(
             diff_next.new_post_alerts.is_empty(),
             "already seen same-second posts must not re-alert on subsequent polls"
+        );
+    }
+
+    #[test]
+    fn test_issue_532_square_poller_checked_mul_guards_published_at_sec_overflow() {
+        let creator = WatchedSquareCreatorRecord {
+            author_id: "UID_CHIEF".into(),
+            username: "ChiefTrader".into(),
+            author_name: "首席操盘手".into(),
+            avatar_url: None,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: Some("post-100".into()),
+            last_seen_post_ts: Some(1_796_000_100),
+            added_at_ms: 1000,
+        };
+        let overflow_post = sample_post("post-overflow", "UID_CHIEF", i64::MAX);
+        let now_ms = 1_796_000_500_000_i64;
+        let diff = detect_new_square_posts(&[creator], &[overflow_post], now_ms);
+        assert_eq!(diff.new_post_alerts.len(), 1);
+        assert_eq!(
+            diff.new_post_alerts[0].0.timestamp_ms, now_ms,
+            "overflowing published_at_sec * 1_000 must fall back to now_ms without panicking or wrapping"
         );
     }
 }

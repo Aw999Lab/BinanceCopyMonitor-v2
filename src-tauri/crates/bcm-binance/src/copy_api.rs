@@ -1372,10 +1372,10 @@ impl CopyTradeClient {
                     0.0
                 });
                 let unrealized_pnl = if live_mark.is_some() && has_valid_entry {
-                    match side {
+                    bcm_core::finite_or_zero(match side {
                         PositionSideLabel::Long => qty * (mark_price - entry_price),
                         PositionSideLabel::Short => qty * (entry_price - mark_price),
-                    }
+                    })
                 } else {
                     num_f64(row.get("unrealizedProfit"))
                 };
@@ -1387,8 +1387,8 @@ impl CopyTradeClient {
                 } else {
                     0.0
                 };
-                let roe_pct = if init_margin > 1e-8 {
-                    unrealized_pnl / init_margin * 100.0
+                let roe_pct = if init_margin.is_finite() && init_margin > 1e-8 {
+                    bcm_core::finite_or_zero(unrealized_pnl / init_margin * 100.0)
                 } else {
                     0.0
                 };
@@ -3593,5 +3593,28 @@ mod tests {
             kept_450.recent_orders.iter().any(|o| o.symbol == "DEEP450USDT"),
             "deep cached order #449 must survive subsequent 1-page fast polls"
         );
+    }
+
+    #[test]
+    fn test_issue_532_parse_public_positions_extreme_numbers_stay_finite_not_json_null() {
+        let root = json!({
+            "data": [{
+                "symbol": "BTCUSDT",
+                "positionAmount": "1e200",
+                "entryPrice": "1e120",
+                "markPrice": "2e120",
+                "unrealizedProfit": "10.0",
+                "leverage": 20
+            }]
+        });
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".to_string(), 2e120);
+        let parsed = CopyTradeClient::parse_public_positions(Some(&root), &marks).expect("parse positions");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].unrealized_pnl.is_finite());
+        assert!(parsed[0].roe_pct.is_finite());
+        let val = serde_json::to_value(&parsed[0]).expect("serialize TraderPosition");
+        assert!(val["unrealized_pnl"].is_number(), "got {val}");
+        assert!(val["roe_pct"].is_number(), "got {val}");
     }
 }

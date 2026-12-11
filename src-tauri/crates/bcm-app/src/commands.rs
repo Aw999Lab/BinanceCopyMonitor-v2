@@ -3419,23 +3419,32 @@ impl AppCoreState {
         clean.symbol = sym.to_ascii_uppercase();
         clean.note = rule.note.trim().to_string();
 
-        let mut cache = self
+        let cache = self
             .price_alert_rules_cache
-            .write()
+            .read()
             .unwrap_or_else(|p| p.into_inner());
         let is_existing = cache.iter().any(|r| r.id == clean.id);
         if !is_existing && cache.len() >= MAX_PRICE_ALERT_RULES {
             return Err(format!("最多可配置 {MAX_PRICE_ALERT_RULES} 条价格预警规则"));
         }
-        let storage = self.active_storage();
-        storage
+        drop(cache);
+
+        self.active_storage()
             .upsert_price_alert_rule(&clean)
             .map_err(|e| e.to_string())?;
-        let next = storage
-            .list_price_alert_rules()
-            .map_err(|e| e.to_string())?;
-        *cache = Arc::new(next.clone());
-        Ok(next)
+
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let list_mut = Arc::make_mut(&mut *cache);
+        if let Some(slot) = list_mut.iter_mut().find(|r| r.id == clean.id) {
+            *slot = clean;
+        } else {
+            list_mut.push(clean);
+        }
+        list_mut.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        Ok((**cache).clone())
     }
 
     pub fn toggle_square_bookmark_sync(
@@ -3523,18 +3532,17 @@ impl AppCoreState {
 
     pub fn delete_price_alert_rule_sync(&self, id: &str) -> Result<Vec<PriceAlertRule>, String> {
         self.ensure_db_writable()?;
-        let mut cache = self
-            .price_alert_rules_cache
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
         self.active_storage()
             .delete_price_alert_rule(id)
             .map_err(|e| e.to_string())?;
         let trimmed = id.trim();
-        let mut next = (**cache).clone();
-        next.retain(|r| r.id.trim() != trimmed);
-        *cache = Arc::new(next.clone());
-        Ok(next)
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let list_mut = Arc::make_mut(&mut *cache);
+        list_mut.retain(|r| r.id.trim() != trimmed);
+        Ok((**cache).clone())
     }
 
     pub fn mark_price_alert_rules_triggered_in_memory(
@@ -3567,22 +3575,13 @@ impl AppCoreState {
         if updates.is_empty() {
             return Ok(());
         }
-        let storage = self.active_storage();
-        let mut errors: Vec<String> = Vec::new();
-        for (rid, disable, ts) in updates {
-            let trimmed = rid.trim();
-            if let Err(err) = storage.mark_price_alert_rule_triggered(rid, *disable, *ts) {
-                eprintln!(
-                    "[bcm-app] failed to persist triggered price alert rule '{trimmed}': {err}"
-                );
-                errors.push(format!("{trimmed}: {err}"));
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("部分价格预警触发状态落盘失败: {}", errors.join("; ")))
-        }
+        self.active_storage()
+            .mark_price_alert_rules_triggered_batch(updates)
+            .map(|_| ())
+            .map_err(|err| {
+                eprintln!("[bcm-app] failed to persist triggered price alert rules: {err}");
+                format!("部分价格预警触发状态落盘失败: {err}")
+            })
     }
 
     pub fn mark_price_alert_rules_triggered_sync(
@@ -3592,43 +3591,10 @@ impl AppCoreState {
         if updates.is_empty() {
             return Ok(());
         }
-        let mut cache = self
-            .price_alert_rules_cache
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut errors: Vec<String> = Vec::new();
-        for (rid, disable, ts) in updates {
-            let trimmed = rid.trim();
-            let storage = self.active_storage();
-            let should_update_cache = match storage
-                .mark_price_alert_rule_triggered(rid, *disable, *ts)
-            {
-                Ok(updated) => updated,
-                Err(err) => {
-                    eprintln!(
-                        "[bcm-app] failed to persist triggered price alert rule '{trimmed}': {err}"
-                    );
-                    errors.push(format!("{trimmed}: {err}"));
-                    // Disable/mark in-memory cache even when DB write fails so the 1s tick loop
-                    // never storms repeat phone calls on transient SQLite write failures.
-                    true
-                }
-            };
-            if should_update_cache {
-                let list_mut = Arc::make_mut(&mut *cache);
-                if let Some(rule) = list_mut.iter_mut().find(|r| r.id == trimmed) {
-                    if *disable {
-                        rule.enabled = false;
-                    }
-                    rule.triggered_at_ms = Some(*ts);
-                }
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("部分价格预警触发状态落盘失败: {}", errors.join("; ")))
-        }
+        // Update in-memory cache under a brief write lock and release it BEFORE disk I/O
+        // so tick readers are never blocked across SQLite transactions.
+        self.mark_price_alert_rules_triggered_in_memory(updates);
+        self.persist_price_alert_rules_triggered_to_storage(updates)
     }
 
     pub fn list_watched_traders_cached(&self) -> Vec<WatchedTraderRecord> {

@@ -183,7 +183,7 @@ impl PersonalAccountClient {
                         entry_price
                     }
                 });
-                let notional_usdt = qty * mark_price;
+                let notional_usdt = bcm_core::finite_or_zero(qty * mark_price);
 
                 positions.push(PersonalPosition {
                     symbol: sym,
@@ -200,7 +200,8 @@ impl PersonalAccountClient {
             }
         }
 
-        let total_notional_usdt: f64 = positions.iter().map(|p| p.notional_usdt).sum();
+        let total_notional_usdt: f64 =
+            bcm_core::finite_or_zero(positions.iter().map(|p| p.notional_usdt).sum());
         let effective_leverage = if total_notional_usdt <= 1e-8 {
             Some(0.0)
         } else if margin_balance_usdt.is_finite()
@@ -615,5 +616,59 @@ mod tests {
             timestamps[1] > timestamps[0],
             "retry attempt after 429 backoff must re-sign with fresher timestamp: {timestamps:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_532_personal_notional_overflow_stays_finite() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.contains("GET /fapi/v2/account?") {
+                        r#"{
+                            "totalWalletBalance": "10000.00",
+                            "totalMarginBalance": "10000.00",
+                            "availableBalance": "8000.00",
+                            "totalUnrealizedProfit": "0.0",
+                            "positions": [
+                                {"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"1e200","entryPrice":"1e120","unrealizedProfit":"0.0","leverage":"20","isolated":false}
+                            ]
+                        }"#
+                    } else {
+                        r#"[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"1e200","markPrice":"2e120","liquidationPrice":"0"}]"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client
+            .fetch_personal_account("k", "s")
+            .await
+            .expect("fetch personal");
+        assert_eq!(snap.positions.len(), 1);
+        assert!(snap.positions[0].notional_usdt.is_finite());
+        assert!(snap.total_notional_usdt.is_finite());
+        let val = serde_json::to_value(&snap).expect("serialize PersonalAccountSnapshot");
+        assert!(val["total_notional_usdt"].is_number(), "got {val}");
+        assert!(val["positions"][0]["notional_usdt"].is_number(), "got {val}");
     }
 }

@@ -179,6 +179,44 @@ fn classify_sqlite_error(err: rusqlite::Error) -> OpenOutcome {
     }
 }
 
+const MAX_CORRUPT_STATE_BACKUPS: i64 = 32;
+
+fn prune_table_if_over_cap(
+    conn: &Connection,
+    count_sql: &str,
+    delete_sql: &str,
+    cap: i64,
+) -> Result<(), StorageError> {
+    let count: i64 = {
+        let mut stmt = conn
+            .prepare_cached(count_sql)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        stmt.query_row([], |r| r.get(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?
+    };
+    if count > cap {
+        let mut del_stmt = conn
+            .prepare_cached(delete_sql)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        del_stmt
+            .execute(params![cap])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn prune_corrupt_state_backups_conn(conn: &Connection) -> Result<(), StorageError> {
+    prune_table_if_over_cap(
+        conn,
+        "SELECT COUNT(*) FROM corrupt_state_backups",
+        "DELETE FROM corrupt_state_backups
+         WHERE key NOT IN (
+            SELECT key FROM corrupt_state_backups ORDER BY backed_up_at_ms DESC, rowid DESC LIMIT ?1
+         )",
+        MAX_CORRUPT_STATE_BACKUPS,
+    )
+}
+
 fn save_corrupt_backup_conn(
     conn: &Connection,
     key: &str,
@@ -197,6 +235,7 @@ fn save_corrupt_backup_conn(
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
     if inserted > 0 {
+        prune_corrupt_state_backups_conn(conn)?;
         return Ok(());
     }
     let existing_matches = conn
@@ -226,6 +265,7 @@ fn save_corrupt_backup_conn(
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         if rows > 0 {
+            prune_corrupt_state_backups_conn(conn)?;
             return Ok(());
         }
     }
@@ -639,8 +679,14 @@ impl Storage {
     }
 
     pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        save_corrupt_backup_conn(&conn, key, raw_json)
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        save_corrupt_backup_conn(&tx, key, raw_json)?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
     }
 
     pub fn load_corrupt_backup(&self, key: &str) -> Result<Option<String>, StorageError> {
@@ -764,7 +810,7 @@ impl Storage {
             .unwrap_or(0);
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         if preserve_existing_proxy_secret {
             let has_secret: bool = tx
@@ -931,7 +977,7 @@ impl Storage {
             .map_err(|e| StorageError::Json(e.to_string()))?;
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.execute(
             "INSERT OR REPLACE INTO alert_logs (id, timestamp_ms, event_json, channels_json)
@@ -939,14 +985,15 @@ impl Storage {
             params![event.id, event.timestamp_ms, event_json, channels_json],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        tx.execute(
+        prune_table_if_over_cap(
+            &tx,
+            "SELECT COUNT(*) FROM alert_logs",
             "DELETE FROM alert_logs
              WHERE id NOT IN (
                 SELECT id FROM alert_logs ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
              )",
-            params![MAX_ALERT_LOGS as i64],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            MAX_ALERT_LOGS as i64,
+        )?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1029,7 +1076,7 @@ impl Storage {
         let pid = portfolio_id.trim();
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.execute("DELETE FROM watched_traders WHERE portfolio_id = ?1", params![pid])
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -1103,7 +1150,7 @@ impl Storage {
         let cutoff_ms = now_ms.saturating_sub(MAX_UNWATCHED_SNAPSHOT_AGE_MS);
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.execute(
             "INSERT INTO trader_snapshots (portfolio_id, snapshot_json, updated_at_ms)
@@ -1114,21 +1161,45 @@ impl Storage {
             params![portfolio_id.trim(), snapshot_json, now_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM trader_snapshots
-             WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
-               AND (
-                   updated_at_ms < ?1
-                   OR portfolio_id NOT IN (
-                       SELECT portfolio_id FROM trader_snapshots
-                       WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
-                       ORDER BY updated_at_ms DESC, rowid DESC
-                       LIMIT ?2
-                   )
-               )",
-            params![cutoff_ms, MAX_UNWATCHED_TRADER_SNAPSHOTS],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let unwatched_prune_needed: bool = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM trader_snapshots
+                        WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+                          AND updated_at_ms < ?1
+                     ) OR (
+                        SELECT COUNT(*) FROM trader_snapshots
+                        WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+                     ) > ?2",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            stmt.query_row(
+                params![cutoff_ms, MAX_UNWATCHED_TRADER_SNAPSHOTS],
+                |r| r.get(0),
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?
+        };
+        if unwatched_prune_needed {
+            let mut del_stmt = tx
+                .prepare_cached(
+                    "DELETE FROM trader_snapshots
+                     WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+                       AND (
+                           updated_at_ms < ?1
+                           OR portfolio_id NOT IN (
+                               SELECT portfolio_id FROM trader_snapshots
+                               WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+                               ORDER BY updated_at_ms DESC, rowid DESC
+                               LIMIT ?2
+                           )
+                       )",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            del_stmt
+                .execute(params![cutoff_ms, MAX_UNWATCHED_TRADER_SNAPSHOTS])
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        }
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1301,42 +1372,67 @@ impl Storage {
         Ok(())
     }
 
+    pub fn mark_price_alert_rules_triggered_batch(
+        &self,
+        updates: &[(String, bool, i64)],
+    ) -> Result<Vec<String>, StorageError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut updated_ids = Vec::with_capacity(updates.len());
+        {
+            let mut select_stmt = tx
+                .prepare_cached("SELECT rule_json FROM price_alert_rules WHERE id = ?1")
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            let mut update_stmt = tx
+                .prepare_cached("UPDATE price_alert_rules SET rule_json = ?1 WHERE id = ?2")
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            for (id, disable, triggered_at_ms) in updates {
+                let trimmed = id.trim();
+                let existing: Option<String> = select_stmt
+                    .query_row(params![trimmed], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                let Some(raw) = existing else {
+                    continue;
+                };
+                let Ok(mut parsed) = serde_json::from_str::<PriceAlertRule>(&raw) else {
+                    eprintln!("[bcm-storage] skipping malformed price_alert_rules row");
+                    continue;
+                };
+                if *disable {
+                    parsed.enabled = false;
+                }
+                parsed.triggered_at_ms = Some(*triggered_at_ms);
+                let next_json = serde_json::to_string(&parsed)
+                    .map_err(|e| StorageError::Json(e.to_string()))?;
+                let rows = update_stmt
+                    .execute(params![next_json, trimmed])
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                if rows > 0 {
+                    updated_ids.push(trimmed.to_string());
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(updated_ids)
+    }
+
     pub fn mark_price_alert_rule_triggered(
         &self,
         id: &str,
         disable: bool,
         triggered_at_ms: i64,
     ) -> Result<bool, StorageError> {
-        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
-        let conn = self.lock_conn()?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT rule_json FROM price_alert_rules WHERE id = ?1",
-                params![id.trim()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let Some(raw) = existing else {
-            return Ok(false);
-        };
-        let Ok(mut parsed) = serde_json::from_str::<PriceAlertRule>(&raw) else {
-            eprintln!("[bcm-storage] skipping malformed price_alert_rules row");
-            return Ok(false);
-        };
-        if disable {
-            parsed.enabled = false;
-        }
-        parsed.triggered_at_ms = Some(triggered_at_ms);
-        let next_json =
-            serde_json::to_string(&parsed).map_err(|e| StorageError::Json(e.to_string()))?;
-        let rows = conn
-            .execute(
-                "UPDATE price_alert_rules SET rule_json = ?1 WHERE id = ?2",
-                params![next_json, id.trim()],
-            )
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(rows > 0)
+        let updated =
+            self.mark_price_alert_rules_triggered_batch(&[(id.to_string(), disable, triggered_at_ms)])?;
+        Ok(!updated.is_empty())
     }
 
     pub fn list_price_alert_rules(&self) -> Result<Vec<PriceAlertRule>, StorageError> {
@@ -1379,7 +1475,7 @@ impl Storage {
         }
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         {
             let mut stmt = tx
@@ -1393,14 +1489,15 @@ impl Storage {
                     .map_err(|e| StorageError::Sqlite(e.to_string()))?;
             }
         }
-        tx.execute(
+        prune_table_if_over_cap(
+            &tx,
+            "SELECT COUNT(*) FROM elf_anomalies",
             "DELETE FROM elf_anomalies
              WHERE id NOT IN (
-                SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC, rowid DESC LIMIT 500
+                SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
              )",
-            [],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            500,
+        )?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1480,21 +1577,49 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_watched_square_creators_seen_batch(
+        &self,
+        updates: &[(String, String, i64)],
+    ) -> Result<usize, StorageError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut total_rows = 0_usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE watched_square_creators
+                     SET last_seen_post_id = ?1, last_seen_post_ts = ?2
+                     WHERE author_id = ?3",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            for (author_id, post_id, post_ts) in updates {
+                total_rows += stmt
+                    .execute(params![post_id.trim(), post_ts, author_id.trim()])
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(total_rows)
+    }
+
     pub fn update_watched_square_creator_seen(
         &self,
         author_id: &str,
         post_id: &str,
         post_ts: i64,
     ) -> Result<bool, StorageError> {
-        let conn = self.lock_conn()?;
-        let rows = conn
-            .execute(
-                "UPDATE watched_square_creators
-                 SET last_seen_post_id = ?1, last_seen_post_ts = ?2
-                 WHERE author_id = ?3",
-                params![post_id.trim(), post_ts, author_id.trim()],
-            )
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = self.update_watched_square_creators_seen_batch(&[(
+            author_id.to_string(),
+            post_id.to_string(),
+            post_ts,
+        )])?;
         Ok(rows > 0)
     }
 
@@ -1558,7 +1683,7 @@ impl Storage {
             .unwrap_or(0);
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let exists: Option<String> = tx
             .query_row(
@@ -1580,14 +1705,15 @@ impl Storage {
                 params![pid, now_ms, post_json],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            tx.execute(
+            prune_table_if_over_cap(
+                &tx,
+                "SELECT COUNT(*) FROM square_bookmarks",
                 "DELETE FROM square_bookmarks
                  WHERE post_id NOT IN (
-                    SELECT post_id FROM square_bookmarks ORDER BY created_at_ms DESC, rowid DESC LIMIT 500
+                    SELECT post_id FROM square_bookmarks ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1
                  )",
-                [],
-            )
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                500,
+            )?;
             true
         };
         tx.commit()
@@ -1628,13 +1754,17 @@ impl Storage {
         &self,
         posts: &[(String, String, i64, String)],
     ) -> Result<(), StorageError> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO square_cached_posts (post_id, author_id, published_at_sec, post_json)
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(post_id) DO UPDATE SET
@@ -1647,14 +1777,15 @@ impl Storage {
                     .map_err(|e| StorageError::Sqlite(e.to_string()))?;
             }
         }
-        tx.execute(
+        prune_table_if_over_cap(
+            &tx,
+            "SELECT COUNT(*) FROM square_cached_posts",
             "DELETE FROM square_cached_posts
              WHERE post_id NOT IN (
-                SELECT post_id FROM square_cached_posts ORDER BY published_at_sec DESC, rowid DESC LIMIT 250
+                SELECT post_id FROM square_cached_posts ORDER BY published_at_sec DESC, rowid DESC LIMIT ?1
              )",
-            [],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            250,
+        )?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1687,7 +1818,7 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.execute(
             "INSERT INTO copy_lobby_cache (cache_key, page_json, updated_at_ms)
@@ -1698,14 +1829,15 @@ impl Storage {
             params![cache_key, page_json, updated_at_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        tx.execute(
+        prune_table_if_over_cap(
+            &tx,
+            "SELECT COUNT(*) FROM copy_lobby_cache",
             "DELETE FROM copy_lobby_cache
              WHERE cache_key NOT IN (
-                SELECT cache_key FROM copy_lobby_cache ORDER BY updated_at_ms DESC, rowid DESC LIMIT 16
+                SELECT cache_key FROM copy_lobby_cache ORDER BY updated_at_ms DESC, rowid DESC LIMIT ?1
              )",
-            [],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            16,
+        )?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -3416,5 +3548,183 @@ mod tests {
             .expect("read after recovery")
             .expect("saved json");
         assert!(after.contains("after_recover"));
+    }
+
+    #[test]
+    fn test_issue_548_lazy_pruning_skips_delete_under_cap_and_caps_corrupt_backups() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("lazy_prune.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        // Install a BEFORE DELETE trigger on square_cached_posts and copy_lobby_cache:
+        // under-cap writes MUST NOT trigger any DELETE full-table scan.
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_cached_posts_delete
+                 BEFORE DELETE ON square_cached_posts
+                 BEGIN
+                     SELECT RAISE(ABORT, 'unexpected delete on square_cached_posts under cap');
+                 END;
+                 CREATE TRIGGER fail_lobby_delete
+                 BEFORE DELETE ON copy_lobby_cache
+                 BEGIN
+                     SELECT RAISE(ABORT, 'unexpected delete on copy_lobby_cache under cap');
+                 END;",
+            )
+            .expect("create triggers");
+        }
+
+        store
+            .upsert_square_cached_posts(&[("p1".into(), "a1".into(), 1_796_000_000, "{}".into())])
+            .expect("under-cap square_cached_posts write must not execute DELETE");
+        store
+            .save_copy_lobby_cache_json("k1", "{}", 1_000)
+            .expect("under-cap copy_lobby_cache write must not execute DELETE");
+
+        // corrupt_state_backups must cap at 32 entries.
+        for i in 0..40_usize {
+            store
+                .save_corrupt_backup(&format!("corrupt-{i}"), &format!(r#"{{"i":{i}}}"#))
+                .expect("save corrupt backup");
+        }
+        let backup_count: i64 = store
+            .lock_conn()
+            .expect("lock")
+            .query_row("SELECT COUNT(*) FROM corrupt_state_backups", [], |r| r.get(0))
+            .expect("count backups");
+        assert!(
+            backup_count <= 32,
+            "corrupt_state_backups must be capped at 32 entries, got {backup_count}"
+        );
+    }
+
+    #[test]
+    fn test_issue_548_batch_updates_commit_in_single_transaction_and_lazy_prune_all_tables() {
+        use bcm_anomaly::{AnomalyKind, PriceAlertRule, PriceCondition};
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("batch_ops.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        // 1) Batch price alert rule updates use 1 write op & skip deleted/missing IDs
+        for i in 0..3 {
+            store
+                .upsert_price_alert_rule(&PriceAlertRule {
+                    id: format!("r-{i}"),
+                    symbol: "BTCUSDT".into(),
+                    condition: PriceCondition::CrossAbove,
+                    target_price: 90_000.0 + (i as f64),
+                    note: "批量测试".into(),
+                    phone_call_enabled: false,
+                    one_shot: true,
+                    enabled: true,
+                    triggered_at_ms: None,
+                    created_at_ms: 1_000 + i,
+                })
+                .expect("seed rule");
+        }
+        let before_ops = store.db_write_ops.load(Ordering::Relaxed);
+        let updated_ids = store
+            .mark_price_alert_rules_triggered_batch(&[
+                ("r-0".into(), true, 10_000),
+                ("r-missing".into(), true, 10_001),
+                ("r-2".into(), false, 10_002),
+            ])
+            .expect("batch mark rules");
+        assert_eq!(updated_ids, vec!["r-0".to_string(), "r-2".to_string()]);
+        assert_eq!(
+            store.db_write_ops.load(Ordering::Relaxed) - before_ops,
+            1,
+            "batch rule trigger must execute in a single db write op"
+        );
+        let rules = store.list_price_alert_rules().expect("list rules");
+        let r0 = rules.iter().find(|r| r.id == "r-0").expect("r-0");
+        let r1 = rules.iter().find(|r| r.id == "r-1").expect("r-1");
+        let r2 = rules.iter().find(|r| r.id == "r-2").expect("r-2");
+        assert!(!r0.enabled && r0.triggered_at_ms == Some(10_000));
+        assert!(r1.enabled && r1.triggered_at_ms.is_none());
+        assert!(r2.enabled && r2.triggered_at_ms == Some(10_002));
+
+        // 2) Batch square creator seen updates use 1 write op
+        for cid in ["c-1", "c-2"] {
+            store
+                .upsert_watched_square_creator(&WatchedSquareCreatorRecord {
+                    author_id: cid.into(),
+                    username: cid.into(),
+                    author_name: cid.into(),
+                    avatar_url: None,
+                    alerts_enabled: true,
+                    phone_call_enabled: false,
+                    last_seen_post_id: None,
+                    last_seen_post_ts: None,
+                    added_at_ms: 1_000,
+                })
+                .expect("seed creator");
+        }
+        let before_sq_ops = store.db_write_ops.load(Ordering::Relaxed);
+        let sq_rows = store
+            .update_watched_square_creators_seen_batch(&[
+                ("c-1".into(), "p-10".into(), 1_796_000_010),
+                ("c-2".into(), "p-20".into(), 1_796_000_020),
+                ("c-missing".into(), "p-30".into(), 1_796_000_030),
+            ])
+            .expect("batch update seen");
+        assert_eq!(sq_rows, 2);
+        assert_eq!(
+            store.db_write_ops.load(Ordering::Relaxed) - before_sq_ops,
+            1
+        );
+
+        // 3) Under-cap writes on alert_logs, elf_anomalies, square_bookmarks, trader_snapshots
+        //    must not execute DELETE full-table scans.
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_alert_del BEFORE DELETE ON alert_logs BEGIN SELECT RAISE(ABORT, 'unexpected delete on alert_logs'); END;
+                 CREATE TRIGGER fail_elf_del BEFORE DELETE ON elf_anomalies BEGIN SELECT RAISE(ABORT, 'unexpected delete on elf_anomalies'); END;
+                 CREATE TRIGGER fail_bm_del BEFORE DELETE ON square_bookmarks BEGIN SELECT RAISE(ABORT, 'unexpected delete on square_bookmarks'); END;
+                 CREATE TRIGGER fail_snap_del BEFORE DELETE ON trader_snapshots BEGIN SELECT RAISE(ABORT, 'unexpected delete on trader_snapshots'); END;",
+            )
+            .expect("install triggers");
+        }
+        store
+            .append_alert(
+                &AlertEvent {
+                    id: "al-1".into(),
+                    category: AlertCategory::MarketAnomaly,
+                    severity: AlertSeverity::Info,
+                    cooldown_key: "k".into(),
+                    title: "t".into(),
+                    summary: "s".into(),
+                    symbol: None,
+                    timestamp_ms: 1_000,
+                },
+                &[],
+            )
+            .expect("under-cap append_alert");
+        store
+            .append_elf_anomaly(&ElfAnomalyItem {
+                id: "elf-1".into(),
+                symbol: "BTCUSDT".into(),
+                kind: AnomalyKind::RapidPump,
+                is_bullish: true,
+                headline: "h".into(),
+                detail: "d".into(),
+                price: 90_000.0,
+                delta_pct: Some(1.0),
+                notional_usdt: None,
+                timestamp_ms: 1_000,
+                phone_triggered: false,
+            })
+            .expect("under-cap append_elf_anomaly");
+        store
+            .toggle_square_bookmark("bm-1", r#"{"id":"bm-1"}"#)
+            .expect("under-cap toggle_square_bookmark");
+        store
+            .save_trader_snapshot_json("tr-1", "{}")
+            .expect("under-cap save_trader_snapshot_json");
     }
 }

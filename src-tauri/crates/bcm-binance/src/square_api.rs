@@ -189,6 +189,25 @@ fn num_u64(v: Option<&Value>) -> u64 {
     crate::futures_api::parse_u64_val(v).unwrap_or(0)
 }
 
+const MAX_REASONABLE_SQUARE_TS_SEC: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+
+/// Normalizes Binance Square post timestamps (seconds / ms / us / ns) into bounded epoch seconds.
+pub fn normalize_square_timestamp_sec(raw: i64) -> i64 {
+    if raw <= 0 {
+        return 0;
+    }
+    let sec = if raw >= 100_000_000_000_000_000 {
+        raw / 1_000_000_000
+    } else if raw >= 100_000_000_000_000 {
+        raw / 1_000_000
+    } else if raw >= 100_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    };
+    sec.clamp(0, MAX_REASONABLE_SQUARE_TS_SEC)
+}
+
 fn num_i64(v: Option<&Value>) -> i64 {
     crate::futures_api::parse_i64_val(v).unwrap_or(0)
 }
@@ -554,7 +573,9 @@ fn parse_futures_share(item: &Value) -> Option<SquareFuturesShare> {
     let side = non_empty_str(ft.get("positionSide")).unwrap_or_else(|| "LONG".to_string());
     let lev = crate::futures_api::parse_u64_val(ft.get("leverage"))
         .map(|v| v.min(u32::MAX as u64) as u32);
-    let return_rate_pct = num_f64_opt(ft.get("returnRate")).map(|r| r * 100.0);
+    let return_rate_pct = num_f64_opt(ft.get("returnRate"))
+        .map(|r| r * 100.0)
+        .filter(|v| v.is_finite());
 
     Some(SquareFuturesShare {
         symbol: symbol.to_ascii_uppercase(),
@@ -663,7 +684,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         author_avatar: crate::parse_square_media_url(item.get("authorAvatar")),
         author_verified,
         author_verification_type: verification_type,
-        published_at_sec: num_i64(item.get("date")),
+        published_at_sec: normalize_square_timestamp_sec(num_i64(item.get("date"))),
         images,
         coin_tags,
         hashtags,
@@ -1668,5 +1689,45 @@ mod tests {
         let v = serde_json::to_value(&page).expect("serialize SquareFeedPage");
         let obj = v.as_object().expect("json object");
         assert!(!obj.contains_key("resolved_page_index"));
+    }
+
+    #[test]
+    fn test_issue_532_square_post_normalizes_ms_us_ns_and_clamps_extreme_dates() {
+        let cases = [
+            ("sec", 1_796_539_000_i64, 1_796_539_000_i64),
+            ("ms", 1_796_539_000_000_i64, 1_796_539_000_i64),
+            ("us", 1_796_539_000_000_000_i64, 1_796_539_000_i64),
+            ("ns", 1_796_539_000_000_000_000_i64, 1_796_539_000_i64),
+            ("neg", -100_i64, 0_i64),
+        ];
+        for (label, raw_date, expected_sec) in cases {
+            let item = json!({
+                "id": format!("post-{label}"),
+                "content": "测试时间戳归一化",
+                "authorName": "测试",
+                "date": raw_date,
+            });
+            let post = parse_square_post(&item).expect("parse square post");
+            assert_eq!(
+                post.published_at_sec, expected_sec,
+                "case {label} failed: got {}",
+                post.published_at_sec
+            );
+        }
+
+        let extreme_item = json!({
+            "id": "post-max",
+            "content": "极端超大时间戳",
+            "authorName": "测试",
+            "date": i64::MAX,
+        });
+        let extreme_post = parse_square_post(&extreme_item).expect("parse extreme post");
+        assert!(
+            extreme_post.published_at_sec > 0
+                && extreme_post.published_at_sec.checked_mul(1_000).is_some()
+                && extreme_post.published_at_sec <= 4_102_444_800,
+            "extreme timestamp must be bounded to reasonable seconds, got {}",
+            extreme_post.published_at_sec
+        );
     }
 }

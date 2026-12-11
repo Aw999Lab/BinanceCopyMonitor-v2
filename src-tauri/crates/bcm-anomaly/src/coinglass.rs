@@ -35,7 +35,7 @@ pub fn compute_annualized_funding_pct(funding_rate_pct: f64, funding_interval_ho
         return 0.0;
     }
     let hours = sanitize_funding_interval_hours(funding_interval_hours) as f64;
-    funding_rate_pct * (24.0 / hours) * 365.0
+    bcm_core::finite_or_zero(funding_rate_pct * (24.0 / hours) * 365.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,13 +177,13 @@ pub fn estimate_liquidation_bands(
         let half_w = mark_price * (dist_pct * 0.12).max(0.0012);
 
         // Short liquidation band above mark price
-        let short_center = mark_price * (1.0 + dist_pct);
-        let short_intensity = oi * short_frac * weight * 0.26 * (1.0 / tilt.sqrt());
+        let short_center = bcm_core::finite_or_zero(mark_price * (1.0 + dist_pct));
+        let short_intensity = bcm_core::finite_or_zero(oi * short_frac * weight * 0.26 * (1.0 / tilt.sqrt()));
         raw_bands.push(LiquidationClusterBand {
             leverage_tier: lev,
             is_short_liquidation: true,
-            band_low: short_center - half_w,
-            band_high: short_center + half_w,
+            band_low: bcm_core::finite_or_zero(short_center - half_w),
+            band_high: bcm_core::finite_or_zero(short_center + half_w),
             center_price: short_center,
             intensity_usdt: short_intensity,
             intensity_pct: 0.0,
@@ -191,13 +191,13 @@ pub fn estimate_liquidation_bands(
         });
 
         // Long liquidation band below mark price
-        let long_center = (mark_price * (1.0 - dist_pct)).max(mark_price * 0.05);
-        let long_intensity = oi * long_frac * weight * 0.26 * tilt.sqrt();
+        let long_center = bcm_core::finite_or_zero((mark_price * (1.0 - dist_pct)).max(mark_price * 0.05));
+        let long_intensity = bcm_core::finite_or_zero(oi * long_frac * weight * 0.26 * tilt.sqrt());
         raw_bands.push(LiquidationClusterBand {
             leverage_tier: lev,
             is_short_liquidation: false,
-            band_low: (long_center - half_w).max(0.0),
-            band_high: long_center + half_w,
+            band_low: bcm_core::finite_or_zero((long_center - half_w).max(0.0)),
+            band_high: bcm_core::finite_or_zero(long_center + half_w),
             center_price: long_center,
             intensity_usdt: long_intensity,
             intensity_pct: 0.0,
@@ -208,11 +208,12 @@ pub fn estimate_liquidation_bands(
     let max_int = raw_bands
         .iter()
         .map(|b| b.intensity_usdt)
+        .filter(|v| v.is_finite())
         .fold(0.0_f64, f64::max);
 
     for b in &mut raw_bands {
-        b.intensity_pct = if max_int > 1e-8 {
-            ((b.intensity_usdt / max_int) * 100.0).clamp(0.0, 100.0)
+        b.intensity_pct = if max_int.is_finite() && max_int > 1e-8 {
+            bcm_core::finite_or_zero(((b.intensity_usdt / max_int) * 100.0).clamp(0.0, 100.0))
         } else {
             0.0
         };

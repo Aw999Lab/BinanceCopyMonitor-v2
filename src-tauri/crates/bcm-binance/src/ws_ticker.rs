@@ -319,7 +319,9 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
             let index_price = parse_f64_val(data.get("i"))
                 .filter(|&v| v > 0.0)
                 .unwrap_or(mark_price);
-            let funding_rate_pct = parse_f64_val(data.get("r")).map(|v| v * 100.0);
+            let funding_rate_pct = parse_f64_val(data.get("r"))
+                .map(|v| v * 100.0)
+                .filter(|v| v.is_finite());
             let next_funding_time_ms = parse_i64_val(data.get("T")).unwrap_or(0);
             let event_time_ms = parse_i64_val(data.get("E")).unwrap_or(0);
             Some(FuturesWsEvent::MarkPrice(FuturesMarkPriceUpdate {

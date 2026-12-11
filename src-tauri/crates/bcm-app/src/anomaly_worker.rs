@@ -184,11 +184,11 @@ impl AnomalyRuntimeCoordinator {
             self.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, batch);
         persist_anomaly_outcomes(storage, &out);
 
-        // UPDATE-only writeback so concurrently deleted rules are never resurrected
-        for (rid, disable, ts) in triggered_updates {
-            if let Err(err) = storage.mark_price_alert_rule_triggered(&rid, disable, ts) {
+        // UPDATE-only batch writeback so concurrently deleted rules are never resurrected
+        if !triggered_updates.is_empty() {
+            if let Err(err) = storage.mark_price_alert_rules_triggered_batch(&triggered_updates) {
                 eprintln!(
-                    "[bcm-app] anomaly_worker failed to persist triggered rule '{rid}': {err}"
+                    "[bcm-app] anomaly_worker failed to persist triggered rules: {err}"
                 );
             }
         }
@@ -1601,6 +1601,110 @@ mod tests {
         assert_eq!(
             derivatives_poll_wait_duration(Duration::from_secs(90)),
             Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn test_issue_548_mark_price_alert_rules_triggered_sync_does_not_hold_cache_lock_during_sqlite_io() {
+        use bcm_anomaly::{PriceAlertRule, PriceCondition};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lock_order.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open state"));
+        state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "rule-lock-1".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 90_000.0,
+                note: "锁测试".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("seed rule");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let db_path_hold = db_path.clone();
+        let holder = std::thread::spawn(move || {
+            let raw_conn = rusqlite::Connection::open(&db_path_hold).expect("open raw sqlite");
+            raw_conn
+                .execute_batch("BEGIN IMMEDIATE;")
+                .expect("acquire sqlite write lock");
+            locked_tx.send(()).expect("signal locked");
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            let _ = raw_conn.execute_batch("ROLLBACK;");
+        });
+        locked_rx.recv().expect("wait for sqlite lock");
+
+        let st_call = Arc::clone(&state);
+        let updater = std::thread::spawn(move || {
+            st_call.mark_price_alert_rules_triggered_sync(&[("rule-lock-1".into(), true, 9_999)])
+        });
+
+        // Give `updater` enough time to reach SQLite lock wait.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(
+            state.price_alert_rules_cache.try_read().is_ok(),
+            "price_alert_rules_cache write lock must NOT be held across SQLite I/O"
+        );
+
+        holder.join().expect("holder join");
+        updater
+            .join()
+            .expect("updater join")
+            .expect("mark triggered sync");
+    }
+
+    #[test]
+    fn test_issue_548_upsert_price_alert_rule_sync_preserves_in_memory_triggered_oneshot_and_nonblocking() {
+        use bcm_anomaly::{PriceAlertRule, PriceCondition};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("upsert_preserve.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open state"));
+        state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "oneshot-r".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 90_000.0,
+                note: "一次性".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("seed oneshot rule");
+
+        // Simulate fast-path memory disable before async DB persist finishes
+        state.mark_price_alert_rules_triggered_in_memory(&[("oneshot-r".into(), true, 2_000)]);
+
+        // Upserting another rule must NOT clobber `oneshot-r`'s in-memory disabled state from stale DB
+        let updated_list = state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "other-r".into(),
+                symbol: "ETHUSDT".into(),
+                condition: PriceCondition::CrossBelow,
+                target_price: 3_000.0,
+                note: "另一条".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 2_000,
+            })
+            .expect("upsert other rule");
+        let oneshot = updated_list
+            .iter()
+            .find(|r| r.id == "oneshot-r")
+            .expect("oneshot-r present");
+        assert!(
+            !oneshot.enabled && oneshot.triggered_at_ms == Some(2_000),
+            "upsert of another rule must preserve in-memory disabled one-shot state"
         );
     }
 }

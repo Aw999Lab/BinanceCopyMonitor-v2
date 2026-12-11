@@ -235,7 +235,7 @@ fn parse_oi_series_json(oi_root: &Value) -> Vec<OiSeriesPoint> {
             let val = parse_f64(row.get("sumOpenInterestValue"));
             let ts = parse_i64(row.get("timestamp"));
             let chg = match prev_val {
-                Some(p) if p > 1e-6 => (val - p) / p * 100.0,
+                Some(p) if p > 1e-6 => bcm_core::finite_or_zero((val - p) / p * 100.0),
                 _ => 0.0,
             };
             if val > 0.0 {
@@ -418,7 +418,7 @@ impl DerivativesClient {
                 .map(sanitize_funding_interval_hours)
                 .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
             let rate_raw = parse_f64(row.get("lastFundingRate"));
-            let funding_rate_pct = rate_raw * 100.0;
+            let funding_rate_pct = bcm_core::finite_or_zero(rate_raw * 100.0);
             let annualized_pct =
                 compute_annualized_funding_pct(funding_rate_pct, funding_interval_hours);
 
@@ -672,7 +672,7 @@ impl DerivativesClient {
                 (
                     parse_f64(prem.get("markPrice")),
                     parse_f64(prem.get("indexPrice")),
-                    parse_f64(prem.get("lastFundingRate")) * 100.0,
+                    bcm_core::finite_or_zero(parse_f64(prem.get("lastFundingRate")) * 100.0),
                     parse_i64(prem.get("nextFundingTime")),
                 )
             } else if let Some(item) = cached_prem {
@@ -704,20 +704,21 @@ impl DerivativesClient {
             let qty = parse_f64(rt_oi_val.get("openInterest"));
             (qty > 0.0).then_some(qty)
         };
+        let fallback_oi_usdt = oi_series
+            .last()
+            .or_else(|| kpi_5m_series.last())
+            .map(|p| p.open_interest_usdt)
+            .unwrap_or(0.0);
         let current_oi_usdt = match (rt_oi_qty, mark_price > 0.0) {
-            (Some(qty), true) => qty * mark_price,
-            _ => oi_series
-                .last()
-                .or_else(|| kpi_5m_series.last())
-                .map(|p| p.open_interest_usdt)
-                .unwrap_or(0.0),
+            (Some(qty), true) => bcm_core::finite_or(qty * mark_price, fallback_oi_usdt),
+            _ => fallback_oi_usdt,
         };
         let oi_change_5m_pct = kpi_5m_series.last().map(|p| p.change_pct).unwrap_or(0.0);
         let oi_change_1h_pct = if kpi_5m_series.len() >= 13 {
             let lookback_idx = kpi_5m_series.len() - 13;
             let base = kpi_5m_series[lookback_idx].open_interest_usdt;
             if let (true, Some(latest_oi)) = (base > 1e-6, kpi_5m_series.last()) {
-                (latest_oi.open_interest_usdt - base) / base * 100.0
+                bcm_core::finite_or_zero((latest_oi.open_interest_usdt - base) / base * 100.0)
             } else {
                 0.0
             }
@@ -729,8 +730,10 @@ impl DerivativesClient {
             .iter()
             .map(|r| LongShortRatioPoint {
                 timestamp_ms: parse_i64(r.get("timestamp")),
-                long_account_pct: parse_f64(r.get("longAccount")) * 100.0,
-                short_account_pct: parse_f64(r.get("shortAccount")) * 100.0,
+                long_account_pct: bcm_core::finite_or_zero(parse_f64(r.get("longAccount")) * 100.0),
+                short_account_pct: bcm_core::finite_or_zero(
+                    parse_f64(r.get("shortAccount")) * 100.0,
+                ),
                 long_short_ratio: parse_f64(r.get("longShortRatio")),
             })
             .collect();
@@ -754,10 +757,10 @@ impl DerivativesClient {
             .last()
             .map(|t| {
                 let sum = t.buy_vol + t.sell_vol;
-                if sum > 1e-8 {
+                if sum.is_finite() && sum > 1e-8 {
                     (
-                        t.buy_vol / sum * 100.0,
-                        t.sell_vol / sum * 100.0,
+                        bcm_core::finite_or(t.buy_vol / sum * 100.0, 50.0),
+                        bcm_core::finite_or(t.sell_vol / sum * 100.0, 50.0),
                         t.buy_sell_ratio,
                     )
                 } else {
@@ -766,31 +769,41 @@ impl DerivativesClient {
             })
             .unwrap_or((50.0, 50.0, 1.0));
 
-        let mut liq_long_1h_usdt: f64 = recent_liqs
-            .iter()
-            .filter(|l| {
-                l.symbol.eq_ignore_ascii_case(&sym)
-                    && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
-                    && l.side.eq_ignore_ascii_case("SELL")
-            })
-            .map(|l| l.notional_usdt)
-            .sum();
-        let mut liq_short_1h_usdt: f64 = recent_liqs
-            .iter()
-            .filter(|l| {
-                l.symbol.eq_ignore_ascii_case(&sym)
-                    && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
-                    && l.side.eq_ignore_ascii_case("BUY")
-            })
-            .map(|l| l.notional_usdt)
-            .sum();
+        let mut liq_long_1h_usdt: f64 = bcm_core::finite_or_zero(
+            recent_liqs
+                .iter()
+                .filter(|l| {
+                    l.symbol.eq_ignore_ascii_case(&sym)
+                        && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
+                        && l.side.eq_ignore_ascii_case("SELL")
+                        && l.notional_usdt.is_finite()
+                })
+                .map(|l| l.notional_usdt)
+                .sum(),
+        );
+        let mut liq_short_1h_usdt: f64 = bcm_core::finite_or_zero(
+            recent_liqs
+                .iter()
+                .filter(|l| {
+                    l.symbol.eq_ignore_ascii_case(&sym)
+                        && now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000
+                        && l.side.eq_ignore_ascii_case("BUY")
+                        && l.notional_usdt.is_finite()
+                })
+                .map(|l| l.notional_usdt)
+                .sum(),
+        );
 
         let mut coinglass_api_enhanced = false;
         let mut coinglass_error = None;
         match cg_res {
             Some(Ok(Some((cg_long, cg_short)))) => {
-                liq_long_1h_usdt = liq_long_1h_usdt.max(cg_long);
-                liq_short_1h_usdt = liq_short_1h_usdt.max(cg_short);
+                if cg_long.is_finite() {
+                    liq_long_1h_usdt = bcm_core::finite_or_zero(liq_long_1h_usdt.max(cg_long));
+                }
+                if cg_short.is_finite() {
+                    liq_short_1h_usdt = bcm_core::finite_or_zero(liq_short_1h_usdt.max(cg_short));
+                }
                 coinglass_api_enhanced = true;
             }
             Some(Ok(None)) => {}
@@ -1800,6 +1813,117 @@ mod tests {
             .await
             .expect_err("bad key must bypass cache");
         assert!(err.contains("401"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_532_derivatives_extreme_f64_overflow_never_serializes_null() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let oi_extreme = serde_json::json!([
+            {"timestamp": 1000, "sumOpenInterest": "1.0", "sumOpenInterestValue": "1e-5"},
+            {"timestamp": 2000, "sumOpenInterest": "1.0", "sumOpenInterestValue": "1e307"}
+        ]);
+        let parsed_oi = parse_oi_series_json(&oi_extreme);
+        assert_eq!(parsed_oi.len(), 2);
+        assert!(parsed_oi[1].change_pct.is_finite());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/fapi/v1/premiumIndex?") {
+                        r#"{"symbol":"BTCUSDT","markPrice":"1e200","indexPrice":"1e200","lastFundingRate":"1e307","nextFundingTime":1796000000000}"#.to_string()
+                    } else if req.contains("/fapi/v1/premiumIndex") {
+                        r#"[{"symbol":"BTCUSDT","markPrice":"1e200","indexPrice":"1e200","lastFundingRate":"1e307","nextFundingTime":4102444800000}]"#.to_string()
+                    } else if req.contains("/fapi/v1/fundingInfo") {
+                        r#"[]"#.to_string()
+                    } else if req.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"1e200","time":1796000000000}"#.to_string()
+                    } else if req.contains("/futures/data/openInterestHist") {
+                        let mut pts = Vec::new();
+                        for i in 0..13 {
+                            let val = if i == 12 { "1e307" } else { "1e-5" };
+                            pts.push(format!(r#"{{"timestamp":{},"sumOpenInterest":"100","sumOpenInterestValue":"{val}"}}"#, 1000 + i * 300_000));
+                        }
+                        format!("[{}]", pts.join(","))
+                    } else if req.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"timestamp":1000,"longAccount":"1e307","shortAccount":"1e307","longShortRatio":"1.0"}]"#.to_string()
+                    } else if req.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"timestamp":1000,"buyVol":"1e308","sellVol":"1e308","buySellRatio":"1.0"}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let extreme_liqs = vec![
+            LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 100_000.0,
+                qty: 1.0,
+                notional_usdt: 1e308,
+                timestamp_ms: i64::MAX,
+            },
+            LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 100_000.0,
+                qty: 1.0,
+                notional_usdt: 1e308,
+                timestamp_ms: i64::MAX,
+            },
+        ];
+        let ov = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &[], &extreme_liqs, None)
+            .await
+            .expect("overview");
+        assert!(ov.liq_long_1h_usdt.is_finite());
+        assert!(ov.liq_short_1h_usdt.is_finite());
+        assert!(ov.funding_rate_pct.is_finite());
+        assert!(ov.annualized_pct.is_finite());
+        assert!(ov.current_oi_usdt.is_finite());
+        assert!(ov.oi_change_5m_pct.is_finite());
+        assert!(ov.oi_change_1h_pct.is_finite());
+        assert!(ov.top_trader_long_pct.is_finite());
+        assert!(ov.top_trader_short_pct.is_finite());
+        assert!(ov.taker_buy_pct.is_finite());
+        assert!(ov.taker_sell_pct.is_finite());
+        let val = serde_json::to_value(&ov).expect("serialize DerivativesOverview");
+        for key in [
+            "funding_rate_pct",
+            "annualized_pct",
+            "current_oi_usdt",
+            "oi_change_5m_pct",
+            "oi_change_1h_pct",
+            "top_trader_long_pct",
+            "top_trader_short_pct",
+            "taker_buy_pct",
+            "taker_sell_pct",
+        ] {
+            assert!(val[key].is_number(), "field {key} serialized non-number: {val}");
+        }
         srv.abort();
     }
 }
