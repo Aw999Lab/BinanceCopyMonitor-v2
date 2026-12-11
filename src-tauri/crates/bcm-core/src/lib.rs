@@ -222,7 +222,7 @@ impl TickerTick {
         if self.open_price <= 0.0 || !self.open_price.is_finite() || !self.last_price.is_finite() {
             return 0.0;
         }
-        (self.last_price - self.open_price) / self.open_price * 100.0
+        finite_or_zero((self.last_price - self.open_price) / self.open_price * 100.0)
     }
 }
 
@@ -725,6 +725,21 @@ mod tests {
             ..tick
         };
         assert_eq!(zero.price_change_pct(), 0.0);
+
+        let overflow_tick = TickerTick {
+            symbol: "BTCUSDT".into(),
+            last_price: 1e308,
+            open_price: 1e-10,
+            high_price: 1e308,
+            low_price: 1e-10,
+            quote_volume: 1.0,
+            event_time_ms: 1_700_000_000_000,
+        };
+        assert!(
+            overflow_tick.price_change_pct().is_finite(),
+            "overflowing price_change_pct must stay finite, got {}",
+            overflow_tick.price_change_pct()
+        );
     }
 
     #[test]

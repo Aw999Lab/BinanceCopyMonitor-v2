@@ -488,6 +488,16 @@ pub const MAX_COPY_CAPITAL_USDT: f64 = 1_000_000_000.0;
 pub const MAX_COPY_RATIO: f64 = 100.0;
 pub const MAX_COPY_TARGET_LEVERAGE: f64 = 200.0;
 pub const MAX_STOP_LOSS_PCT: f64 = 100.0;
+pub const MAX_STEP_PRECISION: u32 = 24;
+
+/// Validates that a copy ratio is finite and within `(0.0, MAX_COPY_RATIO]`.
+pub fn validate_copy_ratio(copy_ratio: f64) -> Result<f64, &'static str> {
+    if !copy_ratio.is_finite() || copy_ratio <= 0.0 || copy_ratio > MAX_COPY_RATIO {
+        Err("跟单比例须在 0 到 100 之间")
+    } else {
+        Ok(copy_ratio)
+    }
+}
 
 pub fn decimals_from_step(step: f64) -> u32 {
     if !step.is_finite() || step <= 0.0 {
@@ -513,14 +523,16 @@ pub fn decimals_from_step(step: f64) -> u32 {
 
 /// Computes the effective decimal precision from both step/tick size and exchange-declared precision.
 pub fn effective_precision(step: f64, declared_precision: u32) -> u32 {
-    declared_precision.max(decimals_from_step(step)).min(10)
+    declared_precision
+        .max(decimals_from_step(step))
+        .min(MAX_STEP_PRECISION)
 }
 
 pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
-    let eff_prec = precision.max(decimals_from_step(step)).min(10);
+    let eff_prec = effective_precision(step, precision);
     let factor = 10_f64.powi(eff_prec as i32);
     if !step.is_finite() || step <= 0.0 {
         let scaled = value * factor;
@@ -573,6 +585,14 @@ pub fn calculate_copy_sizing(
         warning: Some(msg.to_string()),
     };
 
+    if !spec.min_qty.is_finite()
+        || spec.min_qty < 0.0
+        || !spec.min_notional.is_finite()
+        || spec.min_notional < 0.0
+    {
+        return invalid_result("合约最小下单规格无效（非有限或负值），请刷新交易规则后重试");
+    }
+
     if !input.user_capital_usdt.is_finite()
         || input.user_capital_usdt <= 0.0
         || !input.ref_price.is_finite()
@@ -580,18 +600,13 @@ pub fn calculate_copy_sizing(
         || !input.copy_ratio.is_finite()
         || input.copy_ratio <= 0.0
     {
-        return CopySizingResult {
-            suggested_qty: 0.0,
-            suggested_notional_usdt: 0.0,
-            stop_loss_risk_usdt: 0.0,
-            stop_loss_capital_pct: 0.0,
-            effective_ratio_leverage: 0.0,
-            below_min_notional: true,
-            warning: Some("请输入大于 0 的参考本金与有效行情价格".into()),
-        };
+        return invalid_result("请输入大于 0 的参考本金与有效行情价格");
     }
     if input.user_capital_usdt > MAX_COPY_CAPITAL_USDT || input.copy_ratio > MAX_COPY_RATIO {
         return invalid_result("参考本金或跟单比例超出合理上限，请调小后再试");
+    }
+    if !input.stop_loss_pct.is_finite() || input.stop_loss_pct < 0.0 {
+        return invalid_result("止损幅度假设无效，请输入 0% 至 100% 之间的有限数值");
     }
 
     let has_valid_trader_margin =
@@ -599,7 +614,13 @@ pub fn calculate_copy_sizing(
     let has_ultra_low_equity_margin =
         has_valid_trader_margin && input.trader_margin_balance_usdt <= 0.01;
     let target_leverage = match input.trader_position_notional_usdt {
-        Some(pos_notional) if pos_notional.is_finite() && pos_notional > 0.0 => {
+        Some(pos_notional) => {
+            if !pos_notional.is_finite() || pos_notional < 0.0 {
+                return invalid_result("对标带单员本币持仓名义价值无效，请刷新带单员快照后重试");
+            }
+            if pos_notional == 0.0 {
+                return invalid_result("对标带单员当前该合约空仓（名义敞口 0.00），暂不建议跟随开仓");
+            }
             if !has_valid_trader_margin {
                 return invalid_result("对标带单员保证金余额无效，无法计算本币等效杠杆");
             }
@@ -610,7 +631,7 @@ pub fn calculate_copy_sizing(
                 pos_notional / input.trader_margin_balance_usdt
             }
         }
-        _ => {
+        None => {
             if !input.trader_effective_leverage.is_finite() || input.trader_effective_leverage < 0.0 {
                 return invalid_result("对标带单员有效杠杆无效，请刷新带单员快照后重试");
             }
@@ -647,11 +668,7 @@ pub fn calculate_copy_sizing(
     let suggested_notional_usdt =
         compute_futures_notional_usdt(&spec.symbol, input.ref_price, suggested_qty);
 
-    let sl_pct = if input.stop_loss_pct.is_finite() && input.stop_loss_pct > 0.0 {
-        input.stop_loss_pct.min(MAX_STOP_LOSS_PCT)
-    } else {
-        0.0
-    };
+    let sl_pct = input.stop_loss_pct.min(MAX_STOP_LOSS_PCT);
     let stop_loss_risk_usdt = suggested_notional_usdt * (sl_pct / 100.0);
     let stop_loss_capital_pct = (stop_loss_risk_usdt / input.user_capital_usdt) * 100.0;
     let effective_ratio_leverage = suggested_notional_usdt / input.user_capital_usdt;
@@ -672,10 +689,16 @@ pub fn calculate_copy_sizing(
     } else {
         spec.base_asset.as_str()
     };
+    let notional_unit = if coin_m_face_value.is_some() {
+        "USD"
+    } else {
+        let q = spec.quote_asset.trim();
+        if q.is_empty() { "USDT" } else { q }
+    };
     let warning = if below_min_notional {
         Some(format!(
-            "低于 {} 最小下单要求 (最小数量 {} {} / 最小名义价值 {} USDT)，请调高本金或跟单比例",
-            spec.symbol, spec.min_qty, qty_unit, spec.min_notional
+            "低于 {} 最小下单要求 (最小数量 {} {} / 最小名义价值 {} {})，请调高本金或跟单比例",
+            spec.symbol, spec.min_qty, qty_unit, spec.min_notional, notional_unit
         ))
     } else {
         None
@@ -1256,5 +1279,128 @@ mod tests {
             (liq_500_cross - 100_000.0).abs() < 1e-6,
             "500x cross liq must clamp to mark_price (100,000), got {liq_500_cross}"
         );
+    }
+
+    #[test]
+    fn test_issue_555_copy_sizing_and_step_precision_boundaries() {
+        let btc = default_symbol_trade_spec("BTCUSDT");
+
+        // 1) Some(0.0) / Some(NaN) / Some(-10.0) must NOT leak account-level trader_effective_leverage
+        for bad_pos_notional in [Some(0.0), Some(f64::NAN), Some(-10.0)] {
+            let res = calculate_copy_sizing(
+                &CopySizingInput {
+                    user_capital_usdt: 10_000.0,
+                    trader_margin_balance_usdt: 100_000.0,
+                    trader_position_notional_usdt: bad_pos_notional,
+                    trader_effective_leverage: 10.0,
+                    copy_ratio: 1.0,
+                    ref_price: 100_000.0,
+                    stop_loss_pct: 2.0,
+                },
+                &btc,
+            );
+            assert_eq!(
+                res.suggested_qty, 0.0,
+                "explicit {bad_pos_notional:?} must not leak account leverage, got {res:?}"
+            );
+            assert!(res.warning.is_some());
+        }
+
+        // 2) stop_loss_pct = Infinity / NaN / negative must NOT silently reset risk to 0.0
+        for bad_sl in [f64::INFINITY, f64::NAN, -5.0] {
+            let res = calculate_copy_sizing(
+                &CopySizingInput {
+                    user_capital_usdt: 10_000.0,
+                    trader_margin_balance_usdt: 100_000.0,
+                    trader_position_notional_usdt: Some(200_000.0),
+                    trader_effective_leverage: 2.0,
+                    copy_ratio: 0.5,
+                    ref_price: 100_000.0,
+                    stop_loss_pct: bad_sl,
+                },
+                &btc,
+            );
+            assert_eq!(res.suggested_qty, 0.0, "bad stop_loss_pct={bad_sl} must be rejected");
+            assert!(res.warning.is_some());
+        }
+
+        // 3) spec.min_qty / spec.min_notional = NaN or negative must NOT bypass min order check
+        let mut nan_min_qty_spec = btc.clone();
+        nan_min_qty_spec.min_qty = f64::NAN;
+        let nan_qty_res = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 10_000.0,
+                trader_margin_balance_usdt: 100_000.0,
+                trader_position_notional_usdt: Some(200_000.0),
+                trader_effective_leverage: 2.0,
+                copy_ratio: 0.5,
+                ref_price: 100_000.0,
+                stop_loss_pct: 2.0,
+            },
+            &nan_min_qty_spec,
+        );
+        assert_eq!(nan_qty_res.suggested_qty, 0.0);
+        assert!(nan_qty_res.warning.is_some());
+
+        let mut nan_min_notional_spec = btc.clone();
+        nan_min_notional_spec.min_notional = f64::NAN;
+        let nan_notional_res = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 10_000.0,
+                trader_margin_balance_usdt: 100_000.0,
+                trader_position_notional_usdt: Some(200_000.0),
+                trader_effective_leverage: 2.0,
+                copy_ratio: 0.5,
+                ref_price: 100_000.0,
+                stop_loss_pct: 2.0,
+            },
+            &nan_min_notional_spec,
+        );
+        assert_eq!(nan_notional_res.suggested_qty, 0.0);
+        assert!(nan_notional_res.warning.is_some());
+
+        // 4) Invalid capital/price/ratio returns consistent below_min_notional: false
+        let invalid_cap = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 0.0,
+                trader_margin_balance_usdt: 100_000.0,
+                trader_position_notional_usdt: Some(200_000.0),
+                trader_effective_leverage: 2.0,
+                copy_ratio: 1.0,
+                ref_price: 100_000.0,
+                stop_loss_pct: 2.0,
+            },
+            &btc,
+        );
+        assert!(!invalid_cap.below_min_notional);
+
+        // 5) COIN-M below min_notional warning must display USD instead of USDT
+        let btc_coin_m = default_symbol_trade_spec("BTCUSD_PERP");
+        let tiny_coin_m = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 50.0,
+                trader_margin_balance_usdt: 0.0,
+                trader_position_notional_usdt: None,
+                trader_effective_leverage: 1.0,
+                copy_ratio: 1.0,
+                ref_price: 100_000.0,
+                stop_loss_pct: 2.0,
+            },
+            &btc_coin_m,
+        );
+        assert!(tiny_coin_m.below_min_notional);
+        let warn = tiny_coin_m.warning.as_deref().unwrap_or("");
+        assert!(
+            warn.contains("100 USD") && !warn.contains("USDT"),
+            "COIN-M warning must say USD, got: {warn}"
+        );
+
+        // 6) Tiny step_size < 1e-10 (e.g. 1e-11, 1e-13) must not truncate to 0.0
+        assert_eq!(effective_precision(1e-11, 0), 11);
+        assert_eq!(effective_precision(1e-13, 0), 13);
+        let q11 = quantize_to_step(3.5e-11, 1e-11, 0);
+        assert!((q11 - 3.0e-11).abs() < 1e-22, "expected 3e-11, got {q11}");
+        let q13 = quantize_to_step(2.5e-13, 1e-13, 0);
+        assert!((q13 - 2.0e-13).abs() < 1e-24, "expected 2e-13, got {q13}");
     }
 }

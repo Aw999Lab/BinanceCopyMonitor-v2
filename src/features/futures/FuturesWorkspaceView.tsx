@@ -1660,10 +1660,10 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
   const isCoinM = coinMContractSizeUsd(activeSymbolNorm) !== null;
   const qtyUnitLabel = isCoinM ? '张' : symbolSpec.base_asset;
-  const minNotionalUnitLabel = isCoinM ? 'USD' : symbolSpec.quote_asset;
+  const minNotionalUnitLabel = isCoinM ? 'USD' : (symbolSpec.quote_asset ?? '').trim() || 'USDT';
 
   const qtyDisplayDecimals = Math.min(
-    10,
+    20,
     Math.max(
       clampPrecision(symbolSpec.quantity_precision, 3, 20),
       decimalsFromStep(symbolSpec.step_size),
@@ -1962,11 +1962,11 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           >
             {activeSymbolNorm} 存在双向持仓：总名义敞口{' '}
             {isFiniteNumber(activeBenchSymSummary.grossNotionalUsdt)
-              ? `${formatLocaleNumber(activeBenchSymSummary.grossNotionalUsdt, { maximumFractionDigits: 2 })} USDT`
+              ? `${formatLocaleNumber(activeBenchSymSummary.grossNotionalUsdt, { maximumFractionDigits: 2 })} ${minNotionalUnitLabel}`
               : '--'}
             {' · '}净敞口{' '}
             {isFiniteNumber(activeBenchSymSummary.netNotionalUsdt)
-              ? `${formatLocaleNumber(activeBenchSymSummary.netNotionalUsdt, { maximumFractionDigits: 2 })} USDT`
+              ? `${formatLocaleNumber(activeBenchSymSummary.netNotionalUsdt, { maximumFractionDigits: 2 })} ${minNotionalUnitLabel}`
               : '--'}
             （
             {activeBenchSymSummary.netSide === 'Flat'
@@ -2061,7 +2061,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             {isFiniteNumber(sizingResult.suggested_notional_usdt)
               ? `${formatLocaleNumber(sizingResult.suggested_notional_usdt, {
                   maximumFractionDigits: 2,
-                })} USDT`
+                })} ${minNotionalUnitLabel}`
               : '--'}
           </span>
         </div>

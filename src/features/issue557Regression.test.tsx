@@ -444,4 +444,124 @@ describe('Issue #557 precision, hedge sizing, micro-price scale, and Meme previe
       8,
     );
   }, 15000);
+
+  it('(#555) displays COIN-M notional in USD (not USDT) and preserves >10 decimal step display precision', async () => {
+    const coinMSpec: SymbolTradeSpec = {
+      symbol: 'BTCUSD_PERP',
+      base_asset: 'BTC',
+      quote_asset: 'USD',
+      tick_size: 0.1,
+      step_size: 1,
+      min_qty: 1,
+      min_notional: 100,
+      price_precision: 1,
+      quantity_precision: 0,
+    };
+    const bridge = makeMicroBridge(
+      'BTCUSD_PERP',
+      coinMSpec,
+      [['100001.0', '10']],
+      [['100000.0', '10']],
+      100_000,
+    );
+    const settings = await bridge.getSettings();
+    const tickMap: Record<string, TickerTick> = {
+      BTCUSD_PERP: {
+        symbol: 'BTCUSD_PERP',
+        last_price: 100_000,
+        open_price: 99_000,
+        high_price: 101_000,
+        low_price: 98_000,
+        quote_volume: 100_000_000,
+        event_time_ms: Date.now(),
+      },
+    };
+    const deriv = await bridge.getDerivativesOverview('BTCUSD_PERP');
+    const { rerender } = render(
+      <FuturesWorkspaceView
+        bridge={bridge}
+        settings={settings}
+        activeSymbol="BTCUSD_PERP"
+        onChangeSymbol={vi.fn()}
+        tickMap={tickMap}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={deriv}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="alerts"
+        onChangeBottomTab={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onNavigateData={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      const notionalRow = screen.getByText('折合名义价值').closest('.f-sizer-row');
+      expect(notionalRow).toHaveTextContent(/USD/);
+      expect(notionalRow).not.toHaveTextContent(/USDT/);
+    });
+
+    // Sub-1e-10 step_size (1e-11) must display full 11 decimals instead of truncating to 0.0000000000
+    const microStepSpec: SymbolTradeSpec = {
+      symbol: 'TINYUSDT',
+      base_asset: 'TINY',
+      quote_asset: 'USDT',
+      tick_size: 1e-11,
+      step_size: 1e-11,
+      min_qty: 1e-11,
+      min_notional: 5,
+      price_precision: 11,
+      quantity_precision: 11,
+    };
+    const microBridge = makeMicroBridge(
+      'TINYUSDT',
+      microStepSpec,
+      [['1000000000001', '1']],
+      [['1000000000000', '1']],
+      1_000_000_000_000,
+    );
+    rerender(
+      <FuturesWorkspaceView
+        bridge={microBridge}
+        settings={settings}
+        activeSymbol="TINYUSDT"
+        onChangeSymbol={vi.fn()}
+        tickMap={{
+          TINYUSDT: {
+            symbol: 'TINYUSDT',
+            last_price: 1_000_000_000_000,
+            open_price: 1_000_000_000_000,
+            high_price: 1_000_000_000_000,
+            low_price: 1_000_000_000_000,
+            quote_volume: 1_000_000,
+            event_time_ms: Date.now(),
+          },
+        }}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={deriv}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="alerts"
+        onChangeBottomTab={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onNavigateData={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      // capital=10000, copyRatio=0.5, 1x -> rawNotional=5000, price=1e12 -> rawQty=5e-9 -> 500 * 1e-11 = 0.00000000500
+      const qtyRow = screen.getByText('建议开仓数量').closest('.f-sizer-row');
+      expect(qtyRow).toHaveTextContent('0.00000000500 TINY');
+    });
+  }, 15000);
 });

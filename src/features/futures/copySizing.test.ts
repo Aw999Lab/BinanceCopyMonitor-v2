@@ -564,4 +564,102 @@ describe('copySizerPrefs persistence (#133)', () => {
     expect(hedged.effective_ratio_leverage).toBe(0);
     expect(hedged.warning).toContain('完全对冲');
   });
+
+  it('(#555) rejects explicit zero/non-finite position notional, Infinity stop_loss_pct, NaN specs, COIN-M USD warning, and <1e-10 steps', () => {
+    const btc = defaultSymbolTradeSpec('BTCUSDT');
+
+    // 1) Explicit 0 / NaN / -10 position notional must not fall back to account-level leverage
+    for (const badPos of [0, Number.NaN, -10]) {
+      const res = calculateCopySizing(
+        {
+          user_capital_usdt: 10_000,
+          trader_margin_balance_usdt: 100_000,
+          trader_position_notional_usdt: badPos,
+          trader_effective_leverage: 10,
+          copy_ratio: 1,
+          ref_price: 100_000,
+          stop_loss_pct: 2,
+        },
+        btc,
+      );
+      expect(res.suggested_qty).toBe(0);
+      expect(res.warning).toBeTruthy();
+    }
+
+    // 2) stop_loss_pct = Infinity / NaN / negative must be rejected, never silently zeroed
+    for (const badSl of [Number.POSITIVE_INFINITY, Number.NaN, -5]) {
+      const res = calculateCopySizing(
+        {
+          user_capital_usdt: 10_000,
+          trader_margin_balance_usdt: 100_000,
+          trader_position_notional_usdt: 200_000,
+          trader_effective_leverage: 2,
+          copy_ratio: 0.5,
+          ref_price: 100_000,
+          stop_loss_pct: badSl,
+        },
+        btc,
+      );
+      expect(res.suggested_qty).toBe(0);
+      expect(res.warning).toBeTruthy();
+    }
+
+    // 3) NaN min_qty / min_notional must not bypass min order validation
+    for (const badSpec of [
+      { ...btc, min_qty: Number.NaN },
+      { ...btc, min_notional: Number.NaN },
+    ]) {
+      const res = calculateCopySizing(
+        {
+          user_capital_usdt: 10_000,
+          trader_margin_balance_usdt: 100_000,
+          trader_position_notional_usdt: 200_000,
+          trader_effective_leverage: 2,
+          copy_ratio: 0.5,
+          ref_price: 100_000,
+          stop_loss_pct: 2,
+        },
+        badSpec,
+      );
+      expect(res.suggested_qty).toBe(0);
+      expect(res.warning).toBeTruthy();
+    }
+
+    // 4) Invalid capital returns below_min_notional: false
+    const invalidCap = calculateCopySizing(
+      {
+        user_capital_usdt: 0,
+        trader_margin_balance_usdt: 100_000,
+        trader_position_notional_usdt: 200_000,
+        trader_effective_leverage: 2,
+        copy_ratio: 1,
+        ref_price: 100_000,
+        stop_loss_pct: 2,
+      },
+      btc,
+    );
+    expect(invalidCap.below_min_notional).toBe(false);
+
+    // 5) COIN-M below_min_notional warning uses USD instead of USDT
+    const btcCoinM = defaultSymbolTradeSpec('BTCUSD_PERP');
+    const tinyCoinM = calculateCopySizing(
+      {
+        user_capital_usdt: 50,
+        trader_margin_balance_usdt: 0,
+        trader_position_notional_usdt: null,
+        trader_effective_leverage: 1,
+        copy_ratio: 1,
+        ref_price: 100_000,
+        stop_loss_pct: 2,
+      },
+      btcCoinM,
+    );
+    expect(tinyCoinM.below_min_notional).toBe(true);
+    expect(tinyCoinM.warning).toContain('100 USD');
+    expect(tinyCoinM.warning).not.toContain('USDT');
+
+    // 6) Tiny step_size < 1e-10 must not truncate to 0
+    expect(quantizeToStep(3.5e-11, 1e-11, 0)).toBeCloseTo(3e-11, 20);
+    expect(quantizeToStep(2.5e-13, 1e-13, 0)).toBeCloseTo(2e-13, 22);
+  });
 });
