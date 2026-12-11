@@ -721,10 +721,27 @@ describe('Binance design-system layout tokens', () => {
     expect(ohlcMatch).not.toBeNull();
     expect(ohlcMatch![1]).toMatch(/background:\s*rgba\(/);
     expect(ohlcMatch![1]).toMatch(/max-width:\s*calc\(100%\s*-\s*88px\);/);
+    const zMatch = ohlcMatch![1].match(/z-index:\s*(\d+)\s*;/);
+    expect(zMatch).not.toBeNull();
+    expect(Number(zMatch![1])).toBeGreaterThanOrEqual(3);
 
     const ohlcLightMatch = css.match(/\[data-theme='light'\]\s+\.ohlc-overlay\s*\{([^}]*)\}/s);
     expect(ohlcLightMatch).not.toBeNull();
     expect(ohlcLightMatch![1]).toMatch(/background:\s*rgba\(255,\s*255,\s*255,/);
+
+    const klineIdx = css.indexOf('M4: Futures K-Line');
+    expect(klineIdx).toBeGreaterThan(-1);
+    const klineCss = css.slice(klineIdx);
+
+    const media640Match = klineCss.match(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.ohlc-overlay\s*\{([^}]*)\}/);
+    expect(media640Match).not.toBeNull();
+    expect(media640Match![1]).not.toMatch(/\bright\s*:/);
+    expect(media640Match![1]).toMatch(/max-width:\s*calc\(100%\s*-\s*148px\);/);
+
+    const media480Match = klineCss.match(/@media\s*\(max-width:\s*480px\)\s*\{[\s\S]*?\.ohlc-overlay\s*\{([^}]*)\}/);
+    expect(media480Match).not.toBeNull();
+    expect(media480Match![1]).not.toMatch(/\bright\s*:/);
+    expect(media480Match![1]).toMatch(/max-width:\s*calc\(100%\s*-\s*148px\);/);
   });
 
   it('prevents order book and recent-trades header wrapping for long base assets like 1000PEPE and avoids clipping 1000PEPEUSDT selector (#335)', () => {

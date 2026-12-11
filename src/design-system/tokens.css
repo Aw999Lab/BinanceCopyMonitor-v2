@@ -1497,12 +1497,12 @@ html.bn-drawer-open body {
   gap: 2px;
   padding: 3px 6px;
   border-radius: 4px;
-  background: rgba(24, 26, 32, 0.72);
-  z-index: 1;
+  background: rgba(24, 26, 32, 0.84);
+  z-index: 3;
 }
 
 [data-theme='light'] .ohlc-overlay {
-  background: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.92);
 }
 
 @media (max-width: 640px) {
@@ -1510,8 +1510,7 @@ html.bn-drawer-open body {
     font-size: 10px;
     line-height: 14px;
     padding: 2px 5px;
-    right: 76px;
-    max-width: calc(100% - 86px);
+    max-width: calc(100% - 148px);
   }
 }
 
@@ -1519,8 +1518,7 @@ html.bn-drawer-open body {
   .ohlc-overlay {
     top: 4px;
     left: 6px;
-    right: 74px;
-    max-width: calc(100% - 80px);
+    max-width: calc(100% - 148px);
     gap: 1px;
   }
 }

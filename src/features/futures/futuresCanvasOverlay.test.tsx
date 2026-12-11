@@ -1425,4 +1425,369 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       getContextSpy.mockRestore();
     }
   });
+
+  it('fixes OHLC z-index & narrow candlePlotW cap, tabular-nums on 3 canvases, light crosshair/MA99 contrast, and wrapped above/reset clearance (#560)', { timeout: 15000 }, async () => {
+    const perCanvasContexts = new WeakMap<HTMLCanvasElement, ReturnType<typeof createRecordingCanvas2dContext>>();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        let rec = perCanvasContexts.get(this);
+        if (!rec) {
+          rec = createRecordingCanvas2dContext();
+          perCanvasContexts.set(this, rec);
+        }
+        return rec.ctx as unknown as CanvasRenderingContext2D;
+      });
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === 'CANVAS') {
+          return {
+            left: 0,
+            top: 0,
+            right: 390,
+            bottom: 390,
+            width: 390,
+            height: 390,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return {
+          left: 0,
+          top: 0,
+          right: 390,
+          bottom: 40,
+          width: 390,
+          height: 40,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      });
+
+    try {
+      const baseMarket = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '5m');
+      const extraPrefixBars = Array.from({ length: 60 }, (_, idx) => {
+        const first = baseMarket.klines[0];
+        const step = 300_000;
+        const t = first.open_time_ms - (60 - idx) * step;
+        return {
+          ...first,
+          open_time_ms: t,
+          close_time_ms: t + step - 1,
+          open: first.open + (idx % 5) * 10,
+          high: first.high + 30,
+          low: first.low - 30,
+          close: first.close + (idx % 3) * 10,
+        };
+      });
+      const bridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseMarket,
+          klines: [...extraPrefixBars, ...baseMarket.klines],
+        }),
+      };
+      const [baseSettings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={{ ...baseSettings, theme: 'Light' }}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      const canvases = Array.from(container.querySelectorAll('.chart-body canvas')) as HTMLCanvasElement[];
+      expect(canvases).toHaveLength(3);
+      for (const cvs of canvases) {
+        expect(cvs.style.fontVariantNumeric).toBe('tabular-nums');
+      }
+
+      const ohlcEl = await waitFor(() => {
+        const el = container.querySelector('.ohlc-overlay') as HTMLElement | null;
+        expect(el).toBeTruthy();
+        return el!;
+      });
+
+      // Narrow 390px chart: plotW = 318, candlePlotW = 242 -> maxWidth must stay <= candlePlotW - 12 (230)
+      const expectedCandlePlotW = 242;
+      await waitFor(() => {
+        const maxW = parseFloat(ohlcEl.style.maxWidth);
+        expect(Number.isFinite(maxW)).toBe(true);
+        expect(maxW).toBeLessThanOrEqual(expectedCandlePlotW - 12);
+      });
+
+      // Trigger crosshair cursor on latest bar via keyboard so MA(99) HUD is populated and crosshair draws
+      const baseCanvas = canvases.find((c) => c.style.zIndex === '1')!;
+      const overlayCanvas = canvases.find((c) => c.style.zIndex === '2')!;
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      chartContainer.focus();
+      fireEvent.keyDown(chartContainer, { key: 'ArrowLeft' });
+
+      const ma99El = await screen.findByText(/^MA\(99\)/);
+      expect(ma99El).toHaveStyle({ color: '#6244E8' });
+
+      await waitFor(
+        () => {
+          const baseRec = perCanvasContexts.get(baseCanvas);
+          const overlayRec = perCanvasContexts.get(overlayCanvas);
+          expect(baseRec).toBeDefined();
+          expect(overlayRec).toBeDefined();
+          expect(baseRec!.getLatestFrameStrokeStyles()).toContain('#6244E8');
+          expect(overlayRec!.getLatestFrameStrokeStyles()).toContain('rgba(71, 77, 87, 0.72)');
+          expect(overlayRec!.getLatestFrameStrokeStyles()).not.toContain('rgba(146,154,165,0.6)');
+        },
+        { timeout: 3000 },
+      );
+
+      // computeChartScale reserves wrapped aboveBadgeHeight and showResetBtn/belowBadgeHeight clearance
+      const bars = Array.from({ length: 20 }, (_, i) => ({
+        open_time_ms: 1000 + i * 60_000,
+        close_time_ms: 1999 + i * 60_000,
+        open: 3500 + i,
+        high: 3650 + i,
+        low: 3480 + i,
+        close: 3600 + i,
+        volume: 10,
+        quote_volume: 36000,
+        is_closed: true,
+      }));
+      const singleLineAboveScale = computeChartScale({
+        width: 390,
+        height: 390,
+        visibleBars: bars,
+        showTraderOverlay: true,
+        fitTraderOverlay: false,
+        traderOverlayLines: [
+          {
+            portfolioId: 'p1',
+            nickname: 'A',
+            isBenchmark: true,
+            isTemporaryBenchmark: false,
+            pos: {
+              symbol: 'BTCUSDT',
+              side: 'Long',
+              qty: 1,
+              entry_price: 4900,
+              mark_price: 3600,
+              unrealized_pnl: 0,
+              roe_pct: 0,
+              leverage: 10,
+              leverage_inferred: false,
+              is_hidden_penetrated: false,
+            },
+            liqPrice: null,
+            effectiveLev: 10,
+          },
+        ],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+      });
+      const wrappedAboveScale = computeChartScale({
+        width: 390,
+        height: 390,
+        visibleBars: bars,
+        showTraderOverlay: true,
+        fitTraderOverlay: false,
+        traderOverlayLines: [
+          {
+            portfolioId: 'p1',
+            nickname: 'A',
+            isBenchmark: true,
+            isTemporaryBenchmark: false,
+            pos: {
+              symbol: 'BTCUSDT',
+              side: 'Long',
+              qty: 1,
+              entry_price: 4900,
+              mark_price: 3600,
+              unrealized_pnl: 0,
+              roe_pct: 0,
+              leverage: 10,
+              leverage_inferred: false,
+              is_hidden_penetrated: false,
+            },
+            liqPrice: null,
+            effectiveLev: 10,
+          },
+        ],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+        aboveBadgeHeight: 58,
+      });
+      expect(wrappedAboveScale.topPad).toBeGreaterThanOrEqual(singleLineAboveScale.topPad + 20);
+
+      const defaultScale = computeChartScale({
+        width: 760,
+        height: 380,
+        visibleBars: bars,
+        showTraderOverlay: false,
+        fitTraderOverlay: false,
+        traderOverlayLines: [],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+      });
+      const resetVisibleScale = computeChartScale({
+        width: 760,
+        height: 380,
+        visibleBars: bars,
+        showTraderOverlay: false,
+        fitTraderOverlay: false,
+        traderOverlayLines: [],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+        showResetBtn: true,
+        belowBadgeHeight: 28,
+      });
+      expect(resetVisibleScale.bottomBadgePad).toBeGreaterThanOrEqual(28);
+      expect(resetVisibleScale.plotBot).toBeLessThan(defaultScale.plotBot);
+    } finally {
+      rectSpy.mockRestore();
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('uses high-contrast #9B87FF for MA(99) and clear crosshair stroke in Dark theme (#560)', { timeout: 15000 }, async () => {
+    const perCanvasContexts = new WeakMap<HTMLCanvasElement, ReturnType<typeof createRecordingCanvas2dContext>>();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        let rec = perCanvasContexts.get(this);
+        if (!rec) {
+          rec = createRecordingCanvas2dContext();
+          perCanvasContexts.set(this, rec);
+        }
+        return rec.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      const baseMarket = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '5m');
+      const extraPrefixBars = Array.from({ length: 60 }, (_, idx) => {
+        const first = baseMarket.klines[0];
+        const step = 300_000;
+        const t = first.open_time_ms - (60 - idx) * step;
+        return {
+          ...first,
+          open_time_ms: t,
+          close_time_ms: t + step - 1,
+        };
+      });
+      let tradeCb: ((tr: { symbol: string; id: number; price: number; qty: number; timestamp_ms: number; is_buyer_maker: boolean }) => void) | null = null;
+      const bridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseMarket,
+          klines: [...extraPrefixBars, ...baseMarket.klines],
+        }),
+        onFuturesTradeTick: vi.fn().mockImplementation((cb) => {
+          tradeCb = cb;
+          return Promise.resolve(() => {});
+        }),
+      };
+      const [baseSettings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={{ ...baseSettings, theme: 'Dark' }}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      const ma99El = await screen.findByText(/^MA\(99\)/);
+      expect(ma99El).toHaveStyle({ color: '#9B87FF' });
+
+      const canvases = Array.from(container.querySelectorAll('.chart-body canvas')) as HTMLCanvasElement[];
+      const baseCanvas = canvases.find((c) => c.style.zIndex === '1')!;
+      const overlayCanvas = canvases.find((c) => c.style.zIndex === '2')!;
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      chartContainer.focus();
+      fireEvent.keyDown(chartContainer, { key: 'ArrowLeft' });
+
+      await waitFor(() => {
+        const baseRec = perCanvasContexts.get(baseCanvas);
+        const overlayRec = perCanvasContexts.get(overlayCanvas);
+        expect(baseRec).toBeDefined();
+        expect(overlayRec).toBeDefined();
+        expect(baseRec!.getLatestFrameStrokeStyles()).toContain('#9B87FF');
+        expect(overlayRec!.getLatestFrameStrokeStyles()).toContain('rgba(146, 154, 165, 0.72)');
+      });
+
+      // Live tail trade tick incremental patch also strokes #9B87FF for MA(99)
+      const baseRec = perCanvasContexts.get(baseCanvas)!;
+      const strokeLenBefore = baseRec.allStrokeStyles.length;
+      const lastBar = baseMarket.klines[baseMarket.klines.length - 1];
+      expect(typeof tradeCb).toBe('function');
+      await act(async () => {
+        tradeCb!({
+          symbol: 'BTCUSDT',
+          id: 999888,
+          price: lastBar.close + 15,
+          qty: 1.5,
+          timestamp_ms: lastBar.open_time_ms + 1000,
+          is_buyer_maker: false,
+        });
+      });
+      await waitFor(() => {
+        const addedStrokes = baseRec.allStrokeStyles.slice(strokeLenBefore);
+        expect(addedStrokes).toContain('#9B87FF');
+        expect(addedStrokes).not.toContain('#7358FF');
+      });
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
 });

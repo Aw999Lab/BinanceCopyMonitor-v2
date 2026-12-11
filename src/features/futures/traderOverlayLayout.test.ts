@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   type ChartObstacleBox,
+  layoutExtremePriceLabels,
   layoutTraderOverlayPills,
   summarizeOutOfViewportTraderOverlays,
   type TraderOverlayPillInput,
@@ -364,5 +365,45 @@ describe('traderOverlayLayout', () => {
     expect(multiBadges[0].text).toBe('↑ 乙 均价 1,650.00 · 甲 均价 1,700.00 等3笔（当前视口外）');
     expect(multiBadges[1].direction).toBe('below');
     expect(multiBadges[1].text).toBe('↓ 丁 均价 1,200.00 / 强平 1,100.00（当前视口外）');
+  });
+
+  it('avoids adjacent candle wicks, reset-button obstacles, and high/low label collisions in layoutExtremePriceLabels (#560)', () => {
+    // 1) Right-side neighbor candle wick blocks primary right placement -> flips left (`price →`)
+    const rightBlocked = layoutExtremePriceLabels({
+      items: [{ kind: 'high', cx: 180, py: 50, priceStr: '96,420.5', bodyW: 6 }],
+      obstacles: [{ x1: 192, x2: 204, y1: 44, y2: 140 }],
+      candlePlotW: 540,
+      topPad: 42,
+      plotBot: 300,
+    });
+    expect(rightBlocked).toHaveLength(1);
+    expect(rightBlocked[0].text).toBe('96,420.5 →');
+    expect(rightBlocked[0].x + rightBlocked[0].tw).toBeLessThan(180);
+
+    // 2) Close high & low extremes + bottom-right "回到最新" obstacle never collide with each other or the obstacle
+    const resetObstacle: ChartObstacleBox = { x1: 450, x2: 532, y1: 274, y2: 300 };
+    const closeExtremes = layoutExtremePriceLabels({
+      items: [
+        { kind: 'high', cx: 480, py: 266, priceStr: '96,100.0', bodyW: 6 },
+        { kind: 'low', cx: 486, py: 274, priceStr: '95,900.0', bodyW: 6 },
+      ],
+      obstacles: [resetObstacle],
+      candlePlotW: 540,
+      topPad: 42,
+      plotBot: 300,
+    });
+    expect(closeExtremes).toHaveLength(2);
+    const [hi, lo] = closeExtremes;
+    const hiBox = { x: hi.x, y: hi.y - 9, w: hi.tw, h: 11 };
+    const loBox = { x: lo.x, y: lo.y - 9, w: lo.tw, h: 11 };
+    expect(boxesOverlap(hiBox, loBox)).toBe(false);
+    expect(
+      boxesOverlap(loBox, {
+        x: resetObstacle.x1,
+        y: resetObstacle.y1,
+        w: resetObstacle.x2 - resetObstacle.x1,
+        h: resetObstacle.y2 - resetObstacle.y1,
+      }),
+    ).toBe(false);
   });
 });

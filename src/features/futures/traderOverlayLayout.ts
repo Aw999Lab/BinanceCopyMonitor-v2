@@ -454,3 +454,232 @@ export function summarizeOutOfViewportTraderOverlays({
   if (belowBadge) out.push(belowBadge);
   return out;
 }
+
+export interface ExtremeLabelInput {
+  kind: 'high' | 'low';
+  cx: number;
+  py: number;
+  priceStr: string;
+  bodyW?: number;
+}
+
+export interface ExtremeLabelLayout {
+  kind: 'high' | 'low';
+  text: string;
+  x: number;
+  y: number;
+  tw: number;
+  box: ChartObstacleBox;
+}
+
+/**
+ * Places visible high/low extreme price labels inside `candlePlotW` while avoiding
+ * candlesticks, registered chart HUD obstacles (such as the "回到最新" button),
+ * and collisions between the high and low extreme labels themselves.
+ */
+export function layoutExtremePriceLabels({
+  items,
+  obstacles,
+  candlePlotW,
+  topPad,
+  plotBot,
+  measureTextWidth = (text) => text.length * 6,
+}: {
+  items: ExtremeLabelInput[];
+  obstacles: ChartObstacleBox[];
+  candlePlotW: number;
+  topPad: number;
+  plotBot: number;
+  measureTextWidth?: (text: string) => number;
+}): ExtremeLabelLayout[] {
+  if (items.length === 0 || !Number.isFinite(candlePlotW) || candlePlotW < 24) {
+    return [];
+  }
+
+  const minY = topPad + 11;
+  const maxY = Math.max(minY, plotBot - 4);
+  const placedBoxes: ChartObstacleBox[] = [];
+  const layouts: ExtremeLabelLayout[] = [];
+
+  for (const item of items) {
+    if (!Number.isFinite(item.cx) || !Number.isFinite(item.py)) continue;
+
+    const preferredSide: 'left' | 'right' = item.cx > candlePlotW * 0.65 ? 'left' : 'right';
+    const bodyHalfW = Math.max(4, (item.bodyW ?? 4) / 2 + 3);
+    const primaryY = clamp(item.kind === 'high' ? item.py - 4 : item.py + 11, minY, maxY);
+
+    const rawYs = item.kind === 'high'
+      ? [
+          primaryY,
+          primaryY - 10,
+          primaryY + 12,
+          primaryY + 24,
+          item.py + 12,
+          item.py + 24,
+          minY,
+        ]
+      : [
+          primaryY,
+          primaryY + 10,
+          primaryY - 12,
+          primaryY - 24,
+          item.py - 4,
+          item.py - 16,
+          maxY,
+        ];
+    for (let y = minY; y <= maxY; y += 14) {
+      rawYs.push(y);
+    }
+    const candidateYs = Array.from(
+      new Set(rawYs.map((y) => Math.round(clamp(y, minY, maxY)))),
+    );
+
+    const sides: Array<{ side: 'left' | 'right'; text: string; offsets: number[] }> = [
+      {
+        side: 'right',
+        text: `← ${item.priceStr}`,
+        offsets: [4, bodyHalfW],
+      },
+      {
+        side: 'left',
+        text: `${item.priceStr} →`,
+        offsets: [4, bodyHalfW],
+      },
+    ];
+
+    let best: {
+      text: string;
+      x: number;
+      y: number;
+      tw: number;
+      box: ChartObstacleBox;
+      siblingOverlap: number;
+      selfWickOverlap: number;
+      obstacleHits: number;
+      obstacleOverlap: number;
+      sidePenalty: number;
+      distScore: number;
+    } | null = null;
+
+    for (const s of sides) {
+      const tw = measureTextWidth(s.text);
+      const maxX = Math.max(4, candlePlotW - tw - 4);
+      const sidePenalty = s.side === preferredSide ? 0 : 1;
+
+      for (const offset of Array.from(new Set(s.offsets))) {
+        const rawX = s.side === 'right' ? item.cx + offset : item.cx - tw - offset;
+        const x = clamp(rawX, 4, maxX);
+
+        for (const y of candidateYs) {
+          const tightBox: ChartObstacleBox = {
+            x1: x,
+            x2: x + tw,
+            y1: y - 9,
+            y2: y + 2,
+          };
+          const paddedBox: ChartObstacleBox = {
+            x1: x - 2,
+            x2: x + tw + 2,
+            y1: y - 11,
+            y2: y + 3,
+          };
+
+          let siblingOverlap = 0;
+          for (const placed of placedBoxes) {
+            siblingOverlap += rectIntersectionArea(
+              paddedBox.x1,
+              paddedBox.y1,
+              paddedBox.x2,
+              paddedBox.y2,
+              placed.x1,
+              placed.y1,
+              placed.x2,
+              placed.y2,
+            );
+          }
+
+          let obstacleHits = 0;
+          let obstacleOverlap = 0;
+          for (const obs of obstacles) {
+            const area = rectIntersectionArea(
+              tightBox.x1,
+              tightBox.y1,
+              tightBox.x2,
+              tightBox.y2,
+              obs.x1,
+              obs.y1,
+              obs.x2,
+              obs.y2,
+            );
+            if (area > 0) {
+              obstacleHits += 1;
+              obstacleOverlap += area;
+            }
+          }
+
+          const selfWickOverlap =
+            x <= item.cx + 1 && x + tw >= item.cx - 1 && y >= item.py - 12 && y <= item.py + 12
+              ? 1
+              : 0;
+          const distScore = Math.abs(y - primaryY) + Math.abs(x - rawX) * 0.5 + (offset > 4 ? 1 : 0);
+
+          const candidate = {
+            text: s.text,
+            x,
+            y,
+            tw,
+            box: paddedBox,
+            siblingOverlap,
+            selfWickOverlap,
+            obstacleHits,
+            obstacleOverlap,
+            sidePenalty,
+            distScore,
+          };
+
+          const isBetter = (() => {
+            if (!best) return true;
+            if (candidate.siblingOverlap !== best.siblingOverlap) {
+              return candidate.siblingOverlap < best.siblingOverlap;
+            }
+            if (candidate.selfWickOverlap !== best.selfWickOverlap) {
+              return candidate.selfWickOverlap < best.selfWickOverlap;
+            }
+            if (candidate.obstacleHits !== best.obstacleHits) {
+              return candidate.obstacleHits < best.obstacleHits;
+            }
+            if (candidate.obstacleOverlap !== best.obstacleOverlap) {
+              return candidate.obstacleOverlap < best.obstacleOverlap;
+            }
+            const candVertDiff = Math.abs(y - primaryY);
+            const bestVertDiff = Math.abs(best.y - primaryY);
+            if (Math.abs(candVertDiff - bestVertDiff) > 4) {
+              return candVertDiff < bestVertDiff;
+            }
+            if (candidate.sidePenalty !== best.sidePenalty) {
+              return candidate.sidePenalty < best.sidePenalty;
+            }
+            return candidate.distScore < best.distScore;
+          })();
+          if (isBetter) {
+            best = candidate;
+          }
+        }
+      }
+    }
+
+    if (best) {
+      placedBoxes.push(best.box);
+      layouts.push({
+        kind: item.kind,
+        text: best.text,
+        x: best.x,
+        y: best.y,
+        tw: best.tw,
+        box: best.box,
+      });
+    }
+  }
+
+  return layouts;
+}
