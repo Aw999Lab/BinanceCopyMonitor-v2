@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redact } from './lib/redact.mjs';
+import { parseCliArgs } from '../lib/cli-args.mjs';
 
 const REPO = 'Aw999Lab/bcm-terminal';
 
@@ -40,16 +41,11 @@ export function summarizeErrorZh(norm) {
 }
 
 function parseArgs(argv) {
-  let reportPath = '';
-  let dryRun = false;
-  let latestTagOverride = '';
-  let skipReleaseCheck = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--report' && argv[i + 1]) reportPath = argv[i + 1];
-    if (argv[i] === '--dry-run') dryRun = true;
-    if (argv[i] === '--latest-tag' && argv[i + 1]) latestTagOverride = argv[i + 1];
-    if (argv[i] === '--skip-release-check') skipReleaseCheck = true;
-  }
+  const { values } = parseCliArgs(argv, { flags: ['dry-run', 'skip-release-check'] });
+  const reportPath = typeof values.report === 'string' ? values.report : '';
+  const dryRun = Boolean(values['dry-run']);
+  const latestTagOverride = typeof values['latest-tag'] === 'string' ? values['latest-tag'] : '';
+  const skipReleaseCheck = Boolean(values['skip-release-check']);
   if (!reportPath) {
     throw new Error('--report <path/to/report.json> is required');
   }

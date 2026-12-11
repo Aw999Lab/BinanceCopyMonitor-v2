@@ -5,7 +5,19 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+$isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
+$cargoHomeDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    $homeRoot = if ($isWinHost) { $env:USERPROFILE } else { $env:HOME }
+    if (-not [string]::IsNullOrWhiteSpace($homeRoot)) { Join-Path $homeRoot ".cargo" } else { $null }
+}
+if ($cargoHomeDir) {
+    $cargoBinDir = Join-Path $cargoHomeDir "bin"
+    if (Test-Path -LiteralPath $cargoBinDir) {
+        $env:PATH = "$cargoBinDir$([System.IO.Path]::PathSeparator)$env:PATH"
+    }
+}
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $hadCargoTargetDir = Test-Path Env:CARGO_TARGET_DIR
@@ -16,8 +28,6 @@ $hadCargoBuildJobs = Test-Path Env:CARGO_BUILD_JOBS
 $prevCargoBuildJobs = $env:CARGO_BUILD_JOBS
 $hadVitestMaxWorkers = Test-Path Env:BCM_VITEST_MAX_WORKERS
 $prevVitestMaxWorkers = $env:BCM_VITEST_MAX_WORKERS
-$hadSccacheBaseDirs = Test-Path Env:SCCACHE_BASEDIRS
-$prevSccacheBaseDirs = $env:SCCACHE_BASEDIRS
 $bgThrottle = ($env:BCM_BG_THROTTLE -eq "1") -or ($RepoRoot -match '[\\/]\.worktrees[\\/]')
 Push-Location $RepoRoot
 try {
@@ -100,7 +110,7 @@ try {
                 }
                 if ($onlyCrateFiles -and $crateSet.Count -gt 0) {
                     $affectedCrates = @(Resolve-RustAffectedCrates -RepoRoot $RepoRoot -ChangedCrates @($crateSet))
-                    $allWorkspaceCrates = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "src-tauri\crates") -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+                    $allWorkspaceCrates = @(Get-ChildItem -LiteralPath (Join-Path (Join-Path $RepoRoot "src-tauri") "crates") -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
                     if ($affectedCrates.Count -gt 0 -and ($allWorkspaceCrates.Count -eq 0 -or $affectedCrates.Count -lt $allWorkspaceCrates.Count)) {
                         $rustScopeArgs = @()
                         foreach ($cr in $affectedCrates) {
@@ -134,7 +144,6 @@ try {
     Write-Host ("==> [1&3/6] Running typecheck & bundle build in parallel ({0})..." -f (($feSteps | ForEach-Object { $_.Script }) -join ', ')) -ForegroundColor Cyan
 
     $feJobs = @()
-    $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
     try {
         for ($i = 0; $i -lt $feSteps.Count; $i++) {
             $step = $feSteps[$i]
@@ -254,11 +263,6 @@ try {
         $env:BCM_VITEST_MAX_WORKERS = $prevVitestMaxWorkers
     } else {
         Remove-Item Env:BCM_VITEST_MAX_WORKERS -ErrorAction SilentlyContinue
-    }
-    if ($hadSccacheBaseDirs) {
-        $env:SCCACHE_BASEDIRS = $prevSccacheBaseDirs
-    } else {
-        Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

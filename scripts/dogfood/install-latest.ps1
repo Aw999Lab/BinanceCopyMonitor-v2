@@ -13,10 +13,14 @@ $ErrorActionPreference = "Stop"
 
 $usePortable = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
-$cleanupLib = Join-Path $PSScriptRoot "lib\cleanup.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
+$cleanupLib = [System.IO.Path]::Combine($PSScriptRoot, "lib", "cleanup.ps1")
 if (Test-Path -LiteralPath $cleanupLib) {
     . $cleanupLib
+}
+$isWinHost = Test-IsWindowsHost
+if (-not $usePortable -and -not $isWinHost) {
+    throw "-Installer mode (NSIS) is only supported on Windows; omit -Installer for sandbox portable mode."
 }
 
 function Assert-ReleaseAssetSha256 {
@@ -72,10 +76,37 @@ if ([string]::IsNullOrWhiteSpace($targetTag) -or $targetTag -notmatch '^v\d+\.\d
     throw "Failed to resolve valid target release tag for $Repo (got '$targetTag')"
 }
 
+function Get-BcmOsArch {
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        try {
+            if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
+                return "arm64"
+            }
+            return "amd64"
+        } catch {
+            # Fall back to processor architecture env vars below
+        }
+    }
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+        return "arm64"
+    }
+    return "amd64"
+}
+
 if ($usePortable) {
     $StateFile = Join-Path $RunsDir "sandbox.json"
     $targetBinDir = Join-Path $BinDir $targetTag
-    $targetExe = Join-Path $targetBinDir "binance-copy-monitor.exe"
+    $osArch = Get-BcmOsArch
+    if ($isWinHost) {
+        $assetFileName = "BinanceCopyMonitor-v2-windows-$osArch.exe"
+        $targetExe = Join-Path $targetBinDir "binance-copy-monitor.exe"
+    } elseif ($IsMacOS) {
+        $assetFileName = "BinanceCopyMonitor-v2-darwin-$osArch.zip"
+        $targetExe = [System.IO.Path]::Combine($targetBinDir, "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")
+    } else {
+        $assetFileName = "BinanceCopyMonitor-v2-linux-$osArch"
+        $targetExe = Join-Path $targetBinDir "binance-copy-monitor"
+    }
 
     if (-not $Force -and (Test-Path $StateFile)) {
         try {
@@ -101,21 +132,42 @@ if ($usePortable) {
     if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
     New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
-    $assetFileName = "BinanceCopyMonitor-v2-windows-amd64.exe"
     try {
-        Write-Host "==> Downloading $targetTag portable Windows amd64 binary..." -ForegroundColor Cyan
+        Write-Host "==> Downloading $targetTag portable binary ($assetFileName)..." -ForegroundColor Cyan
         gh release download $targetTag --repo $Repo --pattern $assetFileName --dir $dlDir
         if ($LASTEXITCODE -ne 0) {
-            throw "gh release download failed for $targetTag portable binary"
+            throw "gh release download failed for $targetTag portable binary ($assetFileName)"
         }
 
-        $dlExe = Get-ChildItem $dlDir -Filter $assetFileName | Select-Object -First 1
-        if (-not $dlExe) {
+        $dlAsset = Get-ChildItem $dlDir -Filter $assetFileName | Select-Object -First 1
+        if (-not $dlAsset) {
             throw "No $assetFileName found in $dlDir"
         }
-        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name -AllowMissingChecksums:$AllowMissingChecksums
+        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlAsset.FullName -AssetName $dlAsset.Name -AllowMissingChecksums:$AllowMissingChecksums
 
-        Move-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
+        if ($IsMacOS -and $assetFileName.EndsWith(".zip")) {
+            $existingAppBundle = Join-Path $targetBinDir "BCM Terminal.app"
+            if (Test-Path -LiteralPath $existingAppBundle) {
+                Remove-Item -LiteralPath $existingAppBundle -Recurse -Force
+            }
+            if (Get-Command ditto -ErrorAction SilentlyContinue) {
+                & ditto -x -k $dlAsset.FullName $targetBinDir
+            } else {
+                & unzip -oq $dlAsset.FullName -d $targetBinDir
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to extract $assetFileName into $targetBinDir"
+            }
+            if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+                throw "Extracted macOS app binary missing at $targetExe"
+            }
+            & chmod +x $targetExe
+        } else {
+            Move-Item -LiteralPath $dlAsset.FullName -Destination $targetExe -Force
+            if (-not $isWinHost) {
+                & chmod +x $targetExe
+            }
+        }
     } finally {
         if (Test-Path -LiteralPath $dlDir) {
             Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -128,15 +180,23 @@ if ($usePortable) {
     if ($runningProc) {
         $runningInst = Get-SandboxInstance -RepoRoot $RepoRoot
         if ($runningInst -and $runningInst.exe_path) {
-            $runningTagDir = Split-Path -Leaf (Split-Path -Parent ([string]$runningInst.exe_path))
+            $instDir = Split-Path -Parent ([string]$runningInst.exe_path)
+            if ($IsMacOS -and $instDir -match '\.app[\\/]Contents[\\/]MacOS$') {
+                $instDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $instDir))
+            }
+            $runningTagDir = Split-Path -Leaf $instDir
             if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
         }
     }
-    if ((($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows) -and (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue)) {
+    if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
         try {
             foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
                 if ($sp.ExecutablePath) {
-                    $spTagDir = Split-Path -Leaf (Split-Path -Parent ([string]$sp.ExecutablePath))
+                    $spDir = Split-Path -Parent ([string]$sp.ExecutablePath)
+                    if ($IsMacOS -and $spDir -match '\.app[\\/]Contents[\\/]MacOS$') {
+                        $spDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $spDir))
+                    }
+                    $spTagDir = Split-Path -Leaf $spDir
                     if ($spTagDir) { $preserveTags.Add($spTagDir) }
                 }
             }
@@ -170,7 +230,7 @@ if ($usePortable) {
 
 # Explicit -Installer mode (never used by default sandbox dogfooding)
 $StateFile = Join-Path $RunsDir "installed.json"
-$tauriConfPath = Join-Path $RepoRoot "src-tauri\crates\bcm-app\tauri.conf.json"
+$tauriConfPath = [System.IO.Path]::Combine($RepoRoot, "src-tauri", "crates", "bcm-app", "tauri.conf.json")
 $productName = "BCM Terminal"
 if (Test-Path $tauriConfPath) {
     $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
@@ -188,9 +248,9 @@ function Resolve-InstalledExe {
     $candidates = @()
     foreach ($p in $productNames) {
         $candidates += @(
-            (Join-Path $env:LOCALAPPDATA "$p\binance-copy-monitor.exe"),
-            (Join-Path $env:ProgramFiles "$p\binance-copy-monitor.exe"),
-            (Join-Path ${env:ProgramFiles(x86)} "$p\binance-copy-monitor.exe")
+            ([System.IO.Path]::Combine($env:LOCALAPPDATA, $p, "binance-copy-monitor.exe")),
+            ([System.IO.Path]::Combine($env:ProgramFiles, $p, "binance-copy-monitor.exe")),
+            ([System.IO.Path]::Combine(${env:ProgramFiles(x86)}, $p, "binance-copy-monitor.exe"))
         ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) }
     }
     if ($candidates.Count -gt 0) {

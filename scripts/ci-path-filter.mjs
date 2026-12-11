@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { parseCliArgs } from './lib/cli-args.mjs';
 
 const RUST_OR_INFRA_PATTERNS = [
   /^src-tauri\//,
@@ -15,6 +16,8 @@ const RUST_OR_INFRA_PATTERNS = [
 
 const WINDOWS_SCRIPT_PATTERNS = [
   /^scripts\/dogfood\/.*\.ps1$/,
+  /^scripts\/dogfood\/.*\.test\.mjs$/,
+  /^scripts\/release\.test\.mjs$/,
 ];
 
 const FRONTEND_OR_SCRIPT_PATTERNS = [
@@ -126,20 +129,8 @@ export function readChangedFilesFromGit({ base, head, eventName = '' }) {
   }
 }
 
-function parseArgs(argv) {
-  const parsed = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith('--') && i + 1 < argv.length) {
-      parsed[arg.slice(2)] = argv[i + 1];
-      i += 1;
-    }
-  }
-  return parsed;
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = parseArgs(process.argv.slice(2));
+  const { values: args } = parseCliArgs(process.argv.slice(2));
   const eventName = args.event || process.env.GITHUB_EVENT_NAME || '';
   const files = args['files-file']
     ? fs.readFileSync(args['files-file'], 'utf8').split(/\r?\n/).filter(Boolean)

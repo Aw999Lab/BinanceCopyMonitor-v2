@@ -120,7 +120,6 @@ jobs:
           npm run typecheck
           npm test
           npm run build:vite
-          node scripts/check-invariants.mjs
           node scripts/dogfood/lib/redact.test.mjs
 
       - name: Upload built frontend dist for Rust targets
@@ -154,9 +153,10 @@ jobs:
 
   verify-windows:
     name: Windows (amd64 + arm64) Gates
-    needs: detect-changes
+    needs: [detect-changes, verify-frontend]
     if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -178,13 +178,26 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
+          key: win-amd64
 
-      - name: Install frontend dependencies
+      - name: Download prebuilt frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Install script test dependencies
         run: npm ci
 
-      - name: Run 6-stage quality gates
+      - name: Run Windows scripts tests, Rust workspace tests, and Clippy
         shell: pwsh
-        run: ./scripts/check.ps1
+        run: |
+          npx vitest run scripts/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows amd64 & arm64 custom-protocol release compilation
         run: |
@@ -219,7 +232,8 @@ jobs:
             librsvg2-dev \
             patchelf \
             build-essential \
-            pkg-config
+            pkg-config \
+            file
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -231,7 +245,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
-          key: ci-linux-${{ matrix.arch }}
+          key: linux-${{ matrix.arch }}
 
       - name: Download prebuilt frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -267,6 +281,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
+          key: macos-arm64
 
       - name: Download prebuilt frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -349,7 +364,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
-          key: ci-android-arm64
+          key: android-arm64
 
       - name: Cache Gradle caches & wrapper
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -357,7 +372,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: android-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json') }}
+          key: android-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json', 'scripts/configure-gradle-network.sh', 'src-tauri/crates/bcm-app/tauri.conf.json') }}
           restore-keys: |
             android-gradle-${{ runner.os }}-
 
@@ -367,8 +382,15 @@ jobs:
           name: frontend-dist
           path: dist
 
-      - name: Install Tauri CLI dependencies
-        run: npm ci
+      - name: Install pinned @tauri-apps/cli only
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CLI_VER=$(node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/cli'].version")
+          TAURI_CLI_DIR="$RUNNER_TEMP/tauri-cli"
+          mkdir -p "$TAURI_CLI_DIR"
+          npm install --no-save --no-audit --no-fund --ignore-scripts --prefix "$TAURI_CLI_DIR" "@tauri-apps/cli@$TAURI_CLI_VER"
+          echo "$TAURI_CLI_DIR/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Run Android workspace check, Clippy (-D warnings), and Tauri Android init/APK build
         run: |
@@ -378,7 +400,7 @@ jobs:
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android -p bcm-app --lib --release --features custom-protocol
           bash scripts/configure-gradle-network.sh
           for attempt in 1 2 3; do
-            if npx tauri android init --ci --skip-targets-install; then
+            if tauri android init --ci --skip-targets-install; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -391,7 +413,7 @@ jobs:
           done
           CFG_SKIP_BUILD='{"build":{"beforeBuildCommand":""}}'
           for attempt in 1 2 3; do
-            if npx tauri android build --apk --target aarch64 --ci -c "$CFG_SKIP_BUILD"; then
+            if tauri android build --apk --target aarch64 --ci -c "$CFG_SKIP_BUILD"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

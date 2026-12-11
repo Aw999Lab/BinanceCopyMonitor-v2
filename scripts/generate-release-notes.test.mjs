@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildReleaseNotes,
   buildUpdaterSummary,
+  findNonChineseUserCommits,
   readAndroidSigningMode,
 } from './generate-release-notes.mjs';
 
@@ -171,5 +172,34 @@ describe('generate-release-notes', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('detects non-Chinese user-facing commits and enforces --strict-zh guardrail (#470)', () => {
+    const commits = [
+      { sha: '1111111', subject: 'chore(audit): internal english audit entry' },
+      { sha: '2222222', subject: 'fix(copy): 修复实时持仓均价显示' },
+      { sha: '3333333', subject: 'fix(ui): 优化 WebView2 启动速度' },
+      { sha: '4444444', subject: 'fix(copy): fix race condition in copy poller' },
+      { sha: '5555555', subject: 'feat: add new chart indicator' },
+    ];
+
+    const offenders = findNonChineseUserCommits(commits);
+    expect(offenders.map((c) => c.sha)).toEqual(['4444444', '5555555']);
+
+    expect(() =>
+      buildReleaseNotes({
+        tag: 'v0.5.29',
+        commits,
+        strictZh: true,
+      }),
+    ).toThrow(/4444444/);
+
+    expect(() =>
+      buildUpdaterSummary({
+        tag: 'v0.5.29',
+        commits,
+        strictZh: true,
+      }),
+    ).toThrow(/5555555/);
   });
 });

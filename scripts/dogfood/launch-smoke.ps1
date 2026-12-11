@@ -13,16 +13,24 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$ExePath = (Resolve-Path $Exe).Path
+$ExePath = (Resolve-Path -LiteralPath $Exe).Path
+if ((($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) -and ($ExePath -match '\.app$') -and (Test-Path -LiteralPath $ExePath -PathType Container)) {
+    $bundleBin = [System.IO.Path]::Combine($ExePath, "Contents", "MacOS", "binance-copy-monitor")
+    if (Test-Path -LiteralPath $bundleBin -PathType Leaf) {
+        $ExePath = $bundleBin
+    }
+}
 $ExeName = [System.IO.Path]::GetFileName($ExePath)
 
-. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+. ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
+$isWinHost = Test-IsWindowsHost
+$checkCdpScript = [System.IO.Path]::Combine($PSScriptRoot, "lib", "check-cdp.mjs")
 if (-not (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) -and $env:BCM_DOGFOOD_NO_NPM_INSTALL -eq "1") {
     Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and auto-install is disabled (BCM_DOGFOOD_NO_NPM_INSTALL=1)." -ForegroundColor Yellow
     exit 2
 }
 
-$activePeer = Get-ConcurrentDogfoodProcess -Port $Port
+$activePeer = Get-ConcurrentDogfoodProcess -Port $Port -RepoRoot $RepoRoot
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0})." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
@@ -58,7 +66,7 @@ if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
     $existing = Get-SandboxProcess -RepoRoot $RepoRoot
     if ($existing -and (Test-SandboxInstanceMatches -Instance $existingInst -ExePath $ExePath -Port $Port) -and (Test-CdpListening -CdpPort $Port)) {
         Write-Host "==> Reusing running CDP-enabled sandbox instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
-        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
+        $checkOut = & $nodePath $checkCdpScript --port $Port --timeout 10000 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Host $checkOut -ForegroundColor Green
             exit 0
@@ -74,7 +82,7 @@ if ($Sandbox -and ($ForceRestart -or $StopAfterSmoke)) {
     Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 }
 
-$logDir = Join-Path $RepoRoot "dogfood-runs\tmp"
+$logDir = [System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "tmp")
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $stdoutFile = Join-Path $logDir "smoke-$stamp.stdout.log"
@@ -84,8 +92,10 @@ $prevWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $prevWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
 $prevBcmProfile = $env:BCM_PROFILE
 
-$dogfoodWebViewDir = Join-Path $RepoRoot "dogfood-runs\webview2-$Port"
-New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
+$dogfoodWebViewDir = [System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "webview2-$Port")
+if ($isWinHost) {
+    New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
+}
 
 $webviewArgsValue = if ($Sandbox) {
     "--remote-debugging-port=$Port --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
@@ -95,8 +105,10 @@ $webviewArgsValue = if ($Sandbox) {
 if ($Sandbox) {
     $env:BCM_PROFILE = if ($StopAfterSmoke -or $Port -ne 9333) { "dogfood-smoke-$Port" } else { "dogfood" }
 }
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $webviewArgsValue
-$env:WEBVIEW2_USER_DATA_FOLDER = $dogfoodWebViewDir
+if ($isWinHost) {
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $webviewArgsValue
+    $env:WEBVIEW2_USER_DATA_FOLDER = $dogfoodWebViewDir
+}
 $launchStart = Get-Date
 
 function Test-WindowsAdministrator {
@@ -168,11 +180,13 @@ function Stop-SmokeTargetAndWebView {
     if ($AppProc -and (-not $AppProc.HasExited)) {
         Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue
     }
-    $wvPattern = "dogfood-runs[\\/]webview2-{0}(?:[\\/\s`"']|$)" -f $TargetPort
-    $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match $wvPattern })
-    foreach ($wv in $wvProcs) {
-        Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
+    if (Test-IsWindowsHost) {
+        $wvPattern = "dogfood-runs[\\/]webview2-{0}(?:[\\/\s`"']|$)" -f $TargetPort
+        $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match $wvPattern })
+        foreach ($wv in $wvProcs) {
+            Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -183,7 +197,7 @@ function Invoke-CdpHealthCheck {
         [int]$TimeoutMs,
         $AppProc
     )
-    $out = & $NodeExe (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $CdpPort --timeout $TimeoutMs 2>&1
+    $out = & $NodeExe $checkCdpScript --port $CdpPort --timeout $TimeoutMs 2>&1
     $exitCode = $LASTEXITCODE
     $text = ($out -join "`n")
     if ($exitCode -ne 0 -and (Test-NodeModuleMissingError -OutputText $text)) {
@@ -269,7 +283,9 @@ try {
             }
         }
         if (-not $cdpVerified) {
-            if ($CdpBestEffort) {
+            if (-not $isWinHost) {
+                Write-Host "INFO: Chromium CDP is unavailable on non-Windows WKWebView/WebKitGTK; process launch & panic-free survival verified for PID=$($proc.Id) (${Seconds}s)." -ForegroundColor Cyan
+            } elseif ($CdpBestEffort) {
                 Write-Warning "CDP endpoint 127.0.0.1:$Port did not respond in CdpBestEffort mode, but process PID=$($proc.Id) survived ${Seconds}s."
             } else {
                 $failedReason = "CDP endpoint 127.0.0.1:$Port unreachable or #root empty after ${Seconds}s. Details: $cdpOutput"

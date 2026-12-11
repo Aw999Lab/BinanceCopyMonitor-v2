@@ -23,17 +23,22 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
 
-. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
-$cleanupLib = Join-Path $PSScriptRoot "lib\cleanup.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
+$cleanupLib = [System.IO.Path]::Combine($PSScriptRoot, "lib", "cleanup.ps1")
 if (Test-Path -LiteralPath $cleanupLib) {
     . $cleanupLib
+}
+$isWinHost = Test-IsWindowsHost
+if ($Installer -and -not $isWinHost) {
+    Write-Host "BLOCKED: -Installer mode (NSIS) is only supported on Windows; omit -Installer for sandbox mode." -ForegroundColor Yellow
+    exit 2
 }
 if ($useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)) {
     Write-Host "BLOCKED: Active AI User session lock detected (.ai-user.lock). Skipping overlapping run." -ForegroundColor Yellow
     exit 2
 }
 
-$activePeer = Get-ConcurrentDogfoodProcess -Port $Port
+$activePeer = Get-ConcurrentDogfoodProcess -Port $Port -RepoRoot $RepoRoot
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
@@ -141,9 +146,9 @@ try {
                 Write-Warning ("Corrupted state file {0}; ignoring cached path ({1})" -f $stateFile, $_)
             }
         }
-        if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox) {
+        if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox -and $isWinHost) {
             foreach ($dirName in @("BCM Terminal", "Binance")) {
-                $fallback = Join-Path $env:LOCALAPPDATA "$dirName\binance-copy-monitor.exe"
+                $fallback = [System.IO.Path]::Combine($env:LOCALAPPDATA, $dirName, "binance-copy-monitor.exe")
                 if (Test-Path $fallback) {
                     $exePath = $fallback
                     break
@@ -232,8 +237,40 @@ try {
         exit 1
     }
 
+    $checkCdpScript = [System.IO.Path]::Combine($PSScriptRoot, "lib", "check-cdp.mjs")
     if ($useSandbox) {
-        & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 --require-sandbox | Out-Null
+        $cdpListening = $false
+        try {
+            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/list" -TimeoutSec 2
+            $cdpListening = ($null -ne $resp)
+        } catch {
+            $cdpListening = $false
+        }
+        if ((-not $isWinHost) -and (-not $cdpListening)) {
+            Write-Warning "Native macOS WKWebView / Linux WebKitGTK does not expose Chromium CDP; marking run cdp-unsupported without filing issues."
+            $cdpUnsupReport = [ordered]@{
+                runId = $RunId
+                version = $targetTag
+                exePath = $exePath
+                startedAt = (Get-Date).ToUniversalTime().ToString("o")
+                finishedAt = (Get-Date).ToUniversalTime().ToString("o")
+                status = "cdp-unsupported"
+                consoleErrors = @()
+                pageErrors = @()
+                scenarios = @()
+            }
+            Write-Utf8Atomic -Path $reportPath -Content ($cdpUnsupReport | ConvertTo-Json -Depth 4)
+            $cdpUnsupSummary = @(
+                "# Dogfood Run ``$RunId``",
+                "",
+                "- **Version**: ``$targetTag``",
+                "- **Status**: **CDP-UNSUPPORTED**",
+                "- **Note**: Native non-Windows WebView does not expose Chromium CDP; launch smoke passed and UI scenarios were skipped."
+            ) -join "`n"
+            Write-Utf8Atomic -Path $summaryPath -Content ($cdpUnsupSummary + "`n")
+            exit 0
+        }
+        & $nodePath $checkCdpScript --port $Port --timeout 10000 --require-sandbox | Out-Null
         if ($LASTEXITCODE -eq 3) {
             $sandboxUnsupported = $true
             Write-Warning "Connected release ($targetTag) does not expose 试用分身 badge; marking run sandbox-unsupported without filing issues or killing processes."
@@ -273,9 +310,8 @@ try {
     $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
     if (-not $aliveProc -and (Test-Path $reportPath)) {
         $exitDiag = Get-SandboxExitDiagnostics -RepoRoot $RepoRoot -Port $Port
-        $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
         $midAiUser = $useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)
-        $midPeer = if ($isWinHost) { @(Get-ConcurrentDogfoodProcess -Port $Port) } else { @() }
+        $midPeer = @(Get-ConcurrentDogfoodProcess -Port $Port -RepoRoot $RepoRoot)
         if (-not $exitDiag.HasPanic -and -not $exitDiag.HasCrash -and ($midAiUser -or $midPeer.Count -gt 0)) {
             Write-Host "BLOCKED: Concurrent AI User or dogfood/smoke interference detected while sandbox exited; skipping false failure report." -ForegroundColor Yellow
             Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue

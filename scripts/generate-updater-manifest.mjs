@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
+import { parseCliArgs } from './lib/cli-args.mjs';
 
 export const DEFAULT_REPO = 'Aw999Lab/bcm-terminal';
 
@@ -69,20 +70,8 @@ export function buildUpdaterManifest({
   };
 }
 
-function parseCliArgs(argv) {
-  const parsed = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith('--') && i + 1 < argv.length) {
-      parsed[arg.slice(2)] = argv[i + 1];
-      i += 1;
-    }
-  }
-  return parsed;
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = parseCliArgs(process.argv.slice(2));
+  const { values: args } = parseCliArgs(process.argv.slice(2));
   const dir = args.dir || 'release-assets';
   const rawTag = args.tag || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const outPath = args.out || path.join(dir, 'latest.json');

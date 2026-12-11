@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connectMainPage } from './lib/cdp.mjs';
 import { readJsonSafe, writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { parseCliArgs } from '../lib/cli-args.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
@@ -14,16 +15,8 @@ const ELEMENT_SELECTOR =
   'button, a, input, select, textarea, [role="button"], [role="tab"], .ct-card, .sq-post-card, .ac-lesson-item';
 
 function parseCli(argv) {
-  let port = 9333;
-  const positional = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--port' && argv[i + 1]) {
-      port = Number(argv[i + 1]);
-      i += 1;
-    } else {
-      positional.push(argv[i]);
-    }
-  }
+  const { values, positional } = parseCliArgs(argv);
+  const port = values.port ? Number(values.port) : 9333;
   const [cmd, ...rest] = positional;
   if (!cmd) {
     throw new Error(

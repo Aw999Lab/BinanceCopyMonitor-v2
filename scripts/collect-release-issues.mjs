@@ -6,6 +6,7 @@ import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { findPreviousTag } from './generate-release-notes.mjs';
 import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
+import { parseCliArgs } from './lib/cli-args.mjs';
 
 const ISSUE_REF_RE = /(?:^|[^\w&])#([1-9]\d*)(?![0-9a-fA-F])/g;
 
@@ -179,41 +180,21 @@ export function formatPendingIssuesMarkdown({
   return `${lines.join('\n')}\n`;
 }
 
-function parseCliArgs(argv) {
-  const parsed = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--query-gh') {
-      parsed['query-gh'] = 'true';
-      continue;
-    }
-    if (arg === '--allow-head-fallback') {
-      parsed['allow-head-fallback'] = 'true';
-      continue;
-    }
-    if (arg.startsWith('--') && i + 1 < argv.length) {
-      parsed[arg.slice(2)] = argv[i + 1];
-      i += 1;
-    }
-  }
-  return parsed;
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const args = parseCliArgs(process.argv.slice(2));
+  const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['query-gh', 'allow-head-fallback'] });
   const rawTag = args.tag || process.env.RESOLVED_TAG || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const { tag } = normalizeTagAndVersion(rawTag);
   const repo = args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO;
   const prevTag = args['prev-tag'] !== undefined ? args['prev-tag'] : findPreviousTag(tag);
   const commits = collectCommitsWithBodiesSince(prevTag, tag, 300, {
-    allowHeadFallback: args['allow-head-fallback'] === 'true',
+    allowHeadFallback: args['allow-head-fallback'] === true || args['allow-head-fallback'] === 'true',
   });
   const candidateNumbers = extractCandidateIssueNumbers(commits);
 
   let queriedGitHub = false;
   let openIssues = [];
   let queryError = '';
-  if (args['query-gh'] === 'true' && candidateNumbers.length > 0) {
+  if ((args['query-gh'] === true || args['query-gh'] === 'true') && candidateNumbers.length > 0) {
     const res = queryOpenIssuesViaGh({ repo });
     queriedGitHub = res.ok;
     openIssues = res.openIssues;

@@ -3,14 +3,15 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connectMainPage, prepareScenarioPage } from './lib/cdp.mjs';
 import { writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { parseCliArgs } from '../lib/cli-args.mjs';
 
 function parseArgs(argv) {
-  const args = { port: 9333, outDir: '', version: 'unknown' };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--port' && argv[i + 1]) args.port = Number(argv[i + 1]);
-    if (argv[i] === '--out' && argv[i + 1]) args.outDir = argv[i + 1];
-    if (argv[i] === '--version' && argv[i + 1]) args.version = argv[i + 1];
-  }
+  const { values } = parseCliArgs(argv);
+  const args = {
+    port: values.port ? Number(values.port) : 9333,
+    outDir: typeof values.out === 'string' ? values.out : '',
+    version: typeof values.version === 'string' ? values.version : 'unknown',
+  };
   if (!args.outDir) {
     throw new Error('--out <runDir> is required');
   }

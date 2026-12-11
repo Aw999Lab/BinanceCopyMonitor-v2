@@ -780,3 +780,193 @@ describe('dogfood sandbox exit diagnostics & orphan cleanup (#410, #435)', () =>
     expect(runPs1).toMatch(/Test-AiUserLockActive[\s\S]{0,400}exit 2/);
   });
 });
+
+describe.skipIf(!PWSH_BIN)('cross-platform macOS/Unix dogfood & smoke-launch compatibility (#443)', () => {
+  it('runs concurrency.ps1 process helpers cleanly without Get-CimInstance/Get-WinEvent failures', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const psCmd = `
+      $ErrorActionPreference = 'Stop';
+      . '${escapePsSingleQuote(scriptPath)}';
+      $anc = @(Get-BcmAncestorProcessIds);
+      $peers = @(Get-ConcurrentDogfoodProcess -Port 9333);
+      $sbx = @(Get-SandboxExeProcesses -RepoRoot '${escapePsSingleQuote(path.resolve(DOGFOOD_DIR, '..', '..'))}');
+      $ev = @(Get-RecentCrashEvents);
+      $pwsh = Resolve-SystemPwsh;
+      $node = Resolve-SystemNode;
+      $npm = Resolve-SystemNpm -NodePath $node;
+      $pwDir = Find-PlaywrightCoreDir -RepoRoot '${escapePsSingleQuote(path.resolve(DOGFOOD_DIR, '..', '..'))}';
+      [pscustomobject]@{
+        ancCount = $anc.Count
+        peersCount = $peers.Count
+        sbxCount = $sbx.Count
+        evCount = $ev.Count
+        hasPwsh = [bool]$pwsh
+        hasNode = [bool]$node
+        hasNpm = [bool]$npm
+        hasPwDir = [bool]$pwDir
+      } | ConvertTo-Json -Compress
+    `;
+    const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    const parsed = JSON.parse((res.stdout || '').trim().split(/\r?\n/).pop());
+    expect(parsed.ancCount).toBeGreaterThanOrEqual(1);
+    expect(parsed.hasPwsh).toBe(true);
+    expect(parsed.hasNode).toBe(true);
+    expect(parsed.hasNpm).toBe(true);
+    expect(parsed.hasPwDir).toBe(true);
+  });
+
+  it('runs scripts/smoke-launch.ps1 cleanly on current OS for both survival and second-instance handover', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-smoke-xplat-'));
+    try {
+      const smokePs1 = path.join(DOGFOOD_DIR, '..', 'smoke-launch.ps1');
+      let dummyExe;
+      if (process.platform === 'win32') {
+        // On Windows, test a tiny node-based cmd wrapper? smoke-launch uses Start-Process directly; skip dummy shell on Windows
+        return;
+      } else {
+        const marker = path.join(tmpDir, 'primary.lock');
+        dummyExe = path.join(tmpDir, 'binance-copy-monitor');
+        fs.writeFileSync(
+          dummyExe,
+          `#!/usr/bin/env bash
+if [ -f "${marker}" ]; then
+  exit 0
+fi
+touch "${marker}"
+trap 'rm -f "${marker}"; exit 0' TERM INT EXIT
+sleep 30
+`,
+          { mode: 0o755 },
+        );
+      }
+
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', smokePs1, '-Exe', dummyExe, '-Seconds', '2', '-CheckSecondInstance'],
+        { encoding: 'utf8', timeout: 30000 },
+      );
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status, out).toBe(0);
+      expect(out).toContain('PASS:');
+      expect(out).toContain('Second instance handed over cleanly');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs dogfood/launch-smoke.ps1 and register-task.ps1 without Windows-only cmdlet crashes on non-Windows', () => {
+    if (process.platform === 'win32') return;
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-dogfood-xplat-'));
+    try {
+      const dogfoodSub = path.join(tmpRepo, 'scripts', 'dogfood');
+      const libSub = path.join(dogfoodSub, 'lib');
+      fs.mkdirSync(libSub, { recursive: true });
+      fs.copyFileSync(path.join(DOGFOOD_DIR, 'launch-smoke.ps1'), path.join(dogfoodSub, 'launch-smoke.ps1'));
+      fs.copyFileSync(path.join(DOGFOOD_DIR, 'register-task.ps1'), path.join(dogfoodSub, 'register-task.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(libSub, 'concurrency.ps1'));
+      const pwTarget = path.join(tmpRepo, 'node_modules', 'playwright-core');
+      fs.mkdirSync(pwTarget, { recursive: true });
+      fs.writeFileSync(path.join(pwTarget, 'package.json'), '{"name":"playwright-core"}', 'utf8');
+
+      const dummyBinDir = path.join(tmpRepo, 'dogfood-runs', 'bin', 'v0.5.29');
+      fs.mkdirSync(dummyBinDir, { recursive: true });
+      const dummyExe = path.join(dummyBinDir, 'binance-copy-monitor');
+      fs.writeFileSync(dummyExe, '#!/usr/bin/env bash\ni=0\nwhile [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done\n', { mode: 0o755 });
+
+      const smokeRes = spawnSync(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodSub, 'launch-smoke.ps1'),
+          '-Sandbox',
+          '-Exe',
+          dummyExe,
+          '-Seconds',
+          '2',
+          '-StopAfterSmoke',
+          '-Port',
+          '19344',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, BCM_DOGFOOD_NO_NPM_INSTALL: '1' },
+          timeout: 30000,
+        },
+      );
+      const smokeOut = `${smokeRes.stdout || ''}\n${smokeRes.stderr || ''}`;
+      expect(smokeRes.status, smokeOut).toBe(0);
+      expect(smokeOut).toContain('LAUNCH SMOKE PASSED');
+
+      fs.copyFileSync(path.join(DOGFOOD_DIR, 'ensure-sandbox.ps1'), path.join(dogfoodSub, 'ensure-sandbox.ps1'));
+      const ensureRes = spawnSync(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodSub, 'ensure-sandbox.ps1'),
+          '-Exe',
+          dummyExe,
+          '-Seconds',
+          '1',
+          '-Port',
+          '19345',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, BCM_DOGFOOD_NO_NPM_INSTALL: '1' },
+          timeout: 30000,
+        },
+      );
+      const ensureOut = `${ensureRes.stdout || ''}\n${ensureRes.stderr || ''}`;
+      expect(ensureRes.status, ensureOut).toBe(0);
+      const ensureJson = JSON.parse((ensureRes.stdout || '').trim().split(/\r?\n/).pop());
+      expect(ensureJson.status).toBe('cdp-unsupported');
+      expect(ensureJson.sandbox).toBe(true);
+      expect(ensureJson.cdp).toBe(false);
+      expect(ensureJson.pid).toBeGreaterThan(0);
+
+      // Clean up dummy sandbox process started by ensure-sandbox.ps1
+      if (ensureJson.pid > 0) {
+        try {
+          process.kill(ensureJson.pid, 'SIGKILL');
+        } catch {
+          // already exited
+        }
+      }
+
+      // Verify Get-UnixProcessTable preserves spaces in BCM Terminal.app path
+      const spacePathRes = spawnSync(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-Command',
+          `
+          . '${escapePsSingleQuote(path.join(libSub, 'concurrency.ps1'))}';
+          $cmd = '/Applications/BCM Terminal.app/Contents/MacOS/binance-copy-monitor --port 9333';
+          if ($cmd -match '^(.+?[\\\\/]binance-copy-monitor)(?:\\s|$)') { $matches[1] }
+          `,
+        ],
+        { encoding: 'utf8', timeout: 15000 },
+      );
+      expect(spacePathRes.status).toBe(0);
+      expect((spacePathRes.stdout || '').trim()).toBe('/Applications/BCM Terminal.app/Contents/MacOS/binance-copy-monitor');
+
+      const regRes = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', path.join(dogfoodSub, 'register-task.ps1')],
+        { encoding: 'utf8', timeout: 15000 },
+      );
+      const regOut = `${regRes.stdout || ''}\n${regRes.stderr || ''}`;
+      expect(regRes.status).toBe(2);
+      expect(regOut).toContain('Windows');
+      expect(regOut).not.toContain('New-ScheduledTaskAction');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});

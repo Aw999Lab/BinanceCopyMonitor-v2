@@ -1,9 +1,83 @@
+function Test-IsWindowsHost {
+    return ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
+}
+
+function Get-UnixProcessTable {
+    if (Test-IsWindowsHost) {
+        return @()
+    }
+    $rows = @()
+    try {
+        $commByPid = @{}
+        foreach ($cLine in @(& ps -eo pid=,comm= 2>$null)) {
+            if ($cLine -match '^\s*(\d+)\s+(.+?)\s*$') {
+                $commByPid[[int]$matches[1]] = $matches[2].Trim()
+            }
+        }
+        $lines = @(& ps -eo pid=,ppid=,args= 2>$null)
+        foreach ($line in $lines) {
+            if ($line -match '^\s*(\d+)\s+(\d+)\s+(.+?)\s*$') {
+                $pidVal = [int]$matches[1]
+                $ppidVal = [int]$matches[2]
+                $cmdLine = $matches[3]
+                $comm = if ($commByPid.ContainsKey($pidVal)) { $commByPid[$pidVal] } else { "" }
+                $exeTok = if ($comm -and ($comm -match '^[\\/]')) {
+                    $comm
+                } elseif ($comm -match '^binance-copy-mo' -and ($cmdLine -match '^(.+?[\\/]binance-copy-monitor)(?:\s|$)')) {
+                    $matches[1]
+                } elseif ($comm -eq 'pwsh' -and ($cmdLine -match '^(.+?[\\/]pwsh)(?:\s|$)')) {
+                    $matches[1]
+                } elseif ($cmdLine -match '^"([^"]+)"') {
+                    $matches[1]
+                } else {
+                    ($cmdLine -split '\s+', 2)[0]
+                }
+                $rows += [pscustomobject]@{
+                    ProcessId       = $pidVal
+                    ParentProcessId = $ppidVal
+                    ProcessName     = $comm
+                    CommandLine     = $cmdLine
+                    ExecutablePath  = $exeTok
+                }
+            }
+        }
+    } catch {
+        return @()
+    }
+    return $rows
+}
+
+function Test-BcmProcessName {
+    param($Proc)
+    if ($null -eq $Proc) { return $false }
+    if ($Proc.ProcessName -eq "binance-copy-monitor" -or $Proc.ProcessName -eq "binance-copy-mo") {
+        return $true
+    }
+    try {
+        if ($Proc.Path -and ([System.IO.Path]::GetFileNameWithoutExtension($Proc.Path) -eq "binance-copy-monitor")) {
+            return $true
+        }
+    } catch {
+        # Ignore inaccessible Path
+    }
+    return $false
+}
+
 function Get-BcmAncestorProcessIds {
     param([int]$StartPid = $PID)
 
     $ids = New-Object 'System.Collections.Generic.HashSet[int]'
-    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
-        [void]$ids.Add($StartPid)
+    if (-not (Test-IsWindowsHost)) {
+        $unixMap = @{}
+        foreach ($row in (Get-UnixProcessTable)) {
+            $unixMap[[int]$row.ProcessId] = [int]$row.ParentProcessId
+        }
+        $currentPid = $StartPid
+        for ($depth = 0; $depth -lt 16 -and $currentPid -gt 0; $depth++) {
+            if (-not $ids.Add($currentPid)) { break }
+            if (-not $unixMap.ContainsKey($currentPid)) { break }
+            $currentPid = [int]$unixMap[$currentPid]
+        }
         return @($ids)
     }
     $currentPid = $StartPid
@@ -51,26 +125,80 @@ function Test-DogfoodProcessCommandLine {
     return $true
 }
 
+function Get-CanonicalRepoFamilyRoot {
+    param([string]$PathHint = "")
+    $base = if (-not [string]::IsNullOrWhiteSpace($PathHint)) {
+        $PathHint
+    } else {
+        Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+    }
+    if ([string]::IsNullOrWhiteSpace($base)) { return "" }
+    try {
+        $resolved = (Resolve-Path -LiteralPath $base -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $full = if ($resolved) { $resolved.Path } else { [System.IO.Path]::GetFullPath($base) }
+        if ($full -match '^(.+?)[\\/]\.worktrees(?:[\\/]|$)') {
+            return $matches[1]
+        }
+        return $full.TrimEnd('\', '/')
+    } catch {
+        return ""
+    }
+}
+
+function Test-CommandLineMatchesRepoFamily {
+    param(
+        [string]$CommandLine,
+        [string]$CanonicalRoot
+    )
+    if ([string]::IsNullOrWhiteSpace($CanonicalRoot) -or [string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $true
+    }
+    # If the command line references a rooted path for a scripts/*.ps1 target, ignore unrelated temp-test repos.
+    if ($CommandLine -match '(?:^|[\s"''=])((?:[A-Za-z]:[\\/]|/)[^\s"'']+?[\\/]scripts[\\/][^"'']+?\.ps1)') {
+        $scriptRef = $matches[1].Replace('/', [System.IO.Path]::DirectorySeparatorChar).Replace('\', [System.IO.Path]::DirectorySeparatorChar)
+        $normRoot = $CanonicalRoot.Replace('/', [System.IO.Path]::DirectorySeparatorChar).Replace('\', [System.IO.Path]::DirectorySeparatorChar).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+        $cmp = if (Test-IsWindowsHost) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+        return $scriptRef.StartsWith($normRoot, $cmp)
+    }
+    return $true
+}
+
 function Get-ConcurrentDogfoodProcess {
     param(
         [int]$Port = 0,
-        [switch]$DefaultProfileOnly
+        [switch]$DefaultProfileOnly,
+        [string]$RepoRoot = ""
     )
-    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
-        return @()
-    }
     $ancestorIds = Get-BcmAncestorProcessIds -StartPid $PID
+    $canonicalRoot = Get-CanonicalRepoFamilyRoot -PathHint $RepoRoot
+    if (-not (Test-IsWindowsHost)) {
+        return @(Get-UnixProcessTable |
+            Where-Object {
+                ($ancestorIds -notcontains [int]$_.ProcessId) -and
+                ($_.CommandLine -match '^(?:"[^"]*[\\/])?pwsh(?:"|\s|$)|^[^\s]*[\\/]pwsh(?:\s|$)') -and
+                (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port -DefaultProfileOnly:$DefaultProfileOnly) -and
+                (Test-CommandLineMatchesRepoFamily -CommandLine $_.CommandLine -CanonicalRoot $canonicalRoot)
+            })
+    }
     return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             ($ancestorIds -notcontains [int]$_.ProcessId) -and
-            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port -DefaultProfileOnly:$DefaultProfileOnly)
+            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port -DefaultProfileOnly:$DefaultProfileOnly) -and
+            (Test-CommandLineMatchesRepoFamily -CommandLine $_.CommandLine -CanonicalRoot $canonicalRoot)
         })
 }
 
 function Resolve-SystemPwsh {
-    $preferred = "C:\Program Files\PowerShell\7\pwsh.exe"
-    if (Test-Path -LiteralPath $preferred) {
-        return $preferred
+    if (Test-IsWindowsHost) {
+        $preferred = "C:\Program Files\PowerShell\7\pwsh.exe"
+        if (Test-Path -LiteralPath $preferred) {
+            return $preferred
+        }
+    } else {
+        $unixCands = @($env:PWSH_BIN, "/opt/homebrew/bin/pwsh", "/usr/local/bin/pwsh") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        foreach ($cand in $unixCands) {
+            if (Test-Path -LiteralPath $cand) { return $cand }
+        }
     }
     $nonCodex = Get-Command pwsh -All -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notmatch 'CodexTools|OpenAI' } |
@@ -78,13 +206,18 @@ function Resolve-SystemPwsh {
     if ($nonCodex) { return $nonCodex.Source }
     $anyPwsh = Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($anyPwsh) { return $anyPwsh.Source }
-    return (Get-Command powershell).Source
+    if (Test-IsWindowsHost) {
+        return (Get-Command powershell).Source
+    }
+    throw "pwsh executable not found on PATH"
 }
 
 function Resolve-SystemNode {
-    $preferred = "C:\Program Files\nodejs\node.exe"
-    if (Test-Path -LiteralPath $preferred) {
-        return $preferred
+    if (Test-IsWindowsHost) {
+        $preferred = "C:\Program Files\nodejs\node.exe"
+        if (Test-Path -LiteralPath $preferred) {
+            return $preferred
+        }
     }
     $nonCodex = Get-Command node -All -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notmatch 'CodexTools|OpenAI' } |
@@ -95,18 +228,21 @@ function Resolve-SystemNode {
 
 function Resolve-SystemNpm {
     param([string]$NodePath = "")
+    $npmBinName = if (Test-IsWindowsHost) { "npm.cmd" } else { "npm" }
     if (-not [string]::IsNullOrWhiteSpace($NodePath)) {
         $nodeDir = Split-Path -Parent $NodePath
-        $siblingNpm = Join-Path $nodeDir "npm.cmd"
+        $siblingNpm = Join-Path $nodeDir $npmBinName
         if (Test-Path -LiteralPath $siblingNpm) {
             return $siblingNpm
         }
     }
-    $preferred = "C:\Program Files\nodejs\npm.cmd"
-    if (Test-Path -LiteralPath $preferred) {
-        return $preferred
+    if (Test-IsWindowsHost) {
+        $preferred = "C:\Program Files\nodejs\npm.cmd"
+        if (Test-Path -LiteralPath $preferred) {
+            return $preferred
+        }
     }
-    $nonCodex = Get-Command npm.cmd -All -ErrorAction SilentlyContinue |
+    $nonCodex = Get-Command $npmBinName -All -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notmatch 'CodexTools|OpenAI' } |
         Select-Object -First 1
     if ($nonCodex) { return $nonCodex.Source }
@@ -127,7 +263,7 @@ function Find-PlaywrightCoreDir {
     }
 
     foreach ($root in $candidates) {
-        $pwDir = Join-Path $root "node_modules\playwright-core"
+        $pwDir = [System.IO.Path]::Combine($root, "node_modules", "playwright-core")
         $pwPkg = Join-Path $pwDir "package.json"
         if (Test-Path -LiteralPath $pwPkg) {
             return $pwDir
@@ -196,7 +332,7 @@ function Ensure-DogfoodNodeDeps {
 
 function Get-SandboxInstancePath {
     param([string]$RepoRoot)
-    return (Join-Path $RepoRoot "dogfood-runs\sandbox-instance.json")
+    return ([System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "sandbox-instance.json"))
 }
 
 function Get-SandboxInstance {
@@ -240,8 +376,18 @@ function Get-SandboxProcess {
     try {
         if (-not $rec.pid) { return $null }
         $proc = Get-Process -Id ([int]$rec.pid) -ErrorAction SilentlyContinue
-        if ($proc -and -not $proc.HasExited -and $proc.ProcessName -eq "binance-copy-monitor") {
-            return $proc
+        if ($proc -and -not $proc.HasExited) {
+            if (Test-BcmProcessName -Proc $proc) {
+                return $proc
+            }
+            if (-not (Test-IsWindowsHost)) {
+                $unixHit = Get-UnixProcessTable | Where-Object {
+                    [int]$_.ProcessId -eq [int]$rec.pid -and
+                    $rec.exe_path -and
+                    ($_.CommandLine -like "*$([string]$rec.exe_path)*")
+                } | Select-Object -First 1
+                if ($unixHit) { return $proc }
+            }
         }
     } catch {
         return $null
@@ -428,16 +574,21 @@ function Stop-SandboxProcess {
         [int]$TargetPid = 0,
         [scriptblock]$CheckAliveOverride = $null
     )
+    $isWinHost = Test-IsWindowsHost
+    $rec = Get-SandboxInstance -RepoRoot $RepoRoot
     $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
     if ($TargetPid -gt 0) {
         $tpProc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
-        if ($tpProc -and -not $tpProc.HasExited -and $tpProc.ProcessName -eq "binance-copy-monitor") {
-            [void]$targetPids.Add($TargetPid)
-            Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+        if ($tpProc -and -not $tpProc.HasExited) {
+            $isBcm = (Test-BcmProcessName -Proc $tpProc) -or ((-not $isWinHost) -and $rec -and ([int]$rec.pid -eq $TargetPid))
+            if ($isBcm) {
+                [void]$targetPids.Add($TargetPid)
+                Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     $proc = Get-SandboxProcess -RepoRoot $RepoRoot
-    if ($proc -and ($Port -eq 9333 -or ($null -eq (Get-SandboxInstance -RepoRoot $RepoRoot)) -or ((Get-SandboxInstance -RepoRoot $RepoRoot).port -eq $Port))) {
+    if ($proc -and ($Port -eq 9333 -or ($null -eq $rec) -or ($rec.port -eq $Port))) {
         [void]$targetPids.Add([int]$proc.Id)
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
@@ -449,8 +600,12 @@ function Stop-SandboxProcess {
     }
 
     $wvPattern = "dogfood-runs[\\/]webview2-{0}(?:[\\/\s`"']|$)" -f $Port
-    $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match $wvPattern })
+    $wvProcs = if ($isWinHost) {
+        @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match $wvPattern })
+    } else {
+        @()
+    }
     foreach ($wv in $wvProcs) {
         if ($Port -ne 9333 -and $wv.ParentProcessId) {
             $parentCim = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$wv.ParentProcessId) -ErrorAction SilentlyContinue
@@ -469,11 +624,15 @@ function Stop-SandboxProcess {
             return (& $CheckAliveOverride $CheckPort $KnownPids)
         }
         $apps = if ($KnownPids.Count -gt 0) {
-            @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
-                Where-Object { $KnownPids.Contains([int]$_.Id) })
+            @(Get-Process -ErrorAction SilentlyContinue |
+                Where-Object { $KnownPids.Contains([int]$_.Id) -and -not $_.HasExited })
         } else { @() }
-        $wvs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match $Pattern })
+        $wvs = if (Test-IsWindowsHost) {
+            @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match $Pattern })
+        } else {
+            @()
+        }
         return [pscustomobject]@{
             AliveApp = $apps
             AliveWv = $wvs
@@ -502,15 +661,23 @@ function Stop-SandboxProcess {
         Start-Sleep -Milliseconds 200
     }
 
-    # Final escalation pass with taskkill /T /F and strict post-timeout verification
+    # Final escalation pass with taskkill /T /F (Windows) or kill -KILL (Unix) and strict post-timeout verification
     $state = & $inspectAlive $Port $targetPids $wvPattern
     if ($state.AliveApp.Count -gt 0 -or $state.AliveWv.Count -gt 0) {
         if ($null -eq $CheckAliveOverride) {
             foreach ($remApp in $state.AliveApp) {
-                & taskkill /PID ([int]$remApp.Id) /T /F 2>$null | Out-Null
+                if ($isWinHost) {
+                    & taskkill /PID ([int]$remApp.Id) /T /F 2>$null | Out-Null
+                } else {
+                    & kill -KILL ([int]$remApp.Id) 2>$null | Out-Null
+                }
             }
             foreach ($remWv in $state.AliveWv) {
-                & taskkill /PID ([int]$remWv.ProcessId) /T /F 2>$null | Out-Null
+                if ($isWinHost) {
+                    & taskkill /PID ([int]$remWv.ProcessId) /T /F 2>$null | Out-Null
+                } else {
+                    & kill -KILL ([int]$remWv.ProcessId) 2>$null | Out-Null
+                }
             }
             Start-Sleep -Milliseconds 500
             $state = & $inspectAlive $Port $targetPids $wvPattern
@@ -532,7 +699,7 @@ function Test-SandboxExePath {
         return $false
     }
     try {
-        $binRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "dogfood-runs\bin")).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $binRoot = [System.IO.Path]::GetFullPath(([System.IO.Path]::Combine($RepoRoot, "dogfood-runs", "bin"))).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
         $normExe = [System.IO.Path]::GetFullPath($ExecutablePath)
         return $normExe.StartsWith($binRoot, [StringComparison]::OrdinalIgnoreCase)
     } catch {
@@ -542,8 +709,9 @@ function Test-SandboxExePath {
 
 function Get-SandboxExeProcesses {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
-    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
-        return @()
+    if (-not (Test-IsWindowsHost)) {
+        return @(Get-UnixProcessTable |
+            Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
     }
     return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
         Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
@@ -660,8 +828,9 @@ function Test-AiUserLockActive {
                     if (-not [string]::IsNullOrWhiteSpace($runState) -and $runState -ne "RUN_STATE_RUNNING") {
                         $waitingBg = $false
                         if ($runState -eq "RUN_STATE_IDLE") {
-                            $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { Join-Path $env:USERPROFILE ".gemini\antigravity\brain" }
-                            $tp = Join-Path $brainRoot "$convId\.system_generated\logs\transcript.jsonl"
+                            $homeRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+                            $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { [System.IO.Path]::Combine($homeRoot, ".gemini", "antigravity", "brain") }
+                            $tp = [System.IO.Path]::Combine($brainRoot, $convId, ".system_generated", "logs", "transcript.jsonl")
                             if (Test-Path -LiteralPath $tp) {
                                 $lines = @(Get-Content -LiteralPath $tp -Tail 30 -ErrorAction SilentlyContinue)
                                 $runningTasks = [System.Collections.Generic.HashSet[string]]::new()
@@ -688,8 +857,9 @@ function Test-AiUserLockActive {
                     }
                 }
             } catch {
-                $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { Join-Path $env:USERPROFILE ".gemini\antigravity\brain" }
-                $tpFallback = Join-Path $brainRoot "$convId\.system_generated\logs\transcript.jsonl"
+                $homeRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+                $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { [System.IO.Path]::Combine($homeRoot, ".gemini", "antigravity", "brain") }
+                $tpFallback = [System.IO.Path]::Combine($brainRoot, $convId, ".system_generated", "logs", "transcript.jsonl")
                 if (Test-Path -LiteralPath $tpFallback) {
                     $tpAgeMin = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $tpFallback).LastWriteTimeUtc).TotalMinutes
                     if ($tpAgeMin -gt 10) { return $false }

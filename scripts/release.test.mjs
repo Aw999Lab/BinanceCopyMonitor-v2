@@ -270,3 +270,10 @@ describe.skipIf(!PWSH_BIN)('scripts/release.ps1 branch, detached HEAD, worktree,
     }
   }, 60000);
 });
+
+describe('scripts/release.ps1 smoke gate strictness (#470)', () => {
+  it('never weakens sandbox launch-smoke with -CdpBestEffort', () => {
+    const releasePs1 = fs.readFileSync(RELEASE_PS1, 'utf8');
+    expect(releasePs1).not.toContain('-CdpBestEffort');
+  });
+});
