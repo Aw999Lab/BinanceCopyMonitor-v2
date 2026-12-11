@@ -302,13 +302,19 @@ pub fn compare_personal_vs_trader(
             (true, true) => {
                 if trader_margin <= MIN_EFFECTIVE_MARGIN_USDT
                     || personal_margin <= MIN_EFFECTIVE_MARGIN_USDT
+                    || t_leg.notional_usdt <= 1e-8
+                    || p_leg.notional_usdt <= 1e-8
                 {
                     (
                         DeviationStatus::MarginUnavailable,
                         if trader_margin <= MIN_EFFECTIVE_MARGIN_USDT {
                             "带单员保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
-                        } else {
+                        } else if personal_margin <= MIN_EFFECTIVE_MARGIN_USDT {
                             "我方保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
+                        } else if t_leg.notional_usdt <= 1e-8 {
+                            "带单员持仓缺少有效标记/开仓价，无法核对等比目标占比".to_string()
+                        } else {
+                            "我方持仓缺少有效标记/开仓价，无法核对等比目标占比".to_string()
                         },
                     )
                 } else {
@@ -317,7 +323,7 @@ pub fn compare_personal_vs_trader(
                     } else {
                         1.0
                     };
-                    if weight_diff_pct.abs() <= 3.0 || (rel_diff.is_finite() && rel_diff <= 0.15) {
+                    if weight_diff_pct.abs() <= 0.5 || (rel_diff.is_finite() && rel_diff <= 0.15) {
                         (
                             DeviationStatus::Matched,
                             "仓位占比与带单员等比目标基本对齐".to_string(),
@@ -701,5 +707,122 @@ mod tests {
             DeviationStatus::MarginUnavailable,
             "0.005 USDT personal margin must yield MarginUnavailable, not OverAllocated"
         );
+    }
+
+    #[test]
+    fn test_issue_427_compare_personal_zero_price_and_small_weight_tolerance() {
+        let personal = PersonalAccountSnapshot {
+            wallet_balance_usdt: 10_000.0,
+            margin_balance_usdt: 10_000.0,
+            available_balance_usdt: 9_000.0,
+            unrealized_pnl_usdt: 0.0,
+            total_notional_usdt: 750.0,
+            effective_leverage: Some(0.075),
+            positions: vec![
+                // 5.0% weight vs trader 2.0% (+150% over-allocation!)
+                PersonalPosition {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 0.005,
+                    entry_price: 100_000.0,
+                    mark_price: 100_000.0,
+                    notional_usdt: 500.0,
+                    unrealized_pnl: 0.0,
+                    leverage: 10,
+                    liquidation_price: None,
+                    isolated: false,
+                },
+                // 0.5% weight vs trader 3.5% (-85.7% under-allocation!)
+                PersonalPosition {
+                    symbol: "ETHUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 0.025,
+                    entry_price: 2_000.0,
+                    mark_price: 2_000.0,
+                    notional_usdt: 50.0,
+                    unrealized_pnl: 0.0,
+                    leverage: 10,
+                    liquidation_price: None,
+                    isolated: false,
+                },
+                // 2.0% weight vs zero-price trader position
+                PersonalPosition {
+                    symbol: "SOLUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 1.0,
+                    entry_price: 200.0,
+                    mark_price: 200.0,
+                    notional_usdt: 200.0,
+                    unrealized_pnl: 0.0,
+                    leverage: 10,
+                    liquidation_price: None,
+                    isolated: false,
+                },
+            ],
+            fetched_at_ms: 1_000,
+        };
+
+        let trader_pos = vec![
+            TraderPosition {
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 0.02,
+                entry_price: 100_000.0,
+                mark_price: 100_000.0,
+                unrealized_pnl: 0.0,
+                roe_pct: 0.0,
+                leverage: Some(10),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            },
+            TraderPosition {
+                symbol: "ETHUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 1.75,
+                entry_price: 2_000.0,
+                mark_price: 2_000.0,
+                unrealized_pnl: 0.0,
+                roe_pct: 0.0,
+                leverage: Some(10),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            },
+            // Anomalous zero-price position (mark_price == 0, entry_price == 0)
+            TraderPosition {
+                symbol: "SOLUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 50.0,
+                entry_price: 0.0,
+                mark_price: 0.0,
+                unrealized_pnl: 0.0,
+                roe_pct: 0.0,
+                leverage: Some(10),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            },
+        ];
+
+        let report = compare_personal_vs_trader(
+            &personal,
+            &TraderComparisonInput {
+                portfolio_id: "p1",
+                nickname: "n1",
+                margin_balance_usdt: 100_000.0,
+                effective_leverage: Some(0.055),
+                positions: &trader_pos,
+            },
+            1.0,
+            2_000,
+        );
+
+        let btc = report.rows.iter().find(|r| r.symbol == "BTCUSDT").unwrap();
+        assert_eq!(btc.status, DeviationStatus::OverAllocated, "2% vs 5% (+150%) must not be Matched");
+
+        let eth = report.rows.iter().find(|r| r.symbol == "ETHUSDT").unwrap();
+        assert_eq!(eth.status, DeviationStatus::UnderAllocated, "3.5% vs 0.5% (-85.7%) must not be Matched");
+
+        let sol = report.rows.iter().find(|r| r.symbol == "SOLUSDT").unwrap();
+        assert_ne!(sol.status, DeviationStatus::Matched, "zero-price trader position must not be Matched");
+        assert!(sol.summary.contains("有效") || sol.summary.contains("缺"));
     }
 }

@@ -113,7 +113,7 @@ function enableChartOverlays(opts: { trader?: boolean; liq?: boolean }) {
     if (!cb.checked) fireEvent.click(cb);
   }
   if (opts.liq) {
-    const cb = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    const cb = screen.getByLabelText('8档清算磁吸带 (本地估算)') as HTMLInputElement;
     if (!cb.checked) fireEvent.click(cb);
   }
 }
@@ -610,6 +610,10 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         ...baseSnap,
         portfolio_id: 'axis-collision-202',
         nickname: '鎏渊',
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          effective_leverage: 2,
+        },
         positions: [
           {
             symbol: 'BTCUSDT',
@@ -940,7 +944,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
 
       const initialCb = screen.getByLabelText('带单员均价与强平线') as HTMLInputElement;
       expect(initialCb.checked).toBe(false);
-      expect((screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText('8档清算磁吸带 (本地估算)') as HTMLInputElement).checked).toBe(false);
       fireEvent.click(initialCb);
       await waitFor(() => {
         expect(

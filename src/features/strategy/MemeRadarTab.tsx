@@ -1453,7 +1453,7 @@ export function MemeRadarTab({
             </div>
           ) : (
             <div className="bn-table-scroll on-card">
-              <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
+              <table className="bn-tbl num" style={{ fontSize: 11 }}>
               <thead>
                 <tr style={{ color: 'var(--color-SecondaryText)' }}>
                   <th style={{ padding: '4px 6px', textAlign: 'left' }}>代币</th>

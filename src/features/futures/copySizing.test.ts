@@ -406,4 +406,73 @@ describe('copySizerPrefs persistence (#133)', () => {
       expect(s.quantity_precision).toBe(2);
     }
   });
+
+  it('prevents >=250x liquidation inversion, prioritizes cross effectiveLeverage, and caps ultra-high sizing leverage (#427)', () => {
+    const long500 = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 100,
+        mark_price: 100,
+        unrealized_pnl: 0,
+        roe_pct: 0,
+        leverage: null,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      500,
+    );
+    expect(long500).toBeLessThanOrEqual(100);
+
+    const short500 = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Short',
+        qty: 1,
+        entry_price: 100,
+        mark_price: 100,
+        unrealized_pnl: 0,
+        roe_pct: 0,
+        leverage: null,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      500,
+    );
+    expect(short500).toBeGreaterThanOrEqual(100);
+
+    const crossLiq = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 93_800,
+        mark_price: 96_000,
+        unrealized_pnl: 2_200,
+        roe_pct: 50,
+        leverage: 50,
+        leverage_inferred: true,
+        is_hidden_penetrated: true,
+      },
+      2.0,
+    );
+    expect(crossLiq!).toBeCloseTo((93_800 * (1 - 1 / 2)) / (1 - 0.004), 2);
+
+    const btc = defaultSymbolTradeSpec('BTCUSDT');
+    const exploded = calculateCopySizing(
+      {
+        user_capital_usdt: 10_000,
+        trader_margin_balance_usdt: 0.02,
+        trader_position_notional_usdt: 50_000,
+        trader_effective_leverage: 2,
+        copy_ratio: 0.5,
+        ref_price: 100,
+        stop_loss_pct: 2,
+      },
+      btc,
+    );
+    expect(exploded.suggested_qty).toBe(0);
+    expect(exploded.warning).toContain('上限');
+  });
 });

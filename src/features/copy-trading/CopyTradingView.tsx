@@ -1404,7 +1404,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           role="tab"
           aria-selected={lobbyTab === 'watched'}
           tabIndex={lobbyTab === 'watched' ? 0 : -1}
-          className={`bn-line-tab ${lobbyTab === 'watched' ? 'active' : ''}`}
+          className={`bn-line-tab num ${lobbyTab === 'watched' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
             restoreUnwatchFocusPidRef.current = null;
@@ -1851,8 +1851,8 @@ export const CopyTradingView = memo(function CopyTradingView({
                       />
                     </span>
                   </th>
-                  <th>持仓数</th>
-                  <th>名义 / 实际杠杆</th>
+                  <th className="num-col">持仓数</th>
+                  <th className="num-col">名义 / 实际杠杆</th>
                   <th>电话叫醒</th>
                   <th>操作</th>
                 </tr>
@@ -1900,8 +1900,8 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {w.tier === 'VipSubSecond' ? '重点 (1s)' : '观察池 (15s)'}
                         </button>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
-                      <td style={{ whiteSpace: 'nowrap' }}>
+                      <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
+                      <td className="num-col" style={{ whiteSpace: 'nowrap' }}>
                         <span style={snap ? { color: levDisplay.nominalColor } : undefined}>
                           {levDisplay.nominalText}
                         </span>{' '}

@@ -1462,7 +1462,7 @@ export const SquareView = memo(function SquareView({
               : undefined
           }
           type="button"
-          className="bn-pill-tab"
+          className="bn-pill-tab num"
           aria-label={`查看评论 (${post.comment_count})`}
           onClick={(ev) => {
             ev.stopPropagation();
@@ -1531,7 +1531,7 @@ export const SquareView = memo(function SquareView({
           role="tab"
           aria-selected={leftTab === 'watched'}
           tabIndex={leftTab === 'watched' ? 0 : -1}
-          className={`sq-mobile-tab ${leftTab === 'watched' ? 'active' : ''}`}
+          className={`sq-mobile-tab num ${leftTab === 'watched' ? 'active' : ''}`}
           aria-label={`监控博主 (${watchedCreators.length})`}
           onClick={() => navigateFeedList('watched')}
         >
@@ -1552,7 +1552,7 @@ export const SquareView = memo(function SquareView({
           role="tab"
           aria-selected={leftTab === 'bookmarks'}
           tabIndex={leftTab === 'bookmarks' ? 0 : -1}
-          className={`sq-mobile-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
+          className={`sq-mobile-tab num ${leftTab === 'bookmarks' ? 'active' : ''}`}
           onClick={() => navigateFeedList('bookmarks')}
         >
           书签 ({bookmarks.length})
@@ -1690,7 +1690,7 @@ export const SquareView = memo(function SquareView({
               className={`sq-nav-btn ${leftTab === 'watched' ? 'active' : ''}`}
               onClick={() => navigateFeedList('watched')}
             >
-              <span>监控博主 ({watchedCreators.length})</span>
+              <span className="num">监控博主 ({watchedCreators.length})</span>
             </button>
             <button
               type="button"
@@ -1710,7 +1710,7 @@ export const SquareView = memo(function SquareView({
               className={`sq-nav-btn ${leftTab === 'bookmarks' ? 'active' : ''}`}
               onClick={() => navigateFeedList('bookmarks')}
             >
-              <span>书签 ({bookmarks.length})</span>
+              <span className="num">书签 ({bookmarks.length})</span>
             </button>
           </div>
 
@@ -2014,7 +2014,7 @@ export const SquareView = memo(function SquareView({
             <div>
               <div className="sq-mid-header">
                 <div>
-                  <div style={{ fontSize: 16, fontWeight: 700 }}>
+                  <div className="num" style={{ fontSize: 16, fontWeight: 700 }}>
                     {leftTab === 'discover' && `发现广场${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
                     {leftTab === 'watched' && `已监控创作者动态 (${watchedCreators.length})${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
                     {leftTab === 'news' && `币安快讯与长文${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
@@ -2242,7 +2242,7 @@ export const SquareView = memo(function SquareView({
                       <div>
                         <button
                           type="button"
-                          className="sq-expand-btn"
+                          className="sq-expand-btn num"
                           onClick={(ev) => {
                             ev.stopPropagation();
                             openPostDetail(post);
@@ -2541,7 +2541,7 @@ export const SquareView = memo(function SquareView({
                             </span>
                             {p.author_verified && <SquareVerifiedBadgeSvg size={11} />}
                           </div>
-                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {p.username ? `@${p.username}` : p.author_id}
                           </div>
                         </div>

@@ -430,7 +430,7 @@ impl PaperPortfolio {
                 p.margin_used_usdt + p.unrealized_pnl_usdt - mmr
             })
             .sum();
-        (avail_ex_unpnl + pos_margin + other_equity_above_mmr).max(pos_margin)
+        (avail_ex_unpnl + pos_margin + other_equity_above_mmr).max(0.0)
     }
 
     pub fn refresh_all_cross_liq_prices(&mut self) {
@@ -440,8 +440,18 @@ impl PaperPortfolio {
             .enumerate()
             .filter_map(|(i, p)| {
                 let col = self.cross_collateral_for_symbol(&p.symbol, p.margin_used_usdt);
-                RiskGuard::estimate_cross_liq_price(p.side, p.qty, p.entry_price, col)
-                    .map(|l| (i, l))
+                let liq = if col <= 0.0 {
+                    if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                        Some(p.mark_price)
+                    } else if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                        Some(p.entry_price)
+                    } else {
+                        None
+                    }
+                } else {
+                    RiskGuard::estimate_cross_liq_price(p.side, p.qty, p.entry_price, col)
+                };
+                liq.map(|l| (i, l))
             })
             .collect();
         for (i, l) in liq_updates {
@@ -3989,6 +3999,49 @@ mod tests {
             paper.circuit_breaker_reason.as_deref(),
             Some(fault_reason),
             "system sync-failure breaker must NOT be cleared or overwritten across UTC midnight even if open_positions and pending_testnet_closes are empty"
+        );
+    }
+
+    #[test]
+    fn test_issue_427_cross_collateral_reflects_heavy_other_loss_without_pos_margin_floor() {
+        let mut pm = PaperPortfolio::new(500.0, 1_000);
+        pm.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.01,
+            entry_price: 100_000.0,
+            mark_price: 100_000.0,
+            initial_stop: 80_000.0,
+            stop_price: 80_000.0,
+            liquidation_price: 0.0,
+            leverage: 5,
+            margin_used_usdt: 200.0,
+            ..Default::default()
+        });
+        pm.open_positions.push(AutoPosition {
+            symbol: "ETHUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 2_000.0,
+            mark_price: 1_650.0,
+            unrealized_pnl_usdt: -350.0,
+            initial_stop: 1_500.0,
+            stop_price: 1_500.0,
+            liquidation_price: 0.0,
+            leverage: 10,
+            margin_used_usdt: 200.0,
+            ..Default::default()
+        });
+        pm.available_margin_usdt = 100.0;
+        pm.testnet_unpnl_in_avail = 0.0;
+        pm.refresh_all_cross_liq_prices();
+        // Other equity above mmr = 200 - 350 - (0.004 * 1650 * 1) = -156.6
+        // True shared collateral = 100 + 200 - 156.6 = 143.4 (< pos_margin 200.0!)
+        // Expected BTC Long liq = (100_000 - 143.4 / 0.01) / (1 - 0.004) ≈ 86,004
+        let btc_liq = pm.open_positions[0].liquidation_price;
+        assert!(
+            btc_liq > 85_000.0,
+            "heavy ETH floating loss must raise BTC cross liq above 85,000 instead of masking at pos_margin (80,321), got {btc_liq}"
         );
     }
 }

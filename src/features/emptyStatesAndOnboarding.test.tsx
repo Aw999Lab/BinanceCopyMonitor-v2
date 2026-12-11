@@ -119,7 +119,7 @@ describe('Issue #302 empty states and beginner onboarding', () => {
 
     expect(screen.getByText(/默认触发条件：1m 急涨跌/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '配置异动阈值 / 设点位闹钟' }));
-    expect(onNavigateData).toHaveBeenCalledWith('BTCUSDT');
+    expect(onNavigateData).toHaveBeenCalledWith('BTCUSDT', 'rules');
   }, 15000);
 
   it('extracts Portfolio ID from pasted Binance profile URL and offers one-click lobby jump in 我的监控 (0)', async () => {

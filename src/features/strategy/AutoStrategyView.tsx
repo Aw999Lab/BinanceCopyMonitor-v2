@@ -1322,6 +1322,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </datalist>
             <select
               aria-label="回测K线周期"
+              className="num"
               value={btInterval}
               onChange={(e) => setBtInterval(e.target.value)}
               style={{
@@ -1450,6 +1451,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                               高爆仓风险
                             </span>
                           )}
+                          {smallSample && (
+                            <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
+                              样本少
+                            </span>
+                          )}
                         </td>
                         <td
                           className="num-col"
@@ -1478,11 +1484,6 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         </td>
                         <td className="num-col" style={{ padding: '8px 6px' }}>
                           {rep.total_trades === 0 ? '--' : formatNum(rep.sharpe_ratio)}
-                          {smallSample && (
-                            <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
-                              样本少
-                            </span>
-                          )}
                         </td>
                         <td className="num-col" style={{ padding: '8px 6px' }}>{rep.total_trades}</td>
                         <td
@@ -1706,6 +1707,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管执行周期</span>
               <select
                 aria-label="托管执行周期"
+                className="num"
                 value={draftConfig.interval}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;

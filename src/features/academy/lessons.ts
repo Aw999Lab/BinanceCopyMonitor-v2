@@ -361,7 +361,7 @@ export const ACADEMY_LESSONS: AcademyLesson[] = [
     number: 10,
     track: 'orderbook',
     trackLabel: '异动盘口',
-    title: 'CoinGlass 8 档强平磁吸带：价格为何总去猎杀止损密集区？',
+    title: '8档清算磁吸带 (本地估算)：价格为何总去猎杀止损密集区？',
     subtitle: '理解杠杆清算集群如何成为市场短期最有吸引力的流动性池。',
     durationMin: 6,
     level: '进阶',
@@ -374,7 +374,7 @@ export const ACADEMY_LESSONS: AcademyLesson[] = [
       },
       {
         heading: '2. K 线叠图实战用法',
-        body: '在合约 K 线图顶部开启“CoinGlass 强平磁吸带”叠加层，避免把止损恰好放在 50x 密集强平带的正中央（最容易被针扫掉），而应放在强平带外侧或等待“爆仓瀑布释放完”后再进场。',
+        body: '在合约 K 线图顶部开启“8档清算磁吸带 (本地估算)”叠加层，避免把止损恰好放在 50x 密集强平带的正中央（最容易被针扫掉），而应放在强平带外侧或等待“爆仓瀑布释放完”后再进场。',
       },
     ],
     pitfalls: [

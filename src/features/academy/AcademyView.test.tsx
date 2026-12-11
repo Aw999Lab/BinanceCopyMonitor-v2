@@ -401,7 +401,7 @@ describe('AcademyView context persistence and reader scroll restoration (#352)',
         initialContext={{ selectedId: 'lesson-10' }}
       />,
     );
-    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('CoinGlass 8 档强平磁吸带');
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('8档清算磁吸带 (本地估算)');
     expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
     window.localStorage?.removeItem('bcm_academy_completed_v1');
   });

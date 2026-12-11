@@ -64,6 +64,7 @@ import type { ProxyMode } from '../../bridge/types';
 interface AnomalyRadarProps {
   bridge: BcmBridge;
   activeSymbol?: string;
+  initialSubTabRequest?: { tab: 'dashboard' | 'rules'; seq: number };
   onChangeSymbol?: (symbol: string) => void;
   onJumpToFuturesChart?: (symbol: string) => void;
   elfItems: ElfAnomalyItem[];
@@ -1005,6 +1006,7 @@ const EMPTY_LIQS: LiquidationOrderTick[] = [];
 export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   activeSymbol,
+  initialSubTabRequest,
   onChangeSymbol,
   onJumpToFuturesChart,
   elfItems,
@@ -1038,8 +1040,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [symbol, setSymbol] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
   const [customSymbol, setCustomSymbol] = useState('');
   const [period, setPeriod] = useState<string>('5m');
-  const [subTab, setSubTab] = useState<'dashboard' | 'rules'>('dashboard');
+  const [subTab, setSubTab] = useState<'dashboard' | 'rules'>(
+    () => initialSubTabRequest?.tab ?? 'dashboard',
+  );
   const [elfFilter, setElfFilter] = useState<ElfFilter>('ALL');
+
+  useEffect(() => {
+    if (initialSubTabRequest && initialSubTabRequest.seq > 0) {
+      setSubTab(initialSubTabRequest.tab);
+    }
+  }, [initialSubTabRequest]);
 
   const [overviewState, setOverviewState] = useState<{
     symbol: string;
@@ -1766,7 +1776,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               role="tab"
               aria-selected={subTab === 'rules'}
               tabIndex={subTab === 'rules' ? 0 : -1}
-              className={subTab === 'rules' ? 'bn-btn-yellow' : 'bn-btn-gray'}
+              className={`${subTab === 'rules' ? 'bn-btn-yellow' : 'bn-btn-gray'} num`}
               style={{ height: 30, padding: '0 12px', fontSize: 12 }}
               onClick={() => setSubTab('rules')}
             >

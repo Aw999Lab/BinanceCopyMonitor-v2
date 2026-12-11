@@ -155,6 +155,7 @@ fn resolve_fill_leg_and_is_open(
     fill: &RawOrderFill,
     long_qty: f64,
     short_qty: f64,
+    both_active_hint: Option<PositionSideLabel>,
 ) -> Option<(PositionSideLabel, bool)> {
     let side_up = fill.side.trim().to_ascii_uppercase();
     let pside_up = fill.position_side.trim().to_ascii_uppercase();
@@ -165,14 +166,20 @@ fn resolve_fill_leg_and_is_open(
         ("SHORT", "SELL") => Some((PositionSideLabel::Short, true)),
         ("SHORT", "BUY") => Some((PositionSideLabel::Short, false)),
         (_, "BUY") => {
-            if short_qty > 1e-8 || fill.total_pnl.abs() > 1e-8 {
+            if short_qty > 1e-8
+                || fill.total_pnl.abs() > 1e-8
+                || (long_qty <= 1e-8 && both_active_hint == Some(PositionSideLabel::Short))
+            {
                 Some((PositionSideLabel::Short, false))
             } else {
                 Some((PositionSideLabel::Long, true))
             }
         }
         (_, "SELL") => {
-            if long_qty > 1e-8 || fill.total_pnl.abs() > 1e-8 {
+            if long_qty > 1e-8
+                || fill.total_pnl.abs() > 1e-8
+                || (short_qty <= 1e-8 && both_active_hint == Some(PositionSideLabel::Long))
+            {
                 Some((PositionSideLabel::Long, false))
             } else {
                 Some((PositionSideLabel::Short, true))
@@ -427,7 +434,45 @@ pub fn reconstruct_hidden_positions(
             .map(|l| l.qty)
             .unwrap_or(0.0);
 
-        let Some((leg_side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty) else {
+        let both_active_hint = if is_both
+            && l_qty <= 1e-8
+            && s_qty <= 1e-8
+            && fill.total_pnl.abs() <= 1e-8
+        {
+            let active_long = active_partial
+                .get(&(sym.clone(), PositionSideLabel::Long))
+                .filter(|ph| {
+                    let closed_anchor = last_all_closed
+                        .get(&(sym.clone(), PositionSideLabel::Long))
+                        .copied()
+                        .unwrap_or(i64::MIN);
+                    ph.update_time_ms > closed_anchor
+                        && (ph.opened_ms <= 0 || fill.order_update_time_ms >= ph.opened_ms)
+                        && fill.order_update_time_ms <= ph.update_time_ms
+                });
+            let active_short = active_partial
+                .get(&(sym.clone(), PositionSideLabel::Short))
+                .filter(|ph| {
+                    let closed_anchor = last_all_closed
+                        .get(&(sym.clone(), PositionSideLabel::Short))
+                        .copied()
+                        .unwrap_or(i64::MIN);
+                    ph.update_time_ms > closed_anchor
+                        && (ph.opened_ms <= 0 || fill.order_update_time_ms >= ph.opened_ms)
+                        && fill.order_update_time_ms <= ph.update_time_ms
+                });
+            match (active_long, active_short) {
+                (Some(_), None) => Some(PositionSideLabel::Long),
+                (None, Some(_)) => Some(PositionSideLabel::Short),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some((leg_side, is_open)) =
+            resolve_fill_leg_and_is_open(fill, l_qty, s_qty, both_active_hint)
+        else {
             continue;
         };
 
@@ -544,18 +589,105 @@ pub fn reconstruct_hidden_positions(
             continue;
         }
 
-        let base_rem = (ph.max_open_interest - ph.closed_volume).max(0.0);
-        if base_rem <= 1e-8 || !ph.avg_cost.is_finite() || ph.avg_cost <= 0.0 {
+        let max_oi = if ph.max_open_interest.is_finite() && ph.max_open_interest > 0.0 {
+            ph.max_open_interest
+        } else {
+            0.0
+        };
+        if max_oi <= 1e-8 || !ph.avg_cost.is_finite() || ph.avg_cost <= 0.0 {
             continue;
+        }
+
+        // Reconstruct pre-window base qty from in-window trajectory up to `ph.update_time_ms`
+        // so multi-round cycling (`closed_volume >= max_open_interest`) and add-after-reduce
+        // sequences (`Open 50 -> Close 30 -> Add 40`) do not undercount or drop open bases.
+        let mut running_delta = 0.0_f64;
+        let mut min_delta = 0.0_f64;
+        let mut max_delta = 0.0_f64;
+        let mut window_close_qty = 0.0_f64;
+        let mut saw_both_in_window = false;
+        let mut pre_update_fills: Vec<(&RawOrderFill, bool)> = Vec::new();
+        let mut post_update_close_qty = 0.0_f64;
+
+        for fill in &sorted {
+            let fill_sym = fill.symbol.trim().to_ascii_uppercase();
+            if fill_sym != *sym || fill.order_update_time_ms <= closed_anchor {
+                continue;
+            }
+            let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
+            let pside = parse_history_side(fill.position_side.trim());
+            if !is_both && pside.is_some_and(|s| s != *side) {
+                continue;
+            }
+            let side_up = fill.side.trim().to_ascii_uppercase();
+            let is_open_dir = match (*side, side_up.as_str()) {
+                (PositionSideLabel::Long, "BUY") | (PositionSideLabel::Short, "SELL") => true,
+                (PositionSideLabel::Long, "SELL") | (PositionSideLabel::Short, "BUY") => false,
+                _ => continue,
+            };
+            if fill.order_update_time_ms <= ph.update_time_ms {
+                if ph.opened_ms > 0 && fill.order_update_time_ms < ph.opened_ms {
+                    continue;
+                }
+                if is_both {
+                    saw_both_in_window = true;
+                }
+                if is_open_dir {
+                    running_delta += fill.executed_qty;
+                } else {
+                    running_delta -= fill.executed_qty;
+                    window_close_qty += fill.executed_qty;
+                }
+                min_delta = min_delta.min(running_delta);
+                max_delta = max_delta.max(running_delta);
+                pre_update_fills.push((fill, is_open_dir));
+            } else if !is_open_dir {
+                post_update_close_qty += fill.executed_qty;
+            }
+        }
+
+        let min_base = (-min_delta).max(0.0);
+        let max_base = (max_oi - max_delta).max(min_base);
+        let pre_window_closes = (ph.closed_volume.max(0.0) - window_close_qty).max(0.0);
+        let mut base_before_window = (max_oi - pre_window_closes).clamp(min_base, max_base);
+        if base_before_window + running_delta <= 1e-8 {
+            // `Partially Closed` proves remaining qty at `ph.update_time_ms` is > 0 even when
+            // multi-round cycling pushed `closed_volume >= max_open_interest` and fills aged out.
+            let fallback_at_update = if post_update_close_qty > 1e-8 {
+                post_update_close_qty.min(max_oi)
+            } else {
+                (max_oi * 0.5).max(1e-6)
+            };
+            base_before_window = (fallback_at_update - running_delta).clamp(min_base, max_base);
         }
 
         let mut cur_side = *side;
         let mut rescued = RunningLeg {
-            qty: base_rem,
+            qty: base_before_window,
             avg_cost: ph.avg_cost,
         };
+        for (fill, is_open_dir) in pre_update_fills {
+            if is_open_dir {
+                let new_qty = rescued.qty + fill.executed_qty;
+                rescued.avg_cost = if new_qty > 1e-12 {
+                    (rescued.qty * rescued.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
+                } else {
+                    fill.avg_price
+                };
+                rescued.qty = new_qty;
+            } else {
+                rescued.qty = (rescued.qty - fill.executed_qty).max(0.0);
+                if rescued.qty <= 1e-8 {
+                    rescued.qty = 0.0;
+                    rescued.avg_cost = 0.0;
+                }
+            }
+        }
+        if rescued.qty <= 1e-8 {
+            continue;
+        }
         let mut has_flipped = false;
-        let mut saw_both_fill = false;
+        let mut saw_both_fill = saw_both_in_window;
 
         for fill in &sorted {
             let fill_sym = fill.symbol.trim().to_ascii_uppercase();
@@ -566,7 +698,8 @@ pub fn reconstruct_hidden_positions(
                 PositionSideLabel::Long => (rescued.qty, 0.0),
                 PositionSideLabel::Short => (0.0, rescued.qty),
             };
-            let Some((f_side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty) else {
+            let Some((f_side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty, None)
+            else {
                 continue;
             };
             let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
@@ -857,7 +990,7 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
             .map(|l| l.qty)
             .unwrap_or(0.0);
 
-        let Some((side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty) else {
+        let Some((side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty, None) else {
             continue;
         };
 
@@ -2235,6 +2368,123 @@ mod tests {
             micro_alerts[0].summary.contains("0.00001852"),
             "sub-0.00005 coin close alert must not collapse to 0.0000, got: {}",
             micro_alerts[0].summary
+        );
+    }
+
+    #[test]
+    fn test_issue_427_aged_rescue_multi_round_and_both_breakeven_close() {
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".into(), 95_000.0);
+        marks.insert("ETHUSDT".into(), 3_000.0);
+        marks.insert("SOLUSDT".into(), 150.0);
+
+        // 1) Open 50 (aged out) -> Close 30 (in window) -> Add 40 (in window):
+        //    max_open_interest = 60, closed_volume = 30, true remaining = 60 (NOT 30!)
+        let orders_1 = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "LONG".into(),
+                executed_qty: 30.0,
+                avg_price: 92_000.0,
+                total_pnl: 60_000.0,
+                order_time_ms: 1_500,
+                order_update_time_ms: 1_500,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 40.0,
+                avg_price: 94_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let ph_1 = vec![RawPositionHistory {
+            symbol: "BTCUSDT".into(),
+            side: "Long".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 500,
+            closed_ms: None,
+            avg_cost: 90_000.0,
+            avg_close_price: 92_000.0,
+            closing_pnl: 60_000.0,
+            max_open_interest: 60.0,
+            closed_volume: 30.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_1 = reconstruct_hidden_positions(&orders_1, &ph_1, &marks);
+        assert_eq!(res_1.len(), 1);
+        assert!(
+            (res_1[0].qty - 60.0).abs() < 1e-6,
+            "Open 50 -> Close 30 -> Add 40 must recover 60.0, got {}",
+            res_1[0].qty
+        );
+
+        // 2) Multi-round cycling all aged out where closed_volume (119) >= max_open_interest (85)
+        //    must NOT drop the still-open Partially Closed position!
+        let ph_2 = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Short".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 500,
+            closed_ms: None,
+            avg_cost: 3_100.0,
+            avg_close_price: 3_050.0,
+            closing_pnl: 5_950.0,
+            max_open_interest: 85.0,
+            closed_volume: 119.0,
+            leverage: Some(20),
+            update_time_ms: 1_500,
+        }];
+        let res_2 = reconstruct_hidden_positions(&[], &ph_2, &marks);
+        assert_eq!(
+            res_2.len(),
+            1,
+            "active Partially Closed position with closed_volume >= max_open_interest must not be dropped"
+        );
+        assert!(res_2[0].qty > 0.0 && res_2[0].qty <= 85.0);
+
+        // 3) BOTH mode: aged-out Short + in-window breakeven BUY close (total_pnl == 0.0)
+        //    must reduce Short instead of fabricating a phantom Long!
+        let orders_both_be = vec![RawOrderFill {
+            symbol: "SOLUSDT".into(),
+            side: "BUY".into(),
+            position_side: "BOTH".into(),
+            executed_qty: 4.0,
+            avg_price: 160.0,
+            total_pnl: 0.0,
+            order_time_ms: 2_000,
+            order_update_time_ms: 2_000,
+        }];
+        let ph_both_be = vec![RawPositionHistory {
+            symbol: "SOLUSDT".into(),
+            side: "Short".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 500,
+            closed_ms: None,
+            avg_cost: 160.0,
+            avg_close_price: 160.0,
+            closing_pnl: 0.0,
+            max_open_interest: 10.0,
+            closed_volume: 4.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_3 = reconstruct_hidden_positions(&orders_both_be, &ph_both_be, &marks);
+        assert_eq!(
+            res_3.len(),
+            1,
+            "BOTH breakeven close on aged-out Short must not create phantom Long, got {res_3:?}"
+        );
+        assert_eq!(res_3[0].side, PositionSideLabel::Short);
+        assert!(
+            (res_3[0].qty - 6.0).abs() < 1e-6,
+            "Expected remaining Short 6.0 after breakeven close 4.0 from 10.0, got {}",
+            res_3[0].qty
         );
     }
 }

@@ -292,10 +292,52 @@ fn summarize_post_for_alert(post: &SquarePost) -> String {
     }
 }
 
+fn compare_post_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = a.trim();
+    let tb = b.trim();
+    match (ta.parse::<u128>(), tb.parse::<u128>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        _ => ta.cmp(tb),
+    }
+}
+
+fn record_seen_at_newest(
+    seen_ids_by_author: Option<&mut HashMap<String, (i64, HashSet<String>)>>,
+    author_id: &str,
+    newest_sec: i64,
+    ids: &[&SquarePost],
+) {
+    if let Some(map) = seen_ids_by_author {
+        let entry = map
+            .entry(author_id.to_string())
+            .or_insert_with(|| (newest_sec, HashSet::new()));
+        if newest_sec > entry.0 {
+            entry.0 = newest_sec;
+            entry.1.clear();
+        }
+        if newest_sec >= entry.0 {
+            for p in ids {
+                if p.published_at_sec == newest_sec {
+                    entry.1.insert(p.id.clone());
+                }
+            }
+        }
+    }
+}
+
 pub fn detect_new_square_posts(
     creators: &[WatchedSquareCreatorRecord],
     posts: &[SquarePost],
     now_ms: i64,
+) -> SquarePollDiff {
+    detect_new_square_posts_with_seen(creators, posts, now_ms, None)
+}
+
+pub(crate) fn detect_new_square_posts_with_seen(
+    creators: &[WatchedSquareCreatorRecord],
+    posts: &[SquarePost],
+    now_ms: i64,
+    mut seen_ids_by_author: Option<&mut HashMap<String, (i64, HashSet<String>)>>,
 ) -> SquarePollDiff {
     let mut diff = SquarePollDiff::default();
 
@@ -310,13 +352,20 @@ pub fn detect_new_square_posts(
         matching.sort_by(|a, b| {
             b.published_at_sec
                 .cmp(&a.published_at_sec)
-                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| compare_post_ids(&b.id, &a.id))
         });
 
         let newest = matching[0];
+
         match creator.last_seen_post_ts {
             None => {
                 // Silent baseline hydration on first sight: never fire stale alerts for historical posts.
+                record_seen_at_newest(
+                    seen_ids_by_author.as_deref_mut(),
+                    &creator.author_id,
+                    newest.published_at_sec,
+                    &matching,
+                );
                 diff.seen_updates.push((
                     creator.author_id.clone(),
                     newest.id.clone(),
@@ -324,16 +373,52 @@ pub fn detect_new_square_posts(
                 ));
             }
             Some(prev_ts) => {
-                let mut newer: Vec<&SquarePost> = matching
-                    .into_iter()
-                    .filter(|p| {
-                        p.published_at_sec > prev_ts
-                            && creator.last_seen_post_id.as_deref() != Some(p.id.as_str())
-                    })
-                    .collect();
+                let mut newer: Vec<&SquarePost> = {
+                    let seen_at_prev_ts = seen_ids_by_author
+                        .as_deref()
+                        .and_then(|m| m.get(&creator.author_id))
+                        .filter(|(ts, _)| *ts == prev_ts)
+                        .map(|(_, set)| set);
+                    matching
+                        .iter()
+                        .copied()
+                        .filter(|p| {
+                            if creator.last_seen_post_id.as_deref() == Some(p.id.as_str()) {
+                                return false;
+                            }
+                            if p.published_at_sec > prev_ts {
+                                return true;
+                            }
+                            if p.published_at_sec == prev_ts {
+                                if let Some(seen_set) = seen_at_prev_ts {
+                                    return !seen_set.contains(&p.id);
+                                }
+                                return creator
+                                    .last_seen_post_id
+                                    .as_deref()
+                                    .is_some_and(|pid| {
+                                        compare_post_ids(&p.id, pid) == std::cmp::Ordering::Greater
+                                    });
+                            }
+                            false
+                        })
+                        .collect()
+                };
                 if newer.is_empty() {
+                    record_seen_at_newest(
+                        seen_ids_by_author.as_deref_mut(),
+                        &creator.author_id,
+                        newest.published_at_sec,
+                        &matching,
+                    );
                     continue;
                 }
+                record_seen_at_newest(
+                    seen_ids_by_author.as_deref_mut(),
+                    &creator.author_id,
+                    newest.published_at_sec,
+                    &matching,
+                );
                 diff.seen_updates.push((
                     creator.author_id.clone(),
                     newest.id.clone(),
@@ -342,7 +427,7 @@ pub fn detect_new_square_posts(
                 if !creator.alerts_enabled {
                     continue;
                 }
-                newer.truncate(2);
+                newer.truncate(4);
                 for post in newer {
                     let severity = if creator.phone_call_enabled {
                         AlertSeverity::CriticalPhone
@@ -478,6 +563,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             .sleep_until_timeout_or_network_epoch(Duration::from_secs(5), startup_epoch)
             .await;
         let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
+        let mut seen_ids_by_author: HashMap<String, (i64, HashSet<String>)> = HashMap::new();
         let mut last_poll_failed = false;
 
         loop {
@@ -510,6 +596,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             };
             if creators.is_empty() {
                 seen_fallback.clear();
+                seen_ids_by_author.clear();
                 if last_poll_failed {
                     last_poll_failed = false;
                     let _ = app.emit(
@@ -527,6 +614,9 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     .await;
                 continue;
             }
+            let watched_author_ids: HashSet<&str> =
+                creators.iter().map(|c| c.author_id.as_str()).collect();
+            seen_ids_by_author.retain(|aid, _| watched_author_ids.contains(aid.as_str()));
             apply_square_seen_fallback(&mut creators, &seen_fallback);
 
             let poll_epoch = state.network_epoch();
@@ -586,9 +676,33 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             );
 
             let mut dedup: HashMap<String, SquarePost> = HashMap::new();
+            let p2_needs_p3 = !ip_banned
+                && !rate_limited
+                && !p2_from_cache
+                && p2.as_ref().is_ok_and(|page| page.has_more);
             for page in [p1, p2, news].into_iter().flatten() {
                 for post in page.posts {
                     dedup.entry(post.id.clone()).or_insert(post);
+                }
+            }
+            if p2_needs_p3 {
+                let p3_query = SquareFeedQuery {
+                    tab: SquareFeedTab::Discover,
+                    page_index: 3,
+                    page_size: p2_query.page_size,
+                    coin: None,
+                };
+                if let Ok((p3_page, _)) = state
+                    .get_or_fetch_square_feed_with_client_and_source(
+                        &client,
+                        &p3_query,
+                        feed_max_age_ms,
+                    )
+                    .await
+                {
+                    for post in p3_page.posts {
+                        dedup.entry(post.id.clone()).or_insert(post);
+                    }
                 }
             }
             if dedup.is_empty() || health.all_live_failed {
@@ -655,7 +769,12 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 .await;
             }
 
-            let diff = detect_new_square_posts(&creators, &combined, current_epoch_ms());
+            let diff = detect_new_square_posts_with_seen(
+                &creators,
+                &combined,
+                current_epoch_ms(),
+                Some(&mut seen_ids_by_author),
+            );
             if !diff.seen_updates.is_empty() {
                 let storage_for_seen = state.active_storage();
                 let updates = diff.seen_updates.clone();
@@ -908,5 +1027,47 @@ mod tests {
         let live_p1_only = evaluate_square_poll_health((true, false), (false, false), (false, false));
         assert_eq!(live_p1_only.live_ok_count, 1);
         assert!(!live_p1_only.all_live_failed);
+    }
+
+    #[test]
+    fn test_issue_516_same_second_posts_do_not_drop_second_post_or_duplicate() {
+        let mut creator = WatchedSquareCreatorRecord {
+            author_id: "UID_CHIEF".into(),
+            username: "ChiefTrader".into(),
+            author_name: "首席操盘手".into(),
+            avatar_url: None,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: Some("396631987394339".into()),
+            last_seen_post_ts: Some(1_796_000_100),
+            added_at_ms: 1000,
+        };
+
+        let first_post = sample_post("396631987394339", "UID_CHIEF", 1_796_000_100);
+        let second_post_same_sec = sample_post("396631987394340", "UID_CHIEF", 1_796_000_100);
+        let diff = detect_new_square_posts(
+            std::slice::from_ref(&creator),
+            &[second_post_same_sec.clone(), first_post.clone()],
+            1_796_000_105_000,
+        );
+        assert_eq!(
+            diff.new_post_alerts.len(),
+            1,
+            "second post published within the same second must trigger alert"
+        );
+        assert_eq!(diff.new_post_alerts[0].1.id, "396631987394340");
+
+        // Next tick after persisting seen state must not re-fire either post
+        creator.last_seen_post_id = Some("396631987394340".into());
+        creator.last_seen_post_ts = Some(1_796_000_100);
+        let diff_next = detect_new_square_posts(
+            &[creator],
+            &[second_post_same_sec, first_post],
+            1_796_000_135_000,
+        );
+        assert!(
+            diff_next.new_post_alerts.is_empty(),
+            "already seen same-second posts must not re-alert on subsequent polls"
+        );
     }
 }

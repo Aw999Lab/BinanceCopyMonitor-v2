@@ -374,7 +374,7 @@ interface FuturesWorkspaceProps {
   cacheEpoch?: number;
   personalApiEpoch?: number;
   onNavigateCopy: () => void;
-  onNavigateData: (symbol?: string) => void;
+  onNavigateData: (symbol?: string, targetTab?: 'dashboard' | 'rules') => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
 }
 
@@ -910,7 +910,7 @@ interface OrderBookColumnProps {
   refPrice: number;
   priceChangePct: number | null;
   elfAnomalies: ElfAnomalyItem[];
-  onNavigateData: (symbol?: string) => void;
+  onNavigateData: (symbol?: string, targetTab?: 'dashboard' | 'rules') => void;
   onChangeSymbol: (symbol: string) => void;
   streamStale?: boolean;
   wsReconnecting?: boolean;
@@ -1329,7 +1329,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
                   <button
                     type="button"
                     className="bn-tiny-btn"
-                    onClick={() => onNavigateData(activeSymbolNorm)}
+                    onClick={() => onNavigateData(activeSymbolNorm, 'rules')}
                   >
                     配置异动阈值 / 设点位闹钟
                   </button>
@@ -1550,6 +1550,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <input
             aria-label="我的参考本金"
             maxLength={16}
+            style={{ textAlign: 'right' }}
             value={capitalInput}
             onChange={(e) => onChangeCapitalInput(e.target.value)}
           />
@@ -1564,7 +1565,14 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)' }}>
-          <span>跟单比例</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>跟单比例</span>
+            <HelpTip
+              label="跟单比例"
+              text="按我的参考本金 × 跟单比例 × 带单员实际等效杠杆计算目标开仓名义价值（如 50% 表示按带单员仓位强度的一半跟随），并非保证金占本金百分比。"
+              placement="left"
+            />
+          </span>
           <span className="num" style={{ color: 'var(--color-PrimaryText)' }}>
             {Math.round(copyRatio * 100)}%
           </span>
@@ -1621,6 +1629,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <input
             aria-label="止损幅度假设"
             maxLength={8}
+            style={{ textAlign: 'right' }}
             value={stopLossPctInput}
             onChange={(e) => onChangeStopLossPctInput(e.target.value)}
           />
@@ -1790,19 +1799,26 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
               gap: 6,
             }}
           >
-            <span>未选定对标带单员：当前仅按参考本金 × 跟单比例估算</span>
-            <button
-              type="button"
-              className="bn-tiny-btn"
-              style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
-              onClick={onNavigateCopy}
-            >
-              去选带单员
-            </button>
+            <span>
+              {watchedCount === 0
+                ? '未对标带单员（演示估算）：当前仅按参考本金 × 跟单比例 × 1.00x 测算'
+                : '未选定对标带单员：当前仅按参考本金 × 跟单比例估算'}
+            </span>
+            {watchedCount > 0 && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
+                onClick={onNavigateCopy}
+              >
+                去选带单员
+              </button>
+            )}
           </div>
         )}
         <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
           <span className="f-sizer-label">建议开仓数量</span>
+          {!activeBenchSnap && <span className="micro-badge">演示估算</span>}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
             <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, textAlign: 'right' }}>
               {suggestedQtyNumStr ? `${suggestedQtyNumStr} ${qtyUnitLabel}` : '--'}
@@ -1859,8 +1875,15 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
         {entryDiffList.map(({ pos, eval: diff }, idx) => (
           <div className="f-sizer-row" key={`${pos.symbol}-${pos.side}-${idx}`} style={{ gap: '4px 8px' }}>
             <span className="f-sizer-label">
-              距带单均价 ({pos.side === 'Long' ? '多' : '空'}{' '}
-              {formatByPrecision(pos.entry_price, symbolSpec.price_precision)})
+              <span>
+                距带单均价 ({pos.side === 'Long' ? '多' : '空'}{' '}
+                {formatByPrecision(pos.entry_price, symbolSpec.price_precision)})
+              </span>
+              <HelpTip
+                label="距带单均价"
+                text="当前行情价相对带单员开仓均价的偏离百分比（正值代表现价高于均价，负值代表现价低于均价）：做多时负值更优（买得更便宜），做空时正值更优（卖得更高）。"
+                placement="left"
+              />
             </span>
             <span
               style={{
@@ -2242,7 +2265,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
                         ) : (
                           <span title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算">
-                            全仓 (按10x估ROE)
+                            全仓 (按10x估回报率)
                           </span>
                         )}
                       </td>
@@ -6084,7 +6107,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   className="sym-header-search-input"
                   value={customSymInput}
                   onChange={(e) => {
-                    setCustomSymInput(e.target.value);
+                    const nextVal = e.target.value;
+                    const inputType = (e.nativeEvent as { inputType?: string } | null)?.inputType;
+                    const normalizedUpper = nextVal.trim().toUpperCase();
+                    if (
+                      inputType !== 'insertText' &&
+                      inputType !== 'deleteContentBackward' &&
+                      inputType !== 'deleteContentForward' &&
+                      SUGGESTED_FUTURES_SYMBOLS.includes(
+                        normalizedUpper as (typeof SUGGESTED_FUTURES_SYMBOLS)[number],
+                      )
+                    ) {
+                      setSymbolInputError(null);
+                      onChangeSymbol(normalizedUpper);
+                      setCustomSymInput('');
+                      return;
+                    }
+                    setCustomSymInput(nextVal);
                     if (symbolInputError) setSymbolInputError(null);
                   }}
                   onKeyDown={(e) =>
@@ -6097,6 +6136,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     })
                   }
                 />
+                <button
+                  type="submit"
+                  className="bn-tiny-btn"
+                  aria-label="切换搜索合约"
+                  style={{ height: 26, padding: '0 8px', flexShrink: 0 }}
+                >
+                  切换
+                </button>
                 <datalist id="futures-symbol-suggestions">
                   {SUGGESTED_FUTURES_SYMBOLS.map((sym) => (
                     <option key={sym} value={sym} />
@@ -6294,10 +6341,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   onChange={(e) => setShowLiqOverlay(e.target.checked)}
                   style={{ accentColor: '#FCD535' }}
                 />
-                <span style={{ color: 'var(--color-SecondaryText)' }}>CoinGlass 8档清算磁吸带</span>
+                <span style={{ color: 'var(--color-SecondaryText)' }}>8档清算磁吸带 (本地估算)</span>
                 <HelpTip
-                  label="CoinGlass 8档清算磁吸带"
-                  text="估算 10x~100x 多空高杠杆仓位集中强平的价格区域；价格靠近密集区时易出现插针扫流动性，可用于避开危险止损位。"
+                  label="8档清算磁吸带"
+                  text="基于本地持仓量 OI 与大户多空比估算 10x~100x 多空高杠杆仓位集中强平的价格区域；价格靠近密集区时易出现插针扫流动性，可用于避开危险止损位。"
                 />
               </label>
               {showLiqOverlay && (
@@ -7045,7 +7092,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     <span style={{ color: 'var(--color-TertiaryText)' }}>
                       {activeBenchSnap
                         ? `已监控或对标带单员当前暂无 ${activeSymbolNorm} 持仓`
-                        : `已监控带单员当前暂无 ${activeSymbolNorm} 持仓`}
+                        : watchedTraders.length === 0
+                          ? '尚未添加监控带单员，前往「跟单交易」添加后即可在 K 线叠加均价与强平线'
+                          : `已监控带单员当前暂无 ${activeSymbolNorm} 持仓`}
                     </span>
                   )}
                 </div>
@@ -7054,7 +7103,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               {showLiqOverlay && liquidationBands.length > 0 && (
                 <div className="liq-strip-row">
                   <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0 }}>
-                    CoinGlass 8档清算带:
+                    8档清算带(本地估算):
                   </span>
                   {liquidationBands.map((band) => (
                     <span
