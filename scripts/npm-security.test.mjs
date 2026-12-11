@@ -198,12 +198,71 @@ export function findUnsafeManifestRanges(pkgJson, minSafeVersions = MIN_SAFE_VER
   return findings;
 }
 
+const ALLOWED_LOCKFILE_REGISTRY_ORIGIN = 'https://registry.npmjs.org';
+
+export function findDisallowedLockRegistries(lockJson) {
+  const packages = lockJson?.packages || {};
+  const findings = [];
+  for (const [pkgPath, meta] of Object.entries(packages)) {
+    if (!pkgPath || !meta || meta.link === true) continue;
+    const resolved = typeof meta.resolved === 'string' ? meta.resolved.trim() : '';
+    let origin = null;
+    try {
+      origin = resolved ? new URL(resolved).origin : null;
+    } catch {
+      origin = null;
+    }
+    if (origin !== ALLOWED_LOCKFILE_REGISTRY_ORIGIN) {
+      findings.push({
+        path: pkgPath,
+        resolved: resolved || '<missing>',
+        origin: origin || '<invalid>',
+      });
+    }
+  }
+  return findings;
+}
+
 describe('NPM devDependencies supply-chain security invariants (Issue #274)', () => {
   it('resolves no known vulnerable versions of vitest, tinypool, vite, esbuild, @vitest/mocker, or vite-node in package-lock.json', () => {
     const lockJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'),
     );
     expect(findVulnerableLockPackages(lockJson)).toEqual([]);
+  });
+
+  it('resolves every locked package in package-lock.json strictly from https://registry.npmjs.org/ (Issue #545)', () => {
+    const lockJson = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'),
+    );
+    expect(Object.keys(lockJson.packages || {}).length).toBeGreaterThan(1);
+    expect(findDisallowedLockRegistries(lockJson)).toEqual([]);
+
+    const syntheticLock = {
+      packages: {
+        '': { version: '0.5.35' },
+        'node_modules/react': {
+          version: '19.3.1',
+          resolved: 'https://registry.npmjs.org/react/-/react-19.3.1.tgz',
+        },
+        'node_modules/mirror-pkg': {
+          version: '1.0.0',
+          resolved: 'https://registry.npmmirror.com/mirror-pkg/-/mirror-pkg-1.0.0.tgz',
+        },
+        'node_modules/http-pkg': {
+          version: '1.0.0',
+          resolved: 'http://registry.npmjs.org/http-pkg/-/http-pkg-1.0.0.tgz',
+        },
+        'node_modules/missing-resolved': {
+          version: '1.0.0',
+        },
+      },
+    };
+    expect(findDisallowedLockRegistries(syntheticLock).map((f) => f.path)).toEqual([
+      'node_modules/mirror-pkg',
+      'node_modules/http-pkg',
+      'node_modules/missing-resolved',
+    ]);
   });
 
   it('requires patched semver ranges in package.json dependencies and devDependencies', () => {

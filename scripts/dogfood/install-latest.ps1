@@ -1,4 +1,5 @@
 param(
+    [ValidatePattern('\A(?!\.{1,2}/)(?![^/]+/\.{1,2}\z)(?!.*\.\.)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z')]
     [string]$Repo = "Aw999Lab/bcm-terminal",
     [ValidatePattern('^$|^v\d+\.\d+\.\d+$')]
     [string]$Tag = "",
@@ -25,7 +26,7 @@ if (-not $usePortable -and -not $isWinHost) {
 
 function Assert-ReleaseAssetSha256 {
     param(
-        [Parameter(Mandatory = $true)][string]$Repo,
+        [Parameter(Mandatory = $true)][ValidatePattern('\A(?!\.{1,2}/)(?![^/]+/\.{1,2}\z)(?!.*\.\.)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z')][string]$Repo,
         [Parameter(Mandatory = $true)][string]$Tag,
         [Parameter(Mandatory = $true)][string]$DownloadDir,
         [Parameter(Mandatory = $true)][string]$AssetPath,

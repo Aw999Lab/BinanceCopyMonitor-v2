@@ -675,6 +675,89 @@ fi
     expect(pendingIdx).toBeGreaterThan(-1);
     expect(uploadCombinedIdx).toBeGreaterThan(pendingIdx);
   });
+
+  it('enforces verify-release-version.mjs unconditionally across all release jobs including workflow_dispatch (#545)', () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    const releaseJobs = [
+      'build-frontend',
+      'build-windows',
+      'build-macos',
+      'build-linux',
+      'build-android',
+      'publish-release',
+    ];
+    for (const jobName of releaseJobs) {
+      const jobSection =
+        releaseYml.match(new RegExp(`^  ${jobName}:[\\s\\S]*?(?=^  [a-z0-9-]+:|(?![\\s\\S]))`, 'm'))?.[0] || '';
+      expect(jobSection, `${jobName} must run scripts/verify-release-version.mjs`).toContain(
+        'scripts/verify-release-version.mjs',
+      );
+      expect(
+        jobSection,
+        `${jobName} must NOT gate verify-release-version.mjs behind GITHUB_EVENT_NAME == push`,
+      ).not.toMatch(/GITHUB_EVENT_NAME[^\n]*push[\s\S]{0,120}verify-release-version\.mjs/);
+    }
+    const feSection = releaseYml.match(/^  build-frontend:[\s\S]*?(?=^  build-windows:)/m)?.[0] || '';
+    expect(feSection).toContain('git fetch origin main --tags');
+  });
+
+  it('rejects invalid non-boolean REQUIRE_ANDROID_KEYSTORE values fail-closed in sign-android-apk.sh (#545)', async () => {
+    const signScriptPath = path.join(REPO_ROOT, 'scripts', 'sign-android-apk.sh');
+    const signScript = fs.readFileSync(signScriptPath, 'utf8');
+    expect(signScript).toMatch(/true\|false/);
+
+    if (process.platform !== 'win32') {
+      const { spawnSync } = await import('node:child_process');
+      const os = await import('node:os');
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-sign-bool-'));
+      try {
+        const buildTools = path.join(tmpRoot, 'android-sdk', 'build-tools', '35.0.0');
+        fs.mkdirSync(buildTools, { recursive: true });
+        const rawApk = path.join(tmpRoot, 'app-release.apk');
+        fs.writeFileSync(rawApk, 'dummy-apk-payload', 'utf8');
+
+        const baseEnv = { ...process.env, ANDROID_HOME: path.join(tmpRoot, 'android-sdk') };
+        delete baseEnv.ANDROID_KEYSTORE_BASE64;
+        delete baseEnv.ANDROID_KEYSTORE_PASS;
+        delete baseEnv.ANDROID_KEY_PASS;
+        delete baseEnv.GITHUB_REF;
+        delete baseEnv.GITHUB_STEP_SUMMARY;
+
+        for (const badVal of ['1', 'yes', 'TRUE', 'no', ' ']) {
+          const res = spawnSync(
+            'bash',
+            [signScriptPath, rawApk, path.join(tmpRoot, 'out.apk'), path.join(tmpRoot, 'mode.txt')],
+            {
+              env: { ...baseEnv, REQUIRE_ANDROID_KEYSTORE: badVal },
+              encoding: 'utf8',
+              stdio: 'pipe',
+            },
+          );
+          expect(res.status, `REQUIRE_ANDROID_KEYSTORE=${JSON.stringify(badVal)} must fail`).not.toBe(0);
+          expect(res.stderr || '').toContain('REQUIRE_ANDROID_KEYSTORE');
+          expect(fs.existsSync(path.join(tmpRoot, 'out.apk'))).toBe(false);
+        }
+
+        const missingKsRes = spawnSync(
+          'bash',
+          [signScriptPath, rawApk, path.join(tmpRoot, 'out.apk'), path.join(tmpRoot, 'mode.txt')],
+          {
+            env: { ...baseEnv, REQUIRE_ANDROID_KEYSTORE: 'true' },
+            encoding: 'utf8',
+            stdio: 'pipe',
+          },
+        );
+        expect(missingKsRes.status).not.toBe(0);
+        expect(missingKsRes.stderr || '').toContain('ANDROID_KEYSTORE_BASE64');
+        expect(fs.existsSync(path.join(tmpRoot, 'out.apk'))).toBe(false);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #470)', () => {

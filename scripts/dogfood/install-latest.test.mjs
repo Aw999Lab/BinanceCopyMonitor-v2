@@ -328,4 +328,47 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('rejects malformed -Repo arguments via [ValidatePattern] before invoking gh and accepts valid owner.name/repo_1 (#545)', () => {
+    const badRepos = [
+      '',
+      'noslash',
+      '../evil',
+      './evil',
+      'owner/..',
+      'owner/.',
+      'a/b/c',
+      'foo/bar;calc',
+      'owner/repo name',
+      'Aw999Lab/bcm-terminal\n',
+    ];
+    for (const badRepo of badRepos) {
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', INSTALL_SCRIPT, '-Repo', badRepo, '-Tag', 'v0.5.28'],
+        { encoding: 'utf8', timeout: 20000 },
+      );
+      expect(res.status, `install-latest.ps1 accepted invalid -Repo ${JSON.stringify(badRepo)}`).not.toBe(0);
+      const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(combined).toMatch(/ValidatePattern|cannot validate argument/i);
+    }
+
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-repo-ok-'));
+    try {
+      const { binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase);
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', scriptPath, '-Repo', 'owner.name/repo_1-test', '-Tag', 'v0.5.28', '-Portable', '-Json'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` },
+          timeout: 30000,
+        },
+      );
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 60000);
 });

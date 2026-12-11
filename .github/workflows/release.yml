@@ -56,10 +56,8 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-            node scripts/verify-release-version.mjs --tag "$RAW_REF"
-          elif [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
-            git fetch origin main --quiet
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            git fetch origin main --tags --quiet
             if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
               echo "::error::Refusing manual release dispatch: commit $GITHUB_SHA is not an ancestor of origin/main." >&2
               exit 1
@@ -79,6 +77,7 @@ jobs:
               console.log(`Dispatch CI gate passed: ${runs[0].url}`);
             ' "$CI_JSON" "$GITHUB_SHA"
           fi
+          node scripts/verify-release-version.mjs --tag "$RAW_REF"
 
       - name: Build shared frontend dist & verify static invariants
         run: |
@@ -137,7 +136,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
           RUST_TARGET: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
@@ -146,10 +144,8 @@ jobs:
           if ($rawRef -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Invalid release tag '$rawRef': expected format ^v\d+\.\d+\.\d+$"
           }
-          if ($env:GITHUB_EVENT_NAME -eq "push") {
-            node scripts/verify-release-version.mjs --tag $rawRef
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          node scripts/verify-release-version.mjs --tag $rawRef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ver = $rawRef.TrimStart('v')
           $nsisDir = "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "dist-release"
@@ -266,7 +262,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
           RUST_TARGET: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
@@ -277,9 +272,7 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-            node scripts/verify-release-version.mjs --tag "$RAW_REF"
-          fi
+          node scripts/verify-release-version.mjs --tag "$RAW_REF"
           VER="${RAW_REF#v}"
           MACOS_BUNDLE_DIR="src-tauri/target/$RUST_TARGET/release/bundle/macos"
           rm -rf dist-release "$MACOS_BUNDLE_DIR"
@@ -379,7 +372,6 @@ jobs:
         env:
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
@@ -389,9 +381,7 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-            node scripts/verify-release-version.mjs --tag "$RAW_REF"
-          fi
+          node scripts/verify-release-version.mjs --tag "$RAW_REF"
           VER="${RAW_REF#v}"
           rm -rf dist-release src-tauri/target/release/bundle/deb
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
@@ -498,7 +488,6 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
@@ -507,9 +496,7 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-            node scripts/verify-release-version.mjs --tag "$RAW_REF"
-          fi
+          node scripts/verify-release-version.mjs --tag "$RAW_REF"
           VER="${RAW_REF#v}"
           rm -rf dist-release src-tauri/gen/android/app/build/outputs/apk
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
@@ -567,7 +554,6 @@ jobs:
         env:
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
@@ -576,9 +562,7 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-            node scripts/verify-release-version.mjs --tag "$RAW_REF"
-          fi
+          node scripts/verify-release-version.mjs --tag "$RAW_REF"
           echo "tag=$RAW_REF" >> "$GITHUB_OUTPUT"
 
       - name: Download all platform artifacts
