@@ -3414,9 +3414,11 @@ mod tests {
     #[test]
     fn test_ladder_4x_tp_peak_trailing_stop_and_chip_health_scoring() {
         let mut portfolio = MemeSniperPortfolio::new(1000.0);
-        let mut cfg = MemeSniperConfig::default();
-        cfg.double_take_half = true;
-        cfg.stop_loss_pct = 35.0;
+        let cfg = MemeSniperConfig {
+            double_take_half: true,
+            stop_loss_pct: 35.0,
+            ..Default::default()
+        };
         let mut cand = sample_sandbox_candidates(1_000)
             .into_iter()
             .find(|c| c.audit.passed)
