@@ -629,12 +629,7 @@ async fn run_single_trader_poll(
                 if let Some(ref app_handle) = app {
                     let _ = app_handle.emit(
                         "poller-sync-status",
-                        PollerSyncStatus {
-                            source: PollerSyncSource::Copy,
-                            ok: true,
-                            error: None,
-                            timestamp_ms: current_epoch_ms(),
-                        },
+                        PollerSyncStatus::ok(PollerSyncSource::Copy, current_epoch_ms()),
                     );
                 }
             }
@@ -650,7 +645,10 @@ async fn run_single_trader_poll(
                 };
             }
             let err_now_ms = current_epoch_ms();
-            let err_msg = err.to_string();
+            let raw_err_msg = err.to_string();
+            let status_payload =
+                PollerSyncStatus::failure(PollerSyncSource::Copy, &raw_err_msg, err_now_ms);
+            let safe_err_msg = status_payload.error.as_deref().unwrap_or("");
             let first_err = {
                 let mut errs = shared
                     .last_poll_error
@@ -660,20 +658,12 @@ async fn run_single_trader_poll(
             };
             if first_err {
                 eprintln!(
-                    "[bcm-app] copy_poller fetch failed for {}: {err_msg}",
+                    "[bcm-app] copy_poller fetch failed for {}: {safe_err_msg}",
                     trader.portfolio_id
                 );
             }
             if let Some(ref app_handle) = app {
-                let _ = app_handle.emit(
-                    "poller-sync-status",
-                    PollerSyncStatus {
-                        source: PollerSyncSource::Copy,
-                        ok: false,
-                        error: Some(err_msg),
-                        timestamp_ms: err_now_ms,
-                    },
-                );
+                let _ = app_handle.emit("poller-sync-status", status_payload);
             }
             return PollTaskOutcome {
                 portfolio_id: trader.portfolio_id,
@@ -861,12 +851,7 @@ async fn run_copy_tier_poller_with_client(
             if let Some(ref app_handle) = app {
                 let _ = app_handle.emit(
                     "poller-sync-status",
-                    PollerSyncStatus {
-                        source: PollerSyncSource::Copy,
-                        ok: true,
-                        error: None,
-                        timestamp_ms: current_epoch_ms(),
-                    },
+                    PollerSyncStatus::ok(PollerSyncSource::Copy, current_epoch_ms()),
                 );
             }
         }
@@ -2126,5 +2111,25 @@ mod tests {
             reconciled.positions.iter().any(|p| p.symbol == "ETHUSDT"),
             "reconciled snapshot must preserve ETHUSDT position across 30s full hydration without oscillating"
         );
+    }
+
+    #[test]
+    fn test_issue_541_copy_poller_sync_status_sanitizes_error_payload() {
+        let win_dir = "Users";
+        let unix_dir = "home";
+        let raw_err = format!(
+            r#"connect failed via http://alice:pw123@127.0.0.1:7890 reading C:\{win_dir}\alice\cert.pem and /{unix_dir}/alice/ca.crt"#
+        );
+        let st = PollerSyncStatus::failure(PollerSyncSource::Copy, &raw_err, 1_700_000_000_000);
+        assert!(!st.ok);
+        let err_text = st.error.as_deref().expect("error payload must be present");
+        assert!(
+            !err_text.contains("alice")
+                && !err_text.contains("pw123")
+                && !err_text.contains(win_dir)
+                && !err_text.contains(unix_dir),
+            "copy_poller PollerSyncStatus error must redact paths and credentials: {err_text}"
+        );
+        assert!(err_text.contains("http://***@127.0.0.1:7890"), "got: {err_text}");
     }
 }

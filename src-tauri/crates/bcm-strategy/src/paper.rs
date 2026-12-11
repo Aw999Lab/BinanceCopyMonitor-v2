@@ -213,7 +213,7 @@ impl PaperPortfolio {
         if self.circuit_breaker_reason.is_some() && self.has_persistent_breaker_lock() {
             return;
         }
-        self.circuit_breaker_reason = Some(reason);
+        self.circuit_breaker_reason = Some(bcm_core::sanitize_error_for_ui(&reason));
         self.last_breaker_day_bucket = Some(self.last_day_bucket);
     }
 

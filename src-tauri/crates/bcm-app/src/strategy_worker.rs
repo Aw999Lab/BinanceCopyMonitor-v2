@@ -1614,9 +1614,9 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
                             .collect();
                         paper.remove_pending_testnet_closes(&succeeded_syms);
                         paper.queue_pending_testnet_closes(&failed_syms);
+                        let safe_err = bcm_core::sanitize_error_for_ui(&err.message);
                         paper.trigger_persistent_circuit_breaker(format!(
-                            "Testnet 组合平仓同步失败，请核对测试网持仓: {}",
-                            err.message
+                            "Testnet 组合平仓同步失败，请核对测试网持仓: {safe_err}"
                         ));
                     }
                 }
@@ -1634,8 +1634,9 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
                 let mut paper = state.paper_portfolio.write().await;
                 if !epoch_stale(state, expected_epoch) {
                     paper.queue_pending_testnet_closes(other_syms);
+                    let safe_err = bcm_core::sanitize_error_for_ui(&err);
                     paper.trigger_persistent_circuit_breaker(format!(
-                        "Testnet 组合平仓同步失败，请核对测试网持仓: {err}"
+                        "Testnet 组合平仓同步失败，请核对测试网持仓: {safe_err}"
                     ));
                 }
             }
