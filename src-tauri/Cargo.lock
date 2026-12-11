@@ -272,6 +272,7 @@ dependencies = [
  "bcm-notify",
  "bcm-storage",
  "bcm-strategy",
+ "futures-util",
  "rusqlite",
  "serde",
  "serde_json",

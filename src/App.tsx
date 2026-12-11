@@ -47,7 +47,7 @@ import {
 } from './features/futures/FuturesWorkspaceView';
 import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
 import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
-import { playAlertAudio } from './utils/alertAudio';
+import { installAudioUnlockListeners, playAlertAudio } from './utils/alertAudio';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createAnomalyStore } from './stores/anomalyStore';
@@ -890,6 +890,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       }
     }
   }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, retryingDb]);
+
+  useEffect(() => installAudioUnlockListeners(), []);
 
   useEffect(() => {
     isMountedRef.current = true;

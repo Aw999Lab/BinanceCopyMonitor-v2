@@ -624,9 +624,18 @@ impl Storage {
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
-        self.conn
-            .lock()
-            .map_err(|_| StorageError::Sqlite("storage mutex poisoned".into()))
+        match self.conn.lock() {
+            Ok(guard) => Ok(guard),
+            Err(poisoned) => {
+                eprintln!("[bcm-storage] warning: recovering poisoned SQLite connection mutex");
+                let guard = poisoned.into_inner();
+                if !guard.is_autocommit() {
+                    let _ = guard.execute_batch("ROLLBACK;");
+                }
+                self.conn.clear_poison();
+                Ok(guard)
+            }
+        }
     }
 
     pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
@@ -1722,16 +1731,24 @@ impl Drop for Storage {
         if self.newer_schema_version.is_some() {
             return;
         }
-        if let Ok(conn) = self.conn.get_mut() {
-            let _ = conn.busy_timeout(Duration::from_millis(0));
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            });
-        }
+        let conn = match self.conn.get_mut() {
+            Ok(c) => c,
+            Err(poisoned) => {
+                let c = poisoned.into_inner();
+                if !c.is_autocommit() {
+                    let _ = c.execute_batch("ROLLBACK;");
+                }
+                c
+            }
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(0));
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
     }
 }
 
@@ -3354,5 +3371,50 @@ mod tests {
             !main_backup.exists(),
             "rolled-back main backup file must not remain behind"
         );
+    }
+
+    #[test]
+    fn test_storage_recovers_from_poisoned_mutex_and_rolls_back_uncommitted_tx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("poison_recover.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = std::sync::Arc::new(Storage::open(&db_path, cipher).expect("open"));
+
+        store
+            .save_corrupt_backup("test_key", r#"{"marker":"clean"}"#)
+            .expect("seed initial backup");
+
+        let store_panic = store.clone();
+        let handle = std::thread::spawn(move || {
+            let conn = store_panic.lock_conn().expect("lock before panic");
+            conn.execute_batch(
+                "BEGIN; INSERT OR REPLACE INTO corrupt_state_backups (key, raw_json, backed_up_at_ms) VALUES ('test_key', '{\"marker\":\"dirty\"}', 999);",
+            )
+            .expect("begin uncommitted tx");
+            panic!("simulated panic while holding Storage::conn mutex");
+        });
+        assert!(handle.join().is_err(), "worker thread must panic");
+
+        let recovered_json = store
+            .load_corrupt_backup("test_key")
+            .expect("lock_conn must recover from poisoned mutex instead of returning Err")
+            .expect("backup row must still exist");
+        assert!(
+            !store.conn.is_poisoned(),
+            "lock_conn must clear mutex poison flag after recovery"
+        );
+        assert!(
+            recovered_json.contains("\"clean\""),
+            "uncommitted write from panicking thread must be rolled back, got: {recovered_json}"
+        );
+
+        store
+            .save_corrupt_backup("test_key_after_recover", r#"{"marker":"after_recover"}"#)
+            .expect("subsequent writes must succeed after poison recovery");
+        let after = store
+            .load_corrupt_backup("test_key_after_recover")
+            .expect("read after recovery")
+            .expect("saved json");
+        assert!(after.contains("after_recover"));
     }
 }

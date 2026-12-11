@@ -20,6 +20,7 @@ const PRIORITY_SYMBOLS: &[&str] = &[
     "LINKUSDT", "AVAXUSDT",
 ];
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn shutdown_and_checkpoint_storage(
     shutdown: &tokio_util::sync::CancellationToken,
     storage: &bcm_storage::Storage,
@@ -30,6 +31,93 @@ pub(crate) fn shutdown_and_checkpoint_storage(
         std::thread::sleep(drain_window);
     }
     storage.wal_checkpoint_truncate()
+}
+
+pub(crate) fn shutdown_and_checkpoint_storage_bounded(
+    shutdown: &tokio_util::sync::CancellationToken,
+    storage: Arc<bcm_storage::Storage>,
+    drain_window: Duration,
+    timeout: Duration,
+) -> Result<(), String> {
+    shutdown.cancel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        if !drain_window.is_zero() {
+            std::thread::sleep(drain_window);
+        }
+        let res = storage
+            .wal_checkpoint_truncate()
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "退出 WAL 检查点超时（>{}ms），已放行退出避免主线程卡死",
+            timeout.as_millis()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("退出 WAL 检查点后台线程意外中断".to_string())
+        }
+    }
+}
+
+pub(crate) fn worker_restart_backoff(panic_count: u32) -> Duration {
+    let shift = panic_count.saturating_sub(1).min(4);
+    let secs = (1u64 << shift).min(30);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn panic_payload_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected worker panic".to_string()
+    }
+}
+
+pub(crate) fn spawn_supervised_worker<F, Fut>(
+    worker_name: &'static str,
+    app: Option<tauri::AppHandle>,
+    state: Arc<AppCoreState>,
+    mut make_future: F,
+) -> tauri::async_runtime::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use futures_util::FutureExt;
+
+    tauri::async_runtime::spawn(async move {
+        let mut panic_count: u32 = 0;
+        loop {
+            if state.shutdown.is_cancelled() {
+                break;
+            }
+            let fut = make_future();
+            match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                Ok(()) => break,
+                Err(payload) => {
+                    panic_count = panic_count.saturating_add(1);
+                    let reason = panic_payload_summary(&*payload);
+                    eprintln!(
+                        "[bcm-app] supervised worker '{worker_name}' panicked (#{panic_count}): {reason}"
+                    );
+                    state.record_worker_panic(worker_name, panic_count, &reason, app.as_ref());
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    let backoff = worker_restart_backoff(panic_count);
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub fn should_hide_on_window_close(label: &str) -> bool {
@@ -80,7 +168,22 @@ pub fn should_hide_window_on_close(
 
 pub fn format_webview_startup_error_zh(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("0x800700aa")
+    if err.contains("沙盒")
+        || err.contains("已在运行中")
+        || err.contains("互斥锁")
+        || lower.contains("bcm-profile.lock")
+    {
+        format!("沙盒实例启动失败：{err}")
+    } else if lower.contains("setup hook")
+        || lower.contains("sqlite")
+        || err.contains("数据目录")
+        || err.contains("内存兜底")
+        || err.contains("数据库")
+    {
+        format!(
+            "客户端初始化失败：本地数据或运行状态准备异常，请检查数据目录权限或关闭残留进程后重试。\n\n技术详情：{err}"
+        )
+    } else if lower.contains("0x800700aa")
         || lower.contains("ebwebview")
         || lower.contains("user data")
         || lower.contains("in use")
@@ -101,6 +204,72 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
             "客户端界面初始化失败，无法创建应用窗口。\n\n请检查显卡驱动或 WebView2 运行环境后重试。\n\n技术详情：{err}"
         )
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct SandboxPreflight {
+    pub data_dir: PathBuf,
+    pub lock_file: std::fs::File,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub webview_data_dir: Option<PathBuf>,
+}
+
+pub(crate) fn resolve_sandbox_webview_data_dir(
+    data_dir: &Path,
+    existing_webview2_env: Option<&str>,
+) -> Option<PathBuf> {
+    if existing_webview2_env.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some(data_dir.join("ebwebview"))
+}
+
+pub(crate) fn prepare_sandbox_preflight_with<FEnv, FWrite>(
+    profile: Option<&str>,
+    os: TargetOsKind,
+    env_get: FEnv,
+    check_writable: FWrite,
+) -> Result<Option<SandboxPreflight>, String>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWrite: Fn(&Path) -> Result<(), String>,
+{
+    let Some(clean_profile) = runtime_profile_from(profile) else {
+        return Ok(None);
+    };
+    let resolution = resolve_persistent_base_data_dir_with(
+        Err("early sandbox preflight".to_string()),
+        Some(&clean_profile),
+        os,
+        &env_get,
+        check_writable,
+    );
+    let Some(base_dir) = resolution.base_dir else {
+        return Ok(None);
+    };
+    let data_dir = profile_data_dir(&base_dir, Some(&clean_profile));
+    let lock_file = try_acquire_profile_lock(&data_dir)?;
+    let existing_wv_env = env_get("WEBVIEW2_USER_DATA_FOLDER");
+    let webview_data_dir =
+        resolve_sandbox_webview_data_dir(&data_dir, existing_wv_env.as_deref());
+    if let Some(ref wv_dir) = webview_data_dir {
+        std::fs::create_dir_all(wv_dir)
+            .map_err(|e| format!("创建沙盒 WebView2 目录失败: {e}"))?;
+    }
+    Ok(Some(SandboxPreflight {
+        data_dir,
+        lock_file,
+        webview_data_dir,
+    }))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn should_restore_on_macos_reopen(
+    has_visible_windows: bool,
+    main_visible: bool,
+    main_minimized: bool,
+) -> bool {
+    !has_visible_windows || !main_visible || main_minimized
 }
 
 pub(crate) fn try_acquire_profile_lock(data_dir: &Path) -> Result<std::fs::File, String> {
@@ -458,6 +627,40 @@ where
     FEnv: Fn(&str) -> Option<String>,
     FWrite: Fn(&Path) -> Result<(), String>,
 {
+    initialize_app_core_state_for_startup_with_lock(
+        primary,
+        profile,
+        os,
+        env_get,
+        check_writable,
+        None,
+    )
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path, os: TargetOsKind) -> bool {
+    if a == b || normalize_path_for_prefix_cmp(a, os) == normalize_path_for_prefix_cmp(b, os) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => {
+            ca == cb || normalize_path_for_prefix_cmp(&ca, os) == normalize_path_for_prefix_cmp(&cb, os)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn initialize_app_core_state_for_startup_with_lock<FEnv, FWrite>(
+    primary: Result<PathBuf, String>,
+    profile: Option<String>,
+    os: TargetOsKind,
+    env_get: FEnv,
+    check_writable: FWrite,
+    preacquired_profile_lock: Option<(PathBuf, std::fs::File)>,
+) -> Result<(AppCoreState, DataDirResolution), String>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWrite: Fn(&Path) -> Result<(), String>,
+{
     let resolution = resolve_persistent_base_data_dir_with(
         primary,
         profile.as_deref(),
@@ -470,8 +673,18 @@ where
         Some(base_data_dir) => {
             let data_dir = profile_data_dir(base_data_dir, profile.as_deref());
             let profile_lock = if profile.is_some() {
-                Some(try_acquire_profile_lock(&data_dir)?)
+                match preacquired_profile_lock {
+                    Some((locked_dir, file)) if paths_refer_to_same_dir(&locked_dir, &data_dir, os) => {
+                        Some(file)
+                    }
+                    Some((_, file)) => {
+                        drop(file);
+                        Some(try_acquire_profile_lock(&data_dir)?)
+                    }
+                    None => Some(try_acquire_profile_lock(&data_dir)?),
+                }
             } else {
+                drop(preacquired_profile_lock);
                 None
             };
             let db_path = data_dir.join("bcm_v2.sqlite3");
@@ -621,21 +834,58 @@ pub fn run() {
     #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
-    let builder = tauri::Builder::default()
+    let preacquired_lock = if active_profile.is_some() {
+        match prepare_sandbox_preflight_with(
+            active_profile.as_deref(),
+            TargetOsKind::current(),
+            |key| std::env::var(key).ok(),
+            ensure_persistent_dir_writable,
+        ) {
+            Ok(Some(preflight)) => {
+                #[cfg(windows)]
+                if let Some(ref wv_dir) = preflight.webview_data_dir {
+                    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", wv_dir);
+                }
+                Arc::new(std::sync::Mutex::new(Some((
+                    preflight.data_dir,
+                    preflight.lock_file,
+                ))))
+            }
+            Ok(None) => Arc::new(std::sync::Mutex::new(None)),
+            Err(err) => {
+                handle_webview_build_failure(&err, true);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        Arc::new(std::sync::Mutex::new(None))
+    };
+
+    #[cfg(desktop)]
+    let builder = if !is_sandbox {
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+            |app, _argv, _cwd| {
+                restore_desktop_main_window(app);
+            },
+        ))
+    } else {
+        tauri::Builder::default()
+    };
+    #[cfg(not(desktop))]
+    let builder = tauri::Builder::default();
+
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_bcm_android::init());
     #[cfg(desktop)]
     let builder = if !is_sandbox {
-        builder
-            .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-                restore_desktop_main_window(app);
-            }))
-            .plugin(tauri_plugin_updater::Builder::new().build())
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
     } else {
         builder
     };
 
     let setup_profile = active_profile.clone();
+    let setup_lock = preacquired_lock.clone();
     let app_build = builder
         .on_window_event(move |window, event| {
             #[cfg(not(desktop))]
@@ -658,12 +908,14 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let (state, _resolution) = initialize_app_core_state_for_startup(
+            let preacquired = setup_lock.lock().ok().and_then(|mut g| g.take());
+            let (state, _resolution) = initialize_app_core_state_for_startup_with_lock(
                 app.path().app_data_dir().map_err(|e| e.to_string()),
                 setup_profile.clone(),
                 TargetOsKind::current(),
                 |key| std::env::var(key).ok(),
                 ensure_persistent_dir_writable,
+                preacquired,
             )
             .map_err(|err| {
                 eprintln!("[bcm-app] {err}");
@@ -711,12 +963,21 @@ pub fn run() {
 
             let state_probe = state.clone();
             tauri::async_runtime::spawn(async move {
+                if state_probe.shutdown.is_cancelled() {
+                    return;
+                }
                 let pool = state_probe.endpoint_pool.read().await.clone();
                 let bapi = state_probe.bapi_pool.read().await.clone();
                 let state_fapi = state_probe.clone();
                 let fapi_warm = async move {
                     let _ = pool.probe_all("/fapi/v1/time").await;
+                    if state_fapi.shutdown.is_cancelled() {
+                        return;
+                    }
                     let client = state_fapi.futures_client().await;
+                    if state_fapi.shutdown.is_cancelled() {
+                        return;
+                    }
                     if let Ok(ticks) = client.fetch_24hr_tickers().await {
                         let _ = state_fapi.ticker_tx.send(ticks);
                     }
@@ -726,6 +987,9 @@ pub fn run() {
                     let _ = bapi
                         .probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
                         .await;
+                    if state_bapi.shutdown.is_cancelled() {
+                        return;
+                    }
                     let warm_square_query = SquareFeedQuery {
                         tab: SquareFeedTab::Discover,
                         page_index: 1,
@@ -751,64 +1015,84 @@ pub fn run() {
                         )
                     );
                 };
-                tokio::join!(fapi_warm, bapi_warm);
+                tokio::select! {
+                    _ = state_probe.shutdown.cancelled() => {}
+                    _ = async { tokio::join!(fapi_warm, bapi_warm); } => {}
+                }
             });
 
             let state_proxy_watch = state.clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = state_proxy_watch.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            spawn_supervised_worker(
+                "system-proxy-watcher",
+                Some(app.handle().clone()),
+                state.clone(),
+                move || {
+                    let st = state_proxy_watch.clone();
+                    async move {
+                        loop {
+                            tokio::select! {
+                                _ = st.shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                            }
+                            st.sync_system_proxy_if_changed().await;
+                        }
                     }
-                    state_proxy_watch.sync_system_proxy_if_changed().await;
-                }
-            });
+                },
+            );
 
             let state_rest_ticker = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut consecutive_errs: u32 = 0;
-                loop {
-                    let backoff_wait = if consecutive_errs > 0 {
-                        let exp_secs = (6u64 << consecutive_errs.min(3)).min(30);
-                        Duration::from_secs(exp_secs)
-                    } else {
-                        Duration::from_secs(5)
-                    };
-                    tokio::select! {
-                        _ = state_rest_ticker.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(backoff_wait) => {}
-                    }
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let last_ws = state_rest_ticker
-                        .last_ws_mini_ticker_ms
-                        .load(Ordering::Relaxed);
-                    if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 5_000 {
-                        let client = state_rest_ticker.futures_client().await;
-                        match client.fetch_24hr_tickers().await {
-                            Ok(ticks) => {
-                                consecutive_errs = 0;
-                                let _ = state_rest_ticker.ticker_tx.send(ticks);
+            spawn_supervised_worker(
+                "rest-ticker-fallback",
+                Some(app.handle().clone()),
+                state.clone(),
+                move || {
+                    let st = state_rest_ticker.clone();
+                    async move {
+                        let mut consecutive_errs: u32 = 0;
+                        loop {
+                            let backoff_wait = if consecutive_errs > 0 {
+                                let exp_secs = (6u64 << consecutive_errs.min(3)).min(30);
+                                Duration::from_secs(exp_secs)
+                            } else {
+                                Duration::from_secs(5)
+                            };
+                            tokio::select! {
+                                _ = st.shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(backoff_wait) => {}
                             }
-                            Err(err) => {
-                                consecutive_errs = consecutive_errs.saturating_add(1);
-                                let rl_backoff = anomaly_worker::rate_limit_backoff_duration(&err);
-                                if !rl_backoff.is_zero() {
-                                    tokio::select! {
-                                        _ = state_rest_ticker.shutdown.cancelled() => break,
-                                        _ = tokio::time::sleep(rl_backoff) => {}
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            let last_ws = st
+                                .last_ws_mini_ticker_ms
+                                .load(Ordering::Relaxed);
+                            if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 5_000 {
+                                let client = st.futures_client().await;
+                                match client.fetch_24hr_tickers().await {
+                                    Ok(ticks) => {
+                                        consecutive_errs = 0;
+                                        let _ = st.ticker_tx.send(ticks);
+                                    }
+                                    Err(err) => {
+                                        consecutive_errs = consecutive_errs.saturating_add(1);
+                                        let rl_backoff =
+                                            anomaly_worker::rate_limit_backoff_duration(&err);
+                                        if !rl_backoff.is_zero() {
+                                            tokio::select! {
+                                                _ = st.shutdown.cancelled() => break,
+                                                _ = tokio::time::sleep(rl_backoff) => {}
+                                            }
+                                        }
                                     }
                                 }
+                            } else {
+                                consecutive_errs = 0;
                             }
                         }
-                    } else {
-                        consecutive_errs = 0;
                     }
-                }
-            });
+                },
+            );
 
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
             anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
@@ -817,85 +1101,102 @@ pub fn run() {
             strategy_worker::spawn_meme_radar_worker(app.handle().clone(), state.clone());
 
             let state_maint = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(600));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = state_maint.shutdown.cancelled() => break,
-                        _ = ticker.tick() => {
-                            let storage = state_maint.active_storage();
-                            match tokio::task::spawn_blocking(move || {
-                                if let Err(err) = storage.reclaim_freelist_if_needed(64, 512) {
-                                    eprintln!("[bcm-app] periodic freelist reclaim failed: {err}");
-                                }
-                                storage.wal_checkpoint_truncate()
-                            })
-                            .await
-                            {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(err)) => {
-                                    eprintln!("[bcm-app] periodic WAL checkpoint failed: {err}");
-                                }
-                                Err(join_err) => {
-                                    eprintln!(
-                                        "[bcm-app] periodic WAL checkpoint task panicked: {join_err}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            let mut rx = state.ticker_tx.subscribe();
-            let app_handle = app.handle().clone();
-            let state_ticks = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
-                loop {
-                    tokio::select! {
-                        _ = state_ticks.shutdown.cancelled() => break,
-                        res = rx.recv() => {
-                            let (batch, was_lagged) = match res {
-                                Ok(b) => (b, false),
-                                Err(RecvError::Lagged(skipped)) => {
-                                    eprintln!("[bcm-app] main ticker_tx lagged by {skipped} batches, syncing latest snapshot");
-                                    (Vec::new(), true)
-                                }
-                                Err(RecvError::Closed) => break,
-                            };
-                            let is_multi_symbol = was_lagged || batch.len() > 1;
-                            if !batch.is_empty() {
-                                state_ticks.record_ticker_batch(batch).await;
-                            }
-                            if is_multi_symbol || last_emit.elapsed() >= Duration::from_millis(250) {
-                                last_emit = Instant::now();
-                                let active_sym = state_ticks
-                                    .active_futures_sub
-                                    .lock()
-                                    .map(|g| g.0.clone())
-                                    .unwrap_or_else(|p| p.into_inner().0.clone());
-                                let map = state_ticks.latest_ticks.read().await;
-                                let mut emit_subset: Vec<_> = PRIORITY_SYMBOLS
-                                    .iter()
-                                    .filter_map(|sym| map.get(*sym).cloned())
-                                    .collect();
-                                if !PRIORITY_SYMBOLS.contains(&active_sym.as_str()) {
-                                    if let Some(active_tick) = map.get(&active_sym).cloned() {
-                                        emit_subset.push(active_tick);
+            spawn_supervised_worker(
+                "sqlite-wal-maintenance",
+                Some(app.handle().clone()),
+                state.clone(),
+                move || {
+                    let st = state_maint.clone();
+                    async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(600));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = st.shutdown.cancelled() => break,
+                                _ = ticker.tick() => {
+                                    let storage = st.active_storage();
+                                    match tokio::task::spawn_blocking(move || {
+                                        if let Err(err) = storage.reclaim_freelist_if_needed(64, 512) {
+                                            eprintln!("[bcm-app] periodic freelist reclaim failed: {err}");
+                                        }
+                                        storage.wal_checkpoint_truncate()
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => {
+                                            eprintln!("[bcm-app] periodic WAL checkpoint failed: {err}");
+                                        }
+                                        Err(join_err) => {
+                                            eprintln!(
+                                                "[bcm-app] periodic WAL checkpoint task panicked: {join_err}"
+                                            );
+                                        }
                                     }
                                 }
-                                drop(map);
-                                if !emit_subset.is_empty() {
-                                    let _ = app_handle.emit("ticker-batch", &emit_subset);
+                            }
+                        }
+                    }
+                },
+            );
+
+            let app_handle = app.handle().clone();
+            let state_ticks = state.clone();
+            spawn_supervised_worker(
+                "ticker-batch-emitter",
+                Some(app.handle().clone()),
+                state.clone(),
+                move || {
+                    let mut rx = state_ticks.ticker_tx.subscribe();
+                    let handle = app_handle.clone();
+                    let st = state_ticks.clone();
+                    async move {
+                        let mut last_emit = Instant::now() - Duration::from_secs(1);
+                        loop {
+                            tokio::select! {
+                                _ = st.shutdown.cancelled() => break,
+                                res = rx.recv() => {
+                                    let (batch, was_lagged) = match res {
+                                        Ok(b) => (b, false),
+                                        Err(RecvError::Lagged(skipped)) => {
+                                            eprintln!("[bcm-app] main ticker_tx lagged by {skipped} batches, syncing latest snapshot");
+                                            (Vec::new(), true)
+                                        }
+                                        Err(RecvError::Closed) => break,
+                                    };
+                                    let is_multi_symbol = was_lagged || batch.len() > 1;
+                                    if !batch.is_empty() {
+                                        st.record_ticker_batch(batch).await;
+                                    }
+                                    if is_multi_symbol || last_emit.elapsed() >= Duration::from_millis(250) {
+                                        last_emit = Instant::now();
+                                        let active_sym = st
+                                            .active_futures_sub
+                                            .lock()
+                                            .map(|g| g.0.clone())
+                                            .unwrap_or_else(|p| p.into_inner().0.clone());
+                                        let map = st.latest_ticks.read().await;
+                                        let mut emit_subset: Vec<_> = PRIORITY_SYMBOLS
+                                            .iter()
+                                            .filter_map(|sym| map.get(*sym).cloned())
+                                            .collect();
+                                        if !PRIORITY_SYMBOLS.contains(&active_sym.as_str()) {
+                                            if let Some(active_tick) = map.get(&active_sym).cloned() {
+                                                emit_subset.push(active_tick);
+                                            }
+                                        }
+                                        drop(map);
+                                        if !emit_subset.is_empty() {
+                                            let _ = handle.emit("ticker-batch", &emit_subset);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            });
+                },
+            );
 
             Ok(())
         })
@@ -979,14 +1280,34 @@ pub fn run() {
     };
 
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            let (main_visible, main_minimized) = app_handle
+                .get_webview_window("main")
+                .map(|w| {
+                    (
+                        w.is_visible().unwrap_or(false),
+                        w.is_minimized().unwrap_or(false),
+                    )
+                })
+                .unwrap_or((false, false));
+            if should_restore_on_macos_reopen(has_visible_windows, main_visible, main_minimized) {
+                restore_desktop_main_window(app_handle);
+            }
+        }
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
-                if let Err(err) = shutdown_and_checkpoint_storage(
+                if let Err(err) = shutdown_and_checkpoint_storage_bounded(
                     &state.shutdown,
-                    state.active_storage().as_ref(),
+                    state.active_storage(),
                     Duration::from_millis(60),
+                    Duration::from_millis(800),
                 ) {
-                    eprintln!("[bcm-app] exit WAL checkpoint failed: {err}");
+                    eprintln!("[bcm-app] exit WAL checkpoint warning: {err}");
                 }
             }
         }
@@ -1432,5 +1753,226 @@ mod tests {
             0,
             "WAL file must be truncated to 0 bytes after exit drain"
         );
+    }
+
+    #[test]
+    fn test_sandbox_preflight_acquires_lock_before_window_and_isolates_webview_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let appdata = dir.path().join("roaming");
+        let env_map = std::collections::HashMap::from([(
+            "APPDATA",
+            appdata.to_string_lossy().to_string(),
+        )]);
+
+        let preflight = super::prepare_sandbox_preflight_with(
+            Some("dogfood"),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("preflight ok")
+        .expect("sandbox preflight some");
+
+        let expected_data_dir = appdata
+            .join("com.bcm.terminal")
+            .join("profiles")
+            .join("dogfood");
+        assert_eq!(preflight.data_dir, expected_data_dir);
+        assert_eq!(
+            preflight.webview_data_dir.as_deref(),
+            Some(expected_data_dir.join("ebwebview").as_path())
+        );
+        assert!(
+            expected_data_dir.join("ebwebview").is_dir(),
+            "sandbox ebwebview directory must be created before window build"
+        );
+
+        // Concurrent launch with the same BCM_PROFILE must fail immediately at preflight
+        let dup_err = super::prepare_sandbox_preflight_with(
+            Some("dogfood"),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect_err("second sandbox instance must fail preflight lock");
+        assert!(dup_err.contains("已在运行中"), "unexpected err: {dup_err}");
+
+        // Setup hook must reuse pre-acquired lock even if path casing/symlink differs
+        let alt_case_base = appdata.join("COM.BCM.TERMINAL");
+        let (state, _res) = super::initialize_app_core_state_for_startup_with_lock(
+            Ok(alt_case_base),
+            Some("dogfood".to_string()),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+            Some((preflight.data_dir.clone(), preflight.lock_file)),
+        )
+        .expect("setup must reuse preacquired sandbox lock even when path case differs");
+        assert!(state.is_sandbox());
+
+        // Different directory handoff must drop the old lock before re-acquiring
+        let other_dir = dir.path().join("other_dir");
+        let other_lock = super::try_acquire_profile_lock(&expected_data_dir);
+        assert!(other_lock.is_err(), "preacquired lock must still be held by AppCoreState");
+        drop(state);
+        let handoff_lock = super::try_acquire_profile_lock(&expected_data_dir).expect("lock released");
+        let (state2, _res2) = super::initialize_app_core_state_for_startup_with_lock(
+            Ok(other_dir),
+            Some("dogfood".to_string()),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+            Some((expected_data_dir.clone(), handoff_lock)),
+        )
+        .expect("mismatch dir handoff must drop old lock cleanly");
+        assert!(state2.is_sandbox());
+
+        // Explicit WEBVIEW2_USER_DATA_FOLDER override (e.g. launch-smoke.ps1) must be preserved
+        assert_eq!(
+            super::resolve_sandbox_webview_data_dir(
+                &expected_data_dir,
+                Some("C:\\custom\\webview2"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_startup_error_formatting_separates_sandbox_lock_and_db_errors_from_webview2() {
+        let sandbox_msg = super::format_webview_startup_error_zh(
+            "同配置沙盒实例已在运行中，为防止多开踩踏同一个本地数据库，已阻止本次启动",
+        );
+        assert!(sandbox_msg.contains("沙盒实例启动失败"));
+        assert!(!sandbox_msg.contains("显卡驱动"));
+
+        let setup_db_msg = super::format_webview_startup_error_zh(
+            "error encountered during setup hook: 初始化内存兜底状态失败: sqlite busy",
+        );
+        assert!(setup_db_msg.contains("本地数据或运行状态准备异常"));
+        assert!(!setup_db_msg.contains("显卡驱动"));
+
+        let setup_runtime_msg = super::format_webview_startup_error_zh(
+            "error encountered during setup hook: async runtime not ready in use",
+        );
+        assert!(setup_runtime_msg.contains("本地数据或运行状态准备异常"));
+        assert!(!setup_runtime_msg.contains("WebView2"));
+
+        let gpu_msg = super::format_webview_startup_error_zh("DirectComposition create failed");
+        assert!(gpu_msg.contains("显卡驱动"));
+    }
+
+    #[test]
+    fn test_macos_reopen_restores_hidden_or_minimized_main_window() {
+        assert!(super::should_restore_on_macos_reopen(false, false, false));
+        assert!(
+            super::should_restore_on_macos_reopen(true, false, false),
+            "when alert-overlay is visible while main is hidden, Dock click must still restore main"
+        );
+        assert!(super::should_restore_on_macos_reopen(true, true, true));
+        assert!(!super::should_restore_on_macos_reopen(true, true, false));
+    }
+
+    #[test]
+    fn test_shutdown_and_checkpoint_storage_bounded_does_not_block_on_stuck_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("exit_bounded.sqlite3");
+        let cipher = bcm_storage::platform_cipher_for_db(&db_path).expect("cipher");
+        let storage = std::sync::Arc::new(
+            bcm_storage::Storage::open(&db_path, cipher).expect("open storage"),
+        );
+        let pad = "x".repeat(4096);
+        for i in 0..4 {
+            storage
+                .save_trader_snapshot_json(
+                    &format!("b-{i}"),
+                    &format!(r#"{{"portfolio_id":"b-{i}","pad":"{pad}"}}"#),
+                )
+                .expect("seed WAL");
+        }
+
+        // Hold an active WAL read snapshot that ignores shutdown so checkpoint hits busy contention
+        let reader_conn = rusqlite::Connection::open(&db_path).expect("reader conn");
+        reader_conn
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM trader_snapshots;")
+            .expect("hold read snapshot");
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started = std::time::Instant::now();
+        let res = super::shutdown_and_checkpoint_storage_bounded(
+            &shutdown,
+            storage.clone(),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(120),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(shutdown.is_cancelled(), "shutdown token must be cancelled");
+        assert!(res.is_err(), "stuck WAL reader should hit bounded timeout");
+        assert!(
+            elapsed < std::time::Duration::from_millis(700),
+            "bounded shutdown checkpoint must return promptly without blocking main thread: {elapsed:?}"
+        );
+
+        let _ = reader_conn.execute_batch("COMMIT;");
+    }
+
+    #[tokio::test]
+    async fn test_spawn_supervised_worker_restarts_after_panic_and_records_warning() {
+        let state = std::sync::Arc::new(
+            super::AppCoreState::new_in_memory().expect("in-memory state"),
+        );
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done_tx)));
+
+        let attempts_worker = attempts.clone();
+        let state_worker = state.clone();
+        let handle = super::spawn_supervised_worker(
+            "test-worker",
+            None,
+            state.clone(),
+            move || {
+                let attempts_inner = attempts_worker.clone();
+                let st = state_worker.clone();
+                let tx_slot = done_tx_slot.clone();
+                async move {
+                    let n = attempts_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        panic!("simulated worker crash");
+                    }
+                    if let Some(tx) = tx_slot.lock().expect("lock").take() {
+                        let _ = tx.send(());
+                    }
+                    st.shutdown.cancelled().await;
+                }
+            },
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("worker must restart within 5s after panic")
+            .expect("oneshot ok");
+
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "worker must run again after panic"
+        );
+        assert_eq!(state.worker_panic_count(), 1);
+        let warnings = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("panic recovery must record startup warning");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("test-worker") && w.contains("已自动重启")),
+            "unexpected warnings: {warnings:?}"
+        );
+
+        state.shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("supervised worker must stop cleanly on shutdown");
     }
 }
