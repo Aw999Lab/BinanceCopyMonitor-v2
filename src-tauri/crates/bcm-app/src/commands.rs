@@ -894,6 +894,9 @@ pub struct AppCoreState {
     pub db_error_summary: StdRwLock<Option<String>>,
     pub(crate) db_path: StdRwLock<Option<PathBuf>>,
     pub(crate) profile_lock_file: Mutex<Option<std::fs::File>>,
+    pub(crate) instance_lock_path: StdRwLock<Option<PathBuf>>,
+    pub(crate) relaunch_dispatched: AtomicBool,
+    pub(crate) last_ws_restart_ms: AtomicI64,
     pub worker_panic_count: AtomicU64,
 }
 
@@ -1054,6 +1057,38 @@ impl AppCoreState {
         if let Ok(mut guard) = self.profile_lock_file.lock() {
             *guard = Some(file);
         }
+    }
+
+    pub fn set_instance_lock_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.instance_lock_path.write() {
+            *guard = Some(path);
+        }
+    }
+
+    pub fn instance_lock_path(&self) -> Option<PathBuf> {
+        self.instance_lock_path
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn try_claim_relaunch_on_shutdown(&self) -> bool {
+        if !self.shutdown.is_cancelled() {
+            return false;
+        }
+        self.relaunch_dispatched
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn is_ws_heartbeat_stale(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        let last_ws = self.last_ws_mini_ticker_ms.load(Ordering::Relaxed);
+        last_ws == 0 || now_ms.saturating_sub(last_ws) >= max_age_ms
+    }
+
+    pub fn should_reconnect_ws_on_resume(&self, now_ms: i64) -> bool {
+        let last_restart = self.last_ws_restart_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_restart) >= 5_000 && self.is_ws_heartbeat_stale(now_ms, 15_000)
     }
 
     pub fn record_startup_warning(&self, warning: impl Into<String>) {
@@ -1795,6 +1830,9 @@ impl AppCoreState {
             db_error_summary: StdRwLock::new(None),
             db_path: StdRwLock::new(None),
             profile_lock_file: Mutex::new(None),
+            instance_lock_path: StdRwLock::new(None),
+            relaunch_dispatched: AtomicBool::new(false),
+            last_ws_restart_ms: AtomicI64::new(now_ms),
             worker_panic_count: AtomicU64::new(0),
         })
     }
@@ -3545,6 +3583,11 @@ impl AppCoreState {
     }
 
     fn restart_ws_stream_inner(&self, proxy_mode: ProxyMode) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.last_ws_restart_ms.store(now_ms, Ordering::Relaxed);
         bcm_binance::reset_ws_prefer_fallback_proxy();
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
@@ -4574,12 +4617,64 @@ impl AppCoreState {
         }
     }
 
+    pub async fn sync_android_foreground_status(&self, app: Option<&AppHandle>) {
+        if let Some(handle) = app {
+            #[cfg(target_os = "android")]
+            {
+                use tauri_plugin_bcm_android::BcmAndroidExt;
+                if let Ok(st) = handle.bcm_android().get_status().await {
+                    if !st.foreground_service_active
+                        && matches!(
+                            st.last_stop_reason.as_deref(),
+                            Some("user_stopped" | "timeout_data_sync_6h" | "orphan_restart_aborted")
+                        )
+                    {
+                        if let Ok(updated) =
+                            self.persist_mobile_background_service_setting(false).await
+                        {
+                            let _ = handle.emit(
+                                "settings-updated",
+                                Self::redact_settings_for_frontend(&updated),
+                            );
+                        }
+                    }
+                    let _ = handle.emit("mobile-monitoring-status", &st);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = handle;
+        }
+    }
+
+    pub async fn handle_android_resume(&self, app: Option<&AppHandle>) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let reconnected = if self.should_reconnect_ws_on_resume(now_ms) {
+            let proxy_mode = self
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            self.restart_ws_stream_async(proxy_mode).await;
+            true
+        } else {
+            false
+        };
+        self.sync_android_foreground_status(app).await;
+        reconnected
+    }
+
     pub async fn handle_android_native_events(
         &self,
         app: Option<&AppHandle>,
         events: Vec<tauri_plugin_bcm_android::AndroidNativeEvent>,
     ) {
         let mut need_network_rebuild = false;
+        let mut need_resume_sync = false;
         for ev in events {
             match ev.event_type.as_str() {
                 "serviceStopped" | "serviceTimeout" => {
@@ -4621,11 +4716,20 @@ impl AppCoreState {
                 "networkChanged" => {
                     need_network_rebuild = true;
                 }
+                "appResumed" => {
+                    need_resume_sync = true;
+                }
+                "appPaused" => {}
                 _ => {}
             }
         }
         if need_network_rebuild {
             self.handle_android_network_change().await;
+            if need_resume_sync {
+                self.sync_android_foreground_status(app).await;
+            }
+        } else if need_resume_sync {
+            let _ = self.handle_android_resume(app).await;
         }
     }
 
@@ -14238,6 +14342,26 @@ mod tests {
             .startup_warnings
             .expect("timeout warning recorded");
         assert!(warns.iter().any(|w| w.contains("6 小时")));
+    }
+
+    #[test]
+    fn test_issue_582_android_resume_ws_staleness_guard() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let now_ms: i64 = 1_700_000_000_000;
+
+        // Within 5s of restart/boot: never trigger redundant reconnect even if no tick yet
+        state.last_ws_restart_ms.store(now_ms - 2_000, Ordering::Relaxed);
+        state.last_ws_mini_ticker_ms.store(0, Ordering::Relaxed);
+        assert!(!state.should_reconnect_ws_on_resume(now_ms));
+
+        // After >5s since restart and >15s since last WS tick: stale -> reconnect
+        state.last_ws_restart_ms.store(now_ms - 20_000, Ordering::Relaxed);
+        state.last_ws_mini_ticker_ms.store(now_ms - 16_000, Ordering::Relaxed);
+        assert!(state.should_reconnect_ws_on_resume(now_ms));
+
+        // Recent WS tick (<15s): healthy -> no reconnect needed
+        state.last_ws_mini_ticker_ms.store(now_ms - 3_000, Ordering::Relaxed);
+        assert!(!state.should_reconnect_ws_on_resume(now_ms));
     }
 
     #[tokio::test]

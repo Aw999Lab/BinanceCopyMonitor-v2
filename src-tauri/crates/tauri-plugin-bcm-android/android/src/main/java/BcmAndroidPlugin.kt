@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -28,6 +29,7 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @InvokeArg
@@ -66,13 +68,88 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     private var lastNetworkSignature: String? = null
     private var networkBaselineReady = false
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val isInitialResume = AtomicBoolean(true)
 
     init {
+        BcmMonitorForegroundService.isHostActive.set(true)
         BcmMonitorForegroundService.ensureChannels(activity)
         BcmMonitorForegroundService.setNativeEventListener {
             flushPendingNativeEvents()
         }
         registerNetworkChangeMonitor()
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        BcmMonitorForegroundService.isHostActive.set(true)
+        if (isInitialResume.compareAndSet(true, false)) {
+            return
+        }
+        BcmMonitorForegroundService.pushNativeEvent(
+            JSONObject().apply {
+                put("type", "appResumed")
+                put("foregroundServiceActive", BcmMonitorForegroundService.isRunning.get())
+            },
+        )
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        super.onPause(activity)
+        if (!activity.isChangingConfigurations) {
+            BcmMonitorForegroundService.pushNativeEvent(
+                JSONObject().apply {
+                    put("type", "appPaused")
+                    put("foregroundServiceActive", BcmMonitorForegroundService.isRunning.get())
+                },
+            )
+        }
+    }
+
+    override fun onDestroy(activity: AppCompatActivity) {
+        if (!activity.isChangingConfigurations) {
+            BcmMonitorForegroundService.isHostActive.set(false)
+            if (BcmMonitorForegroundService.isRunning.get()) {
+                try {
+                    activity.applicationContext.stopService(
+                        Intent(activity.applicationContext, BcmMonitorForegroundService::class.java),
+                    )
+                } catch (_: Exception) {
+                    // Ignore stopService failures during host Activity teardown.
+                }
+                BcmMonitorForegroundService.isRunning.set(false)
+                BcmMonitorForegroundService.lastStopReason.set("app_exit")
+            }
+            unregisterNetworkChangeMonitor()
+            BcmMonitorForegroundService.setNativeEventListener(null)
+            cancelPendingNativeEventsInvoke()
+        }
+        super.onDestroy(activity)
+    }
+
+    private fun unregisterNetworkChangeMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        synchronized(networkCallbackLock) {
+            val cb = registeredNetworkCallback ?: return
+            registeredNetworkCallback = null
+            try {
+                val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                    as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+                // Ignore ConnectivityManager unregister failure on teardown.
+            }
+        }
+    }
+
+    private fun cancelPendingNativeEventsInvoke() {
+        val pending: Invoke? = synchronized(pendingEventsLock) {
+            pendingEventsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingEventsTimeoutRunnable = null
+            val current = pendingEventsInvoke
+            pendingEventsInvoke = null
+            current
+        }
+        pending?.resolve(JSObject().apply { put("events", JSArray()) })
     }
 
     private fun registerNetworkChangeMonitor() {
@@ -313,8 +390,11 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun startForegroundService(invoke: Invoke) {
         try {
+            BcmMonitorForegroundService.isHostActive.set(true)
             BcmMonitorForegroundService.ensureChannels(activity)
-            val intent = Intent(activity, BcmMonitorForegroundService::class.java)
+            val intent = Intent(activity, BcmMonitorForegroundService::class.java).apply {
+                action = BcmMonitorForegroundService.ACTION_START
+            }
             ContextCompat.startForegroundService(activity, intent)
             BcmMonitorForegroundService.awaitNextStart(1500L) {
                 invoke.resolve(buildStatusObject())

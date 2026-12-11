@@ -156,6 +156,17 @@ function Resolve-DogfoodFallbackTag {
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $tauriConfPath = [System.IO.Path]::Combine($RepoRoot, "src-tauri", "crates", "bcm-app", "tauri.conf.json")
+        if (Test-Path -LiteralPath $tauriConfPath -PathType Leaf) {
+            try {
+                $tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($tauriConf -and ([string]$tauriConf.version -match '^v?(\d+\.\d+\.\d+)$')) {
+                    return ("v{0}" -f $matches[1])
+                }
+            } catch {
+                Write-Warning ("Resolve-DogfoodFallbackTag tauri.conf.json probe warning: {0}" -f $_)
+            }
+        }
         $pkgPath = Join-Path $RepoRoot "package.json"
         if (Test-Path -LiteralPath $pkgPath -PathType Leaf) {
             try {

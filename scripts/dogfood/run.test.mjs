@@ -266,4 +266,47 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('falls back to tauri.conf.json version when -Exe lacks Info.plist and -Tag (#539)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-tauri-conf-ver-'));
+    const cdpServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[{"id":"page-1","type":"page","url":"http://localhost/"}]');
+    });
+    await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+    const port = cdpServer.address().port;
+    try {
+      const { repoDir, dogfoodDir, dummyExe } = createMockRunRepo(tmpBase);
+      const tauriConfPath = path.join(repoDir, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json');
+      fs.mkdirSync(path.dirname(tauriConfPath), { recursive: true });
+      fs.writeFileSync(tauriConfPath, JSON.stringify({ version: '0.5.36' }), 'utf8');
+
+      const res = await runPwshAsync(
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          dummyExe,
+          '-Port',
+          String(port),
+        ],
+        {
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_CONF_${process.pid}` },
+        },
+      );
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      expect(runFolders).toHaveLength(1);
+      const report = JSON.parse(
+        fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+      );
+      expect(report.version, `${res.stdout}\n${res.stderr}`).toBe('v0.5.36');
+    } finally {
+      cdpServer.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

@@ -166,15 +166,24 @@ pub fn should_hide_window_on_close(
     }
 }
 
+pub fn should_exit_app_on_window_close(
+    label: &str,
+    sandbox_mode: bool,
+    tray_available: bool,
+) -> bool {
+    label == "main" && !should_hide_window_on_close(label, sandbox_mode, tray_available)
+}
+
 pub fn format_webview_startup_error_zh(err: &str) -> String {
     let safe_err = bcm_core::sanitize_error_for_ui(err);
     let lower = err.to_ascii_lowercase();
-    if err.contains("沙盒")
-        || err.contains("已在运行中")
-        || err.contains("互斥锁")
-        || lower.contains("bcm-profile.lock")
-    {
+    if err.contains("沙盒") || lower.contains("bcm-profile.lock") {
         format!("沙盒实例启动失败：{safe_err}")
+    } else if err.contains("已在运行中")
+        || err.contains("互斥锁")
+        || lower.contains("bcm-instance.lock")
+    {
+        format!("实例启动失败：{safe_err}")
     } else if lower.contains("setup hook")
         || lower.contains("sqlite")
         || err.contains("数据目录")
@@ -235,7 +244,7 @@ where
     FEnv: Fn(&str) -> Option<String>,
     FWrite: Fn(&Path) -> Result<(), String>,
 {
-    let Some(clean_profile) = runtime_profile_from(profile) else {
+    let Some(clean_profile) = parse_runtime_profile_env(profile)? else {
         return Ok(None);
     };
     let resolution = resolve_persistent_base_data_dir_with(
@@ -246,7 +255,10 @@ where
         check_writable,
     );
     let Some(base_dir) = resolution.base_dir else {
-        return Ok(None);
+        return Err(
+            "沙盒实例无法解析可用的持久化数据目录，已阻止启动以避免共用正式版 WebView 数据目录"
+                .to_string(),
+        );
     };
     let data_dir = profile_data_dir(&base_dir, Some(&clean_profile));
     let lock_file = try_acquire_profile_lock(&data_dir)?;
@@ -273,26 +285,62 @@ pub(crate) fn should_restore_on_macos_reopen(
     !has_visible_windows || !main_visible || main_minimized
 }
 
-pub(crate) fn try_acquire_profile_lock(data_dir: &Path) -> Result<std::fs::File, String> {
+fn try_acquire_data_dir_lock(
+    data_dir: &Path,
+    lock_filename: &str,
+    dir_err_label: &str,
+    conflict_msg: &str,
+    max_wait: Duration,
+) -> Result<(PathBuf, std::fs::File), String> {
     std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("创建沙盒数据目录失败: {e}"))?;
-    let lock_path = data_dir.join("bcm-profile.lock");
+        .map_err(|e| format!("创建{dir_err_label}失败: {e}"))?;
+    let lock_path = data_dir.join(lock_filename);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|e| format!("打开沙盒互斥锁文件失败: {e}"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(
-            "同配置沙盒实例已在运行中，为防止多开踩踏同一个本地数据库，已阻止本次启动".to_string(),
-        ),
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(format!("获取沙盒互斥锁失败: {e}"))
+        .map_err(|e| format!("打开互斥锁文件失败: {e}"))?;
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok((lock_path, file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(conflict_msg.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("获取互斥锁失败: {e}"));
+            }
         }
     }
+}
+
+pub(crate) fn try_acquire_profile_lock(data_dir: &Path) -> Result<std::fs::File, String> {
+    let (_, file) = try_acquire_data_dir_lock(
+        data_dir,
+        "bcm-profile.lock",
+        "沙盒数据目录",
+        "同配置沙盒实例已在运行中，为防止多开踩踏同一个本地数据库，已阻止本次启动",
+        Duration::ZERO,
+    )?;
+    Ok(file)
+}
+
+pub(crate) fn try_acquire_instance_lock(
+    data_dir: &Path,
+    max_wait: Duration,
+) -> Result<(PathBuf, std::fs::File), String> {
+    try_acquire_data_dir_lock(
+        data_dir,
+        "bcm-instance.lock",
+        "应用数据目录",
+        "BCM Terminal 实例已在运行中，为防止多开踩踏同一个本地数据库，已阻止本次启动",
+        max_wait,
+    )
 }
 
 #[cfg(desktop)]
@@ -331,19 +379,30 @@ fn handle_webview_build_failure(err: &str, is_sandbox: bool) {
     }
 }
 
-pub fn runtime_profile_from(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return None;
+pub fn parse_runtime_profile_env(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw_val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    if trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        Some(trimmed.to_string())
+        Ok(Some(trimmed.to_string()))
     } else {
-        None
+        Err(
+            "非法的 BCM_PROFILE 沙盒名称（仅允许 1-32 位小写字母、数字或连字符 '-'），已拒绝启动以防误入正式版数据目录"
+                .to_string(),
+        )
     }
+}
+
+pub fn runtime_profile_from(raw: Option<&str>) -> Option<String> {
+    parse_runtime_profile_env(raw).ok().flatten()
 }
 
 pub fn profile_data_dir(base: &Path, profile: Option<&str>) -> PathBuf {
@@ -673,20 +732,22 @@ where
     let state = match &resolution.base_dir {
         Some(base_data_dir) => {
             let data_dir = profile_data_dir(base_data_dir, profile.as_deref());
-            let profile_lock = if profile.is_some() {
-                match preacquired_profile_lock {
+            let (lock_path, profile_lock) = if profile.is_some() {
+                let path = data_dir.join("bcm-profile.lock");
+                let file = match preacquired_profile_lock {
                     Some((locked_dir, file)) if paths_refer_to_same_dir(&locked_dir, &data_dir, os) => {
-                        Some(file)
+                        file
                     }
                     Some((_, file)) => {
                         drop(file);
-                        Some(try_acquire_profile_lock(&data_dir)?)
+                        try_acquire_profile_lock(&data_dir)?
                     }
-                    None => Some(try_acquire_profile_lock(&data_dir)?),
-                }
+                    None => try_acquire_profile_lock(&data_dir)?,
+                };
+                (path, file)
             } else {
                 drop(preacquired_profile_lock);
-                None
+                try_acquire_instance_lock(&data_dir, Duration::from_millis(2000))?
             };
             let db_path = data_dir.join("bcm_v2.sqlite3");
             let state = match AppCoreState::open_at(&db_path) {
@@ -715,9 +776,8 @@ where
                     fallback
                 }
             };
-            if let Some(lock_file) = profile_lock {
-                state.set_profile_lock_file(lock_file);
-            }
+            state.set_instance_lock_path(lock_path);
+            state.set_profile_lock_file(profile_lock);
             state
         }
         None => {
@@ -829,9 +889,90 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
     let _ = build_desktop_alert_overlay_window(app.handle());
 }
 
+#[cfg(desktop)]
+fn wait_for_relaunch_handoff_if_needed() {
+    if let Ok(lock_path) = std::env::var("BCM_RELAUNCH_WAIT_LOCK") {
+        std::env::remove_var("BCM_RELAUNCH_WAIT_LOCK");
+        std::env::remove_var("BCM_RELAUNCH_WAIT_MS");
+        let path = PathBuf::from(lock_path);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match file.try_lock() {
+                    Ok(()) => {
+                        drop(file);
+                        std::thread::sleep(Duration::from_millis(50));
+                        break;
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        return;
+    }
+    if let Ok(raw_ms) = std::env::var("BCM_RELAUNCH_WAIT_MS") {
+        std::env::remove_var("BCM_RELAUNCH_WAIT_MS");
+        if let Ok(ms) = raw_ms.trim().parse::<u64>() {
+            std::thread::sleep(Duration::from_millis(ms.min(3000)));
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn spawn_relaunch_after_exit(lock_path: Option<PathBuf>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(path) = lock_path {
+        cmd.env("BCM_RELAUNCH_WAIT_LOCK", path);
+    } else {
+        cmd.env("BCM_RELAUNCH_WAIT_MS", "950");
+    }
+    if let Err(err) = cmd.spawn() {
+        eprintln!("[bcm-app] failed to respawn app after exit-window launch: {err}");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn stop_android_foreground_service_on_exit(app_handle: &tauri::AppHandle) {
+    let handle = app_handle.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        use tauri_plugin_bcm_android::BcmAndroidExt;
+        tauri::async_runtime::block_on(async {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                handle.bcm_android().set_foreground_service(false),
+            )
+            .await;
+        });
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_millis(250));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let active_profile = runtime_profile_from(std::env::var("BCM_PROFILE").ok().as_deref());
+    #[cfg(desktop)]
+    wait_for_relaunch_handoff_if_needed();
+
+    let active_profile = match parse_runtime_profile_env(std::env::var("BCM_PROFILE").ok().as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            handle_webview_build_failure(&err, true);
+            std::process::exit(1);
+        }
+    };
     #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
@@ -866,6 +1007,14 @@ pub fn run() {
     let builder = if !is_sandbox {
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
             |app, _argv, _cwd| {
+                if let Some(state) = app.try_state::<Arc<AppCoreState>>() {
+                    if state.shutdown.is_cancelled() {
+                        if state.try_claim_relaunch_on_shutdown() {
+                            spawn_relaunch_after_exit(state.instance_lock_path());
+                        }
+                        return;
+                    }
+                }
                 restore_desktop_main_window(app);
             },
         ))
@@ -905,6 +1054,18 @@ pub fn run() {
                 if should_hide_window_on_close(window.label(), sandbox_mode, tray_available) {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if should_exit_app_on_window_close(
+                    window.label(),
+                    sandbox_mode,
+                    tray_available,
+                ) {
+                    if let Some(st) = &state_opt {
+                        st.shutdown.cancel();
+                    }
+                    if let Some(overlay) = window.app_handle().get_webview_window("alert-overlay") {
+                        let _ = overlay.destroy();
+                    }
+                    window.app_handle().exit(0);
                 }
             }
         })
@@ -935,7 +1096,9 @@ pub fn run() {
             } else {
                 let tray_ok = setup_desktop_tray(app, state.shutdown.clone());
                 state.set_tray_available(tray_ok);
-                setup_desktop_alert_overlay(app);
+                if tray_ok {
+                    setup_desktop_alert_overlay(app);
+                }
             }
 
             let initial_proxy = state
@@ -1313,8 +1476,7 @@ pub fn run() {
     let app = match app_build {
         Ok(app) => app,
         Err(err) => {
-            let is_sandbox =
-                runtime_profile_from(std::env::var("BCM_PROFILE").ok().as_deref()).is_some();
+            let is_sandbox = active_profile.is_some();
             handle_webview_build_failure(&err.to_string(), is_sandbox);
             std::process::exit(1);
         }
@@ -1340,7 +1502,26 @@ pub fn run() {
                 restore_desktop_main_window(app_handle);
             }
         }
+        #[cfg(target_os = "android")]
+        if matches!(event, RunEvent::Resumed) {
+            if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
+                let st = state.inner().clone();
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = st.handle_android_resume(Some(&handle)).await;
+                });
+            }
+        }
+        if matches!(event, RunEvent::ExitRequested { .. }) {
+            if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
+                state.shutdown.cancel();
+            }
+        }
         if matches!(event, RunEvent::Exit) {
+            #[cfg(target_os = "android")]
+            stop_android_foreground_service_on_exit(app_handle);
+            #[cfg(desktop)]
+            app_handle.cleanup_before_exit();
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
                 if let Err(err) = shutdown_and_checkpoint_storage_bounded(
                     &state.shutdown,
@@ -2048,5 +2229,81 @@ mod tests {
             !sandbox_msg.contains("alice") && !sandbox_msg.contains(unix_dir),
             "sandbox startup error must sanitize unix home path: {sandbox_msg}"
         );
+    }
+
+    #[test]
+    fn test_issue_579_no_tray_exit_policy_invalid_profile_reject_and_instance_lock() {
+        // 1. When tray fails, closing main must exit instead of leaving a hidden alert-overlay zombie
+        assert!(super::should_exit_app_on_window_close("main", false, false));
+        assert!(super::should_exit_app_on_window_close("main", true, true));
+        assert!(!super::should_exit_app_on_window_close("main", false, true));
+        assert!(!super::should_exit_app_on_window_close(
+            "alert-overlay",
+            false,
+            false
+        ));
+
+        // 2. Non-empty invalid BCM_PROFILE must fail closed (never silently fall back to production)
+        assert_eq!(super::parse_runtime_profile_env(None), Ok(None));
+        assert_eq!(super::parse_runtime_profile_env(Some("   ")), Ok(None));
+        assert_eq!(
+            super::parse_runtime_profile_env(Some("dogfood")),
+            Ok(Some("dogfood".to_string()))
+        );
+        for bad in ["DogFood", "../escape", "bad_name", &"a".repeat(33)] {
+            let err = super::parse_runtime_profile_env(Some(bad))
+                .expect_err("invalid non-empty BCM_PROFILE must be rejected");
+            assert!(err.contains("BCM_PROFILE"));
+        }
+
+        // 3. Sandbox preflight must fail closed when no writable persistent dir is available
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_trap = dir.path().join("sys_temp");
+        std::fs::create_dir_all(&temp_trap).expect("temp trap");
+        let env_map = std::collections::HashMap::from([(
+            "TEMP",
+            temp_trap.to_string_lossy().to_string(),
+        )]);
+        let preflight_err = super::prepare_sandbox_preflight_with(
+            Some("dogfood"),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect_err("sandbox preflight must fail instead of falling back to production EBWebView");
+        assert!(preflight_err.contains("WebView"));
+
+        // 4. Default (non-sandbox) startup must acquire bcm-instance.lock to block concurrent DB access
+        let prod_dir = dir.path().join("prod_data");
+        let (state1, _) = super::initialize_app_core_state_for_startup(
+            Ok(prod_dir.clone()),
+            None,
+            super::TargetOsKind::Unix,
+            |_| None,
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("primary production instance acquires bcm-instance.lock");
+        assert!(prod_dir.join("bcm-instance.lock").exists());
+        assert_eq!(
+            state1.instance_lock_path().as_deref(),
+            Some(prod_dir.join("bcm-instance.lock").as_path())
+        );
+
+        let err2 = super::try_acquire_instance_lock(&prod_dir, std::time::Duration::ZERO)
+            .expect_err("concurrent production instance must be blocked by bcm-instance.lock");
+        assert!(err2.contains("已在运行中"));
+        let err_fmt = super::format_webview_startup_error_zh(&err2);
+        assert!(err_fmt.starts_with("实例启动失败："));
+
+        // 5. Relaunch claim during shutdown triggers at most once and stays false while active
+        assert!(!state1.try_claim_relaunch_on_shutdown());
+        state1.shutdown.cancel();
+        assert!(state1.try_claim_relaunch_on_shutdown());
+        assert!(!state1.try_claim_relaunch_on_shutdown());
+
+        drop(state1);
+        let (_lock_path, _lock2) =
+            super::try_acquire_instance_lock(&prod_dir, std::time::Duration::ZERO)
+                .expect("instance lock must be released once state drops");
     }
 }

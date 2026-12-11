@@ -53,9 +53,35 @@ class BcmMonitorForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        // Guard against orphan/sticky restarts after system process kill when Rust/Activity host is absent.
+        if (intent == null || !isHostActive.get()) {
+            if (intent?.action == ACTION_START) {
+                ensureChannels(this)
+                try {
+                    startForegroundWithNotification(buildOngoingNotification(this))
+                } catch (_: Exception) {
+                    // Best-effort foreground promotion before immediate self-stop on Android 8-14.
+                }
+            }
+            isRunning.set(false)
+            lastStopReason.set("orphan_restart_aborted")
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            notifyStartWaiters()
+            return START_NOT_STICKY
+        }
+
         ensureChannels(this)
         acquireLocks()
-        val notification = buildOngoingNotification(this)
+        startForegroundWithNotification(buildOngoingNotification(this))
+        lastStopReason.set(null)
+        isRunning.set(true)
+        notifyStartWaiters()
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundWithNotification(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 SERVICE_NOTIFICATION_ID,
@@ -65,10 +91,6 @@ class BcmMonitorForegroundService : Service() {
         } else {
             startForeground(SERVICE_NOTIFICATION_ID, notification)
         }
-        lastStopReason.set(null)
-        isRunning.set(true)
-        notifyStartWaiters()
-        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -103,7 +125,7 @@ class BcmMonitorForegroundService : Service() {
             if (pm != null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
                     setReferenceCounted(false)
-                    acquire()
+                    acquire(WAKE_LOCK_TIMEOUT_MS)
                 }
             }
         }
@@ -154,11 +176,14 @@ class BcmMonitorForegroundService : Service() {
         const val ALERT_CHANNEL_ID = "bcm_alerts"
         const val SERVICE_NOTIFICATION_ID = 101
         const val TIMEOUT_NOTIFICATION_ID = 102
+        const val ACTION_START = "com.bcm.terminal.android.ACTION_START_MONITOR"
         const val ACTION_STOP = "com.bcm.terminal.android.ACTION_STOP_MONITOR"
         private const val WAKE_LOCK_TAG = "bcm:monitor_keepalive"
         private const val WIFI_LOCK_TAG = "bcm:monitor_wifi_keepalive"
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val MAX_QUEUED_EVENTS = 64
 
+        val isHostActive = AtomicBoolean(false)
         val isRunning = AtomicBoolean(false)
         val lastStopReason = AtomicReference<String?>(null)
 

@@ -18,6 +18,7 @@ const SCENARIO_ZH_LABELS = {
   academy: '交易学院',
   'ai-strategy': 'AI 策略',
   'theme-and-network': '主题与网络',
+  'cdp-connect': 'CDP 页面连接',
   'app-alive-after-scenarios': '运行存活检查',
   'console-errors-gate': '启动与运行控制台门禁',
 };
@@ -191,7 +192,11 @@ export function classifyGlobalRuntimeFailure(fail, norm) {
       canonicalNorm: `global-runtime:backend-panic:${norm}`,
     };
   }
-  if (/cdp endpoint .* unreachable|#root empty/i.test(combined)) {
+  if (
+    /cdp endpoint .* unreachable|#root empty|failed to attach to webview2 main page over cdp/i.test(
+      combined,
+    )
+  ) {
     return {
       scope: GLOBAL_RUNTIME_SCOPE,
       kind: 'cdp-unreachable',

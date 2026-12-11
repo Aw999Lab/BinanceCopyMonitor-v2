@@ -108,6 +108,7 @@ function Test-CachedInstallOutput {
         [Parameter(Mandatory = $true)][string]$StateFile,
         [Parameter(Mandatory = $true)][string]$TargetTag,
         [Parameter(Mandatory = $true)][string]$Mode,
+        [string]$ExpectedAsset = "",
         [switch]$Force
     )
     if ($Force -or -not (Test-Path $StateFile)) {
@@ -115,6 +116,12 @@ function Test-CachedInstallOutput {
     }
     try {
         $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
+        if ($prev.mode -and $prev.mode -ne $Mode) {
+            return $null
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedAsset) -and ([string]$prev.asset -ne $ExpectedAsset)) {
+            return $null
+        }
         if ($prev.tag -eq $TargetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
             $res = [ordered]@{
                 tag = $TargetTag
@@ -183,7 +190,7 @@ if ($usePortable) {
         $targetExe = Join-Path $targetBinDir "binance-copy-monitor"
     }
 
-    $cachedOut = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -Force:$Force
+    $cachedOut = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -ExpectedAsset $assetFileName -Force:$Force
     if ($null -ne $cachedOut) {
         if ($Json) { $cachedOut | ConvertTo-Json -Compress } else { Write-Output $cachedOut.exe_path }
         exit 0
@@ -191,7 +198,7 @@ if ($usePortable) {
 
     $portableLockPath = Join-Path $TmpDir "install-portable.lock"
     $out = Invoke-WithInstallLock -LockPath $portableLockPath -Action {
-        $lockedCached = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -Force:$Force
+        $lockedCached = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -ExpectedAsset $assetFileName -Force:$Force
         if ($null -ne $lockedCached) {
             return $lockedCached
         }
