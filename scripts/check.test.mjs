@@ -6,19 +6,30 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPTS_DIR, '..');
 const CHECK_PS1 = path.join(SCRIPTS_DIR, 'check.ps1');
 const CHECK_ENV_PS1 = path.join(SCRIPTS_DIR, 'lib', 'check-env.ps1');
+const GITIGNORE_PATH = path.join(REPO_ROOT, '.gitignore');
 const isWindows = process.platform === 'win32';
 
+function findPwshOrNull() {
+  const candidates = isWindows
+    ? ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', 'pwsh', 'powershell']
+    : [process.env.PWSH_BIN, '/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', 'pwsh'].filter(Boolean);
+  for (const cand of candidates) {
+    const probe = spawnSync(cand, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (probe.status === 0) return cand;
+  }
+  return null;
+}
+
+const PWSH_BIN = findPwshOrNull();
+
 function resolvePwsh() {
-  const preferred = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
-  if (fs.existsSync(preferred)) return preferred;
-  const probe = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
-    encoding: 'utf8',
-    timeout: 5000,
-  });
-  if (probe.status === 0) return 'pwsh';
-  return 'powershell';
+  return PWSH_BIN || (isWindows ? 'powershell' : 'pwsh');
 }
 
 function escapePsSingleQuote(value) {
@@ -411,4 +422,218 @@ describe('cross-platform scripts/check.ps1 hygiene (#443)', () => {
     expect(checkPs1.match(/\$hadSccacheBaseDirs\s*=/g) || []).toHaveLength(1);
     expect(checkPs1.match(/if\s*\(\$hadSccacheBaseDirs\)/g) || []).toHaveLength(1);
   });
+});
+
+describe('worktree node_modules symlink gitignore hygiene (#498)', () => {
+  it('ignores node_modules symlinks and junctions in git status', () => {
+    const tmpBase = makeTmpBase('bcm-gitignore-');
+    try {
+      const targetModules = path.join(tmpBase, 'shared-node-modules');
+      fs.mkdirSync(targetModules, { recursive: true });
+      fs.writeFileSync(path.join(targetModules, 'marker.txt'), 'ok\n', 'utf8');
+
+      const wtRepo = path.join(tmpBase, 'wt');
+      initGitRepoWithCommit(wtRepo, {
+        '.gitignore': fs.readFileSync(GITIGNORE_PATH, 'utf8'),
+        'README.md': 'wt\n',
+      });
+      fs.symlinkSync(targetModules, path.join(wtRepo, 'node_modules'), isWindows ? 'junction' : 'dir');
+
+      const status = runGit(wtRepo, ['status', '--porcelain']);
+      expect(status).toBe('');
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(!PWSH_BIN)('scripts/check.ps1 sccache normalization, CARGO_INCREMENTAL fallback & host concurrency caps (#498)', () => {
+  it('computes memory-aware concurrency caps via Resolve-CheckConcurrencyLimits and detects sccache via Test-SccacheEnabled', () => {
+    const tmpBase = makeTmpBase('bcm-check-limits-');
+    try {
+      const repoWithCargo = path.join(tmpBase, 'repo');
+      const cargoHome = path.join(tmpBase, 'cargo-home');
+      fs.mkdirSync(path.join(repoWithCargo, 'src-tauri', '.cargo'), { recursive: true });
+      fs.mkdirSync(cargoHome, { recursive: true });
+      fs.writeFileSync(path.join(cargoHome, 'config.toml'), '[build]\nrustc-wrapper = "sccache"\n', 'utf8');
+
+      const emptyCargoHome = path.join(tmpBase, 'empty-cargo-home');
+      fs.mkdirSync(emptyCargoHome, { recursive: true });
+
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(CHECK_ENV_PS1)}';
+        $l8 = Resolve-CheckConcurrencyLimits -ProcessorCount 12 -TotalMemoryBytes (8GB);
+        $l16 = Resolve-CheckConcurrencyLimits -ProcessorCount 12 -TotalMemoryBytes (16GB);
+        $l32 = Resolve-CheckConcurrencyLimits -ProcessorCount 16 -TotalMemoryBytes (32GB);
+        $lBg = Resolve-CheckConcurrencyLimits -BgThrottle -ProcessorCount 12 -TotalMemoryBytes (32GB);
+        Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue;
+        Remove-Item Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue;
+        $sDisabled = Test-SccacheEnabled -RepoRoot '${escapePsSingleQuote(repoWithCargo)}' -CargoHomeDir '${escapePsSingleQuote(emptyCargoHome)}';
+        $sHomeCfg = Test-SccacheEnabled -RepoRoot '${escapePsSingleQuote(repoWithCargo)}' -CargoHomeDir '${escapePsSingleQuote(cargoHome)}';
+        $env:RUSTC_WRAPPER = '   ';
+        $sEnvBlank = Test-SccacheEnabled -RepoRoot '${escapePsSingleQuote(repoWithCargo)}' -CargoHomeDir '${escapePsSingleQuote(cargoHome)}';
+        $env:RUSTC_WRAPPER = 'ccache';
+        $sEnvOther = Test-SccacheEnabled -RepoRoot '${escapePsSingleQuote(repoWithCargo)}' -CargoHomeDir '${escapePsSingleQuote(cargoHome)}';
+        $env:RUSTC_WRAPPER = '/opt/bin/sccache';
+        $sEnvSet = Test-SccacheEnabled -RepoRoot '${escapePsSingleQuote(repoWithCargo)}' -CargoHomeDir '${escapePsSingleQuote(emptyCargoHome)}';
+        [pscustomobject]@{
+          l8 = $l8
+          l16 = $l16
+          l32 = $l32
+          lBg = $lBg
+          sDisabled = $sDisabled
+          sHomeCfg = $sHomeCfg
+          sEnvBlank = $sEnvBlank
+          sEnvOther = $sEnvOther
+          sEnvSet = $sEnvSet
+        } | ConvertTo-Json -Compress -Depth 4
+      `;
+
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim());
+      expect(parsed.l8).toEqual({ CargoBuildJobs: 2, VitestMaxWorkers: 2 });
+      expect(parsed.l16).toEqual({ CargoBuildJobs: 4, VitestMaxWorkers: 4 });
+      expect(parsed.l32).toEqual({ CargoBuildJobs: 8, VitestMaxWorkers: 6 });
+      expect(parsed.lBg).toEqual({ CargoBuildJobs: 2, VitestMaxWorkers: 2 });
+      expect(parsed.sDisabled).toBe(false);
+      expect(parsed.sHomeCfg).toBe(true);
+      expect(parsed.sEnvBlank).toBe(false);
+      expect(parsed.sEnvOther).toBe(false);
+      expect(parsed.sEnvSet).toBe(true);
+
+      if (isWindows) {
+        const winPs = spawnSync('powershell.exe', ['-NoProfile', '-Command', psCmd], {
+          encoding: 'utf8',
+          timeout: 20000,
+        });
+        if (!winPs.error) {
+          expect(winPs.status, winPs.stderr || winPs.stdout).toBe(0);
+          const winParsed = JSON.parse((winPs.stdout || '').trim());
+          expect(winParsed.sEnvBlank).toBe(false);
+          expect(winParsed.sEnvOther).toBe(false);
+          expect(winParsed.sHomeCfg).toBe(true);
+        }
+      }
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 45000);
+
+  it('end-to-end: activates Resolve-SccacheBaseDirs in worktree, sets CARGO_INCREMENTAL=0 only when sccache is enabled, and caps main-repo concurrency', () => {
+    const tmpBase = makeTmpBase('bcm-check-498-e2e-');
+    try {
+      const stubFiles = createCheckStubFiles();
+      const stubPkg = JSON.parse(stubFiles['package.json']);
+      stubPkg.scripts.typecheck =
+        'node -e "console.log(' +
+        "'CHILD_TARGET=' + (process.env.CARGO_TARGET_DIR || '<EMPTY>') + " +
+        "' CHILD_SCCACHE_BASEDIRS=' + (process.env.SCCACHE_BASEDIRS || '<EMPTY>') + " +
+        "' CHILD_CARGO_INCREMENTAL=' + (process.env.CARGO_INCREMENTAL ?? '<UNSET>') + " +
+        "' CHILD_JOBS=' + (process.env.CARGO_BUILD_JOBS || '<EMPTY>') + " +
+        "' CHILD_VITEST_WORKERS=' + (process.env.BCM_VITEST_MAX_WORKERS || '<EMPTY>')" +
+        ')"';
+      stubFiles['package.json'] = JSON.stringify(stubPkg, null, 2);
+
+      const mainRepo = path.join(tmpBase, 'repo-main');
+      initGitRepoWithCommit(mainRepo, stubFiles);
+
+      const wtRepo = path.join(mainRepo, '.worktrees', 'issue-498-test');
+      runGit(mainRepo, ['worktree', 'add', '-b', 'fix/issue-498-test', wtRepo]);
+
+      const emptyCargoHome = path.join(tmpBase, 'empty-cargo-home');
+      fs.mkdirSync(emptyCargoHome, { recursive: true });
+
+      const cleanEnv = { ...process.env, CARGO_HOME: emptyCargoHome };
+      delete cleanEnv.CARGO_TARGET_DIR;
+      delete cleanEnv.SCCACHE_BASEDIRS;
+      delete cleanEnv.CARGO_INCREMENTAL;
+      delete cleanEnv.CARGO_BUILD_JOBS;
+      delete cleanEnv.BCM_VITEST_MAX_WORKERS;
+      delete cleanEnv.BCM_BG_THROTTLE;
+      delete cleanEnv.RUSTC_WRAPPER;
+      delete cleanEnv.CARGO_BUILD_RUSTC_WRAPPER;
+
+      // 1. Worktree with sccache enabled via RUSTC_WRAPPER and no preset SCCACHE_BASEDIRS / CARGO_TARGET_DIR
+      const wtCheckScript = path.join(wtRepo, 'scripts', 'check.ps1');
+      const wtCmd = `
+        Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue;
+        Remove-Item Env:CARGO_INCREMENTAL -ErrorAction SilentlyContinue;
+        & '${escapePsSingleQuote(wtCheckScript)}' -SkipRust;
+        $exit = $LASTEXITCODE;
+        Write-Output ("AFTER_SCCACHE_EXISTS=" + (Test-Path Env:SCCACHE_BASEDIRS));
+        Write-Output ("AFTER_INCREMENTAL_EXISTS=" + (Test-Path Env:CARGO_INCREMENTAL));
+        exit $exit
+      `;
+      const wtRes = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', wtCmd], {
+        encoding: 'utf8',
+        env: { ...cleanEnv, RUSTC_WRAPPER: 'sccache' },
+        timeout: 45000,
+      });
+      const wtOut = `${wtRes.stdout || ''}\n${wtRes.stderr || ''}`;
+      expect(wtRes.status, wtOut).toBe(0);
+      expect(wtOut).toContain(`CHILD_SCCACHE_BASEDIRS=${wtRepo}${path.delimiter}${mainRepo}`);
+      expect(wtOut).toContain('CHILD_CARGO_INCREMENTAL=0');
+      expect(wtOut).toContain('CHILD_JOBS=2');
+      expect(wtOut).toContain('CHILD_VITEST_WORKERS=2');
+      expect(wtOut).toContain('AFTER_SCCACHE_EXISTS=False');
+      expect(wtOut).toContain('AFTER_INCREMENTAL_EXISTS=False');
+
+      // 2. Worktree with preset CARGO_TARGET_DIR still resolves dual SCCACHE_BASEDIRS, and skips CARGO_INCREMENTAL when sccache is off
+      const presetTarget = path.join(mainRepo, 'src-tauri', 'target');
+      const wtPresetTargetRes = spawnSync(resolvePwsh(), ['-NoProfile', '-File', wtCheckScript, '-SkipRust'], {
+        encoding: 'utf8',
+        env: { ...cleanEnv, CARGO_TARGET_DIR: presetTarget },
+        timeout: 45000,
+      });
+      const wtPresetTargetOut = `${wtPresetTargetRes.stdout || ''}\n${wtPresetTargetRes.stderr || ''}`;
+      expect(wtPresetTargetRes.status, wtPresetTargetOut).toBe(0);
+      expect(wtPresetTargetOut).toContain(`CHILD_SCCACHE_BASEDIRS=${wtRepo}${path.delimiter}${mainRepo}`);
+      expect(wtPresetTargetOut).toContain('CHILD_CARGO_INCREMENTAL=<UNSET>');
+
+      // 3. Respects caller CARGO_INCREMENTAL=1 and SCCACHE_BASEDIRS overrides
+      const overrideRes = spawnSync(resolvePwsh(), ['-NoProfile', '-File', wtCheckScript, '-SkipRust'], {
+        encoding: 'utf8',
+        env: {
+          ...cleanEnv,
+          RUSTC_WRAPPER: 'sccache',
+          CARGO_INCREMENTAL: '1',
+          SCCACHE_BASEDIRS: mainRepo,
+        },
+        timeout: 45000,
+      });
+      const overrideOut = `${overrideRes.stdout || ''}\n${overrideRes.stderr || ''}`;
+      expect(overrideRes.status, overrideOut).toBe(0);
+      expect(overrideOut).toContain(`CHILD_SCCACHE_BASEDIRS=${mainRepo}`);
+      expect(overrideOut).toContain('CHILD_CARGO_INCREMENTAL=1');
+
+      // 4. Main repo applies host concurrency cap (non-empty) and sets SCCACHE_BASEDIRS to mainRepo
+      const mainRes = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'check.ps1'), '-SkipRust'],
+        {
+          encoding: 'utf8',
+          env: cleanEnv,
+          timeout: 45000,
+        },
+      );
+      const mainOut = `${mainRes.stdout || ''}\n${mainRes.stderr || ''}`;
+      expect(mainRes.status, mainOut).toBe(0);
+      expect(mainOut).toContain(`CHILD_SCCACHE_BASEDIRS=${mainRepo}`);
+      const jobsMatch = mainOut.match(/CHILD_JOBS=(\d+)/);
+      const workersMatch = mainOut.match(/CHILD_VITEST_WORKERS=(\d+)/);
+      expect(jobsMatch, mainOut).not.toBeNull();
+      expect(workersMatch, mainOut).not.toBeNull();
+      expect(Number(jobsMatch[1])).toBeGreaterThanOrEqual(1);
+      expect(Number(jobsMatch[1])).toBeLessThanOrEqual(12);
+      expect(Number(workersMatch[1])).toBeGreaterThanOrEqual(1);
+      expect(Number(workersMatch[1])).toBeLessThanOrEqual(8);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 90000);
 });

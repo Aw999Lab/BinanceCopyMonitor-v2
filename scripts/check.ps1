@@ -24,6 +24,8 @@ $hadCargoTargetDir = Test-Path Env:CARGO_TARGET_DIR
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
 $hadSccacheBaseDirs = Test-Path Env:SCCACHE_BASEDIRS
 $prevSccacheBaseDirs = $env:SCCACHE_BASEDIRS
+$hadCargoIncremental = Test-Path Env:CARGO_INCREMENTAL
+$prevCargoIncremental = $env:CARGO_INCREMENTAL
 $hadCargoBuildJobs = Test-Path Env:CARGO_BUILD_JOBS
 $prevCargoBuildJobs = $env:CARGO_BUILD_JOBS
 $hadVitestMaxWorkers = Test-Path Env:BCM_VITEST_MAX_WORKERS
@@ -37,24 +39,30 @@ try {
     if ($sharedTarget) {
         $env:CARGO_TARGET_DIR = $sharedTarget
         Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
-        if (-not $hadSccacheBaseDirs) {
-            $mainRootFromTarget = Split-Path -Parent (Split-Path -Parent $sharedTarget)
-            if ($mainRootFromTarget) {
-                $env:SCCACHE_BASEDIRS = $mainRootFromTarget
-            }
-        }
-    } elseif (-not $hadSccacheBaseDirs) {
-        $env:SCCACHE_BASEDIRS = $RepoRoot
     }
     $sccacheBase = Resolve-SccacheBaseDirs -RepoRoot $RepoRoot -CurrentBaseDirs $env:SCCACHE_BASEDIRS
     if ($sccacheBase) {
         $env:SCCACHE_BASEDIRS = $sccacheBase
+    } elseif ([string]::IsNullOrWhiteSpace($env:SCCACHE_BASEDIRS)) {
+        $resolvedRepoObj = Resolve-Path -LiteralPath $RepoRoot -ErrorAction SilentlyContinue | Select-Object -First 1
+        $normalizedRepoRoot = if ($resolvedRepoObj) {
+            ConvertTo-NormalizedDirPath -PathValue $resolvedRepoObj.Path
+        } else {
+            ConvertTo-NormalizedDirPath -PathValue $RepoRoot
+        }
+        if ($normalizedRepoRoot) {
+            $env:SCCACHE_BASEDIRS = $normalizedRepoRoot
+        }
     }
-    if ($bgThrottle -and -not $hadCargoBuildJobs) {
-        $env:CARGO_BUILD_JOBS = "2"
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_INCREMENTAL) -and (Test-SccacheEnabled -RepoRoot $RepoRoot -CargoHomeDir $cargoHomeDir)) {
+        $env:CARGO_INCREMENTAL = "0"
     }
-    if ($bgThrottle -and -not $hadVitestMaxWorkers) {
-        $env:BCM_VITEST_MAX_WORKERS = "2"
+    $concurrency = Resolve-CheckConcurrencyLimits -BgThrottle:$bgThrottle
+    if (-not $hadCargoBuildJobs) {
+        $env:CARGO_BUILD_JOBS = [string]$concurrency.CargoBuildJobs
+    }
+    if (-not $hadVitestMaxWorkers) {
+        $env:BCM_VITEST_MAX_WORKERS = [string]$concurrency.VitestMaxWorkers
     }
 
     $rustScopeArgs = @("--workspace")
@@ -280,6 +288,11 @@ try {
         $env:SCCACHE_BASEDIRS = $prevSccacheBaseDirs
     } else {
         Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
+    }
+    if ($hadCargoIncremental) {
+        $env:CARGO_INCREMENTAL = $prevCargoIncremental
+    } else {
+        Remove-Item Env:CARGO_INCREMENTAL -ErrorAction SilentlyContinue
     }
     if ($hadCargoBuildJobs) {
         $env:CARGO_BUILD_JOBS = $prevCargoBuildJobs

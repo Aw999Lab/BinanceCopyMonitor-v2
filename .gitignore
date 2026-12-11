@@ -1,5 +1,5 @@
 # Build & dependencies
-node_modules/
+node_modules
 dist/
 target/
 target-*/

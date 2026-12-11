@@ -203,3 +203,123 @@ function Resolve-RustAffectedCrates {
 
     return @($affected | Sort-Object)
 }
+
+function Get-HostTotalMemoryBytes {
+    try {
+        if ([System.GC].GetMethod('GetGCMemoryInfo', [Type[]]@())) {
+            $bytes = [System.GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes
+            if ($bytes -gt 0) {
+                return [int64]$bytes
+            }
+        }
+    } catch {
+        # Fallback below for .NET Framework / older PowerShell hosts
+    }
+    try {
+        if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cs -and $cs.TotalPhysicalMemory -gt 0) {
+                return [int64]$cs.TotalPhysicalMemory
+            }
+        }
+    } catch {
+        # Ignore WMI/CIM failures and fall back to conservative concurrency
+    }
+    return [int64]0
+}
+
+function Resolve-CheckConcurrencyLimits {
+    param(
+        [switch]$BgThrottle,
+        [int]$ProcessorCount = 0,
+        [int64]$TotalMemoryBytes = -1
+    )
+
+    $cores = if ($ProcessorCount -gt 0) { $ProcessorCount } else { [System.Environment]::ProcessorCount }
+    if ($cores -lt 1) { $cores = 1 }
+
+    if ($BgThrottle) {
+        $throttled = [Math]::Min($cores, 2)
+        return [pscustomobject]@{
+            CargoBuildJobs   = $throttled
+            VitestMaxWorkers = $throttled
+        }
+    }
+
+    $memBytes = if ($TotalMemoryBytes -ge 0) { $TotalMemoryBytes } else { Get-HostTotalMemoryBytes }
+    if ($memBytes -le 0) {
+        $fallbackCap = [Math]::Min($cores, 4)
+        return [pscustomobject]@{
+            CargoBuildJobs   = $fallbackCap
+            VitestMaxWorkers = $fallbackCap
+        }
+    }
+
+    $memGiB = $memBytes / 1GB
+    if ($memGiB -le 10) {
+        return [pscustomobject]@{
+            CargoBuildJobs   = [Math]::Min($cores, 2)
+            VitestMaxWorkers = [Math]::Min($cores, 2)
+        }
+    }
+    if ($memGiB -le 18) {
+        return [pscustomobject]@{
+            CargoBuildJobs   = [Math]::Min($cores, 4)
+            VitestMaxWorkers = [Math]::Min($cores, 4)
+        }
+    }
+    if ($memGiB -le 34) {
+        return [pscustomobject]@{
+            CargoBuildJobs   = [Math]::Min($cores, 8)
+            VitestMaxWorkers = [Math]::Min($cores, 6)
+        }
+    }
+    return [pscustomobject]@{
+        CargoBuildJobs   = [Math]::Min($cores, 12)
+        VitestMaxWorkers = [Math]::Min($cores, 8)
+    }
+}
+
+function Test-SccacheEnabled {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [string]$CargoHomeDir = ""
+    )
+
+    if (Test-Path Env:RUSTC_WRAPPER) {
+        $wrapper = $env:RUSTC_WRAPPER
+        if ([string]::IsNullOrWhiteSpace($wrapper)) {
+            return $false
+        }
+        return ($wrapper -match 'sccache')
+    }
+    if (Test-Path Env:CARGO_BUILD_RUSTC_WRAPPER) {
+        $wrapper = $env:CARGO_BUILD_RUSTC_WRAPPER
+        if ([string]::IsNullOrWhiteSpace($wrapper)) {
+            return $false
+        }
+        return ($wrapper -match 'sccache')
+    }
+
+    $configDirs = @()
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $configDirs += (Join-Path (Join-Path $RepoRoot "src-tauri") ".cargo")
+        $configDirs += (Join-Path $RepoRoot ".cargo")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CargoHomeDir)) {
+        $configDirs += $CargoHomeDir
+    }
+
+    foreach ($dir in $configDirs) {
+        foreach ($name in @("config.toml", "config")) {
+            $cfgPath = Join-Path $dir $name
+            if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { continue }
+            $raw = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction SilentlyContinue
+            if ($raw -and ($raw -match '(?m)^\s*rustc-wrapper\s*=\s*([''"])(.*?)\1')) {
+                return ($matches[2] -match 'sccache')
+            }
+        }
+    }
+    return $false
+}
