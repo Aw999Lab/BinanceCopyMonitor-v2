@@ -252,7 +252,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bcm-anomaly"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
  "bcm-core",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-app"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
  "bcm-app",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-binance"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
  "bcm-binance",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-core"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-core",
  "serde",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-notify"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-binance",
  "bcm-core",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-storage"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-anomaly",
  "bcm-core",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "bcm-strategy"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "bcm-binance",
  "bcm-core",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-bcm-android"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "serde",
  "serde_json",
