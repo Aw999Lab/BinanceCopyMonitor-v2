@@ -9,6 +9,17 @@ import { writeFileAtomic } from './lib/atomic-fs.mjs';
 import { parseCliArgs } from './lib/cli-args.mjs';
 
 const ISSUE_REF_RE = /(?:^|[^\w&])#([1-9]\d*)(?![0-9a-fA-F])/g;
+const TRAILING_PR_SUFFIX_RE = /\s*\(\s*#([1-9]\d*)\s*\)\s*$/;
+const EXPLICIT_CLOSE_CLAUSE_RE =
+  /(?:^|[^\w\u4e00-\u9fff]|[\u4e00-\u9fff])(close[sd]?|fix(?:e[sd])?|resolve[sd]?|关闭|修复|解决)\s*:?\s*(#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b)\s*#[1-9]\d*)*)/gi;
+const NEGATED_CLOSE_PREFIX_RE = /(?:暂不|尚未|还未|并未|不要|勿|未|不|not\s+|don't\s+|do\s+not\s+)$/i;
+const EXCLUDED_AUTO_CLOSE_LABELS = new Set([
+  'proposal',
+  'wontfix',
+  'wish',
+  'duplicate',
+  'invalid',
+]);
 
 export function extractIssueNumbersFromText(text) {
   const input = String(text || '');
@@ -36,6 +47,202 @@ export function extractCandidateIssueNumbers(commits) {
     }
   }
   return [...all].sort((a, b) => a - b);
+}
+
+export function extractShippedCloseTargets(commits) {
+  const closeNumbers = new Set();
+  const ignoredPrNumbers = new Set();
+  const allCandidateNumbers = new Set();
+
+  for (const commit of Array.isArray(commits) ? commits : []) {
+    const rawSubject = String(commit?.subject || '');
+    const rawBody = String(commit?.body || '');
+
+    let cleanedSubject = rawSubject;
+    const prMatch = TRAILING_PR_SUFFIX_RE.exec(rawSubject);
+    if (prMatch) {
+      const prNum = Number(prMatch[1]);
+      if (Number.isInteger(prNum) && prNum > 0 && prNum < 100000) {
+        ignoredPrNumbers.add(prNum);
+      }
+      cleanedSubject = rawSubject.slice(0, prMatch.index);
+    }
+
+    for (const num of extractIssueNumbersFromText(cleanedSubject)) {
+      allCandidateNumbers.add(num);
+    }
+    for (const num of extractIssueNumbersFromText(rawBody)) {
+      allCandidateNumbers.add(num);
+    }
+
+    for (const text of [cleanedSubject, rawBody]) {
+      let m;
+      EXPLICIT_CLOSE_CLAUSE_RE.lastIndex = 0;
+      while ((m = EXPLICIT_CLOSE_CLAUSE_RE.exec(text)) !== null) {
+        const keywordOffset = m.index + m[0].indexOf(m[1]);
+        const prefixSlice = text.slice(Math.max(0, keywordOffset - 16), keywordOffset);
+        if (NEGATED_CLOSE_PREFIX_RE.test(prefixSlice)) {
+          continue;
+        }
+        for (const num of extractIssueNumbersFromText(m[2])) {
+          closeNumbers.add(num);
+        }
+      }
+    }
+  }
+
+  for (const prNum of ignoredPrNumbers) {
+    closeNumbers.delete(prNum);
+    allCandidateNumbers.delete(prNum);
+  }
+
+  const sortedClose = [...closeNumbers].sort((a, b) => a - b);
+  const partialRefNumbers = [...allCandidateNumbers]
+    .filter((n) => !closeNumbers.has(n))
+    .sort((a, b) => a - b);
+
+  return {
+    closeNumbers: sortedClose,
+    partialRefNumbers,
+    ignoredPrNumbers: [...ignoredPrNumbers].sort((a, b) => a - b),
+  };
+}
+
+export function isAutoCloseEligibleIssue(issue) {
+  if (!issue || !Number.isInteger(issue.number) || issue.number <= 0) {
+    return false;
+  }
+  if (issue.state && String(issue.state).toUpperCase() !== 'OPEN') {
+    return false;
+  }
+  const labels = Array.isArray(issue.labels)
+    ? issue.labels.map((l) => String(l?.name || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  return !labels.some((name) => EXCLUDED_AUTO_CLOSE_LABELS.has(name));
+}
+
+function defaultRunGh(args) {
+  return execFileSync('gh', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+export function closeShippedIssues({
+  tag: rawTag,
+  repo = DEFAULT_REPO,
+  closeTargets = [],
+  openIssues = [],
+  dryRun = false,
+  runGh = defaultRunGh,
+} = {}) {
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const openMap = new Map(
+    (Array.isArray(openIssues) ? openIssues : []).map((iss) => [iss.number, iss]),
+  );
+  const closed = [];
+  const skippedNotOpen = [];
+  const skippedExcludedLabel = [];
+  const failed = [];
+
+  for (const num of closeTargets) {
+    const issue = openMap.get(num);
+    if (!issue) {
+      skippedNotOpen.push(num);
+      continue;
+    }
+    if (!isAutoCloseEligibleIssue(issue)) {
+      skippedExcludedLabel.push(num);
+      continue;
+    }
+
+    const labelNames = Array.isArray(issue.labels)
+      ? issue.labels.map((l) => String(l?.name || '').trim()).filter(Boolean)
+      : [];
+    const hasInProgress = labelNames.some((name) => name.toLowerCase() === 'in-progress');
+    const releaseUrl = `https://github.com/${repo}/releases/tag/${tag}`;
+    const comment = `已在 \`${tag}\` 正式发布（[下载该版本](${releaseUrl})），本次修复已合入并随该版本交付，现自动关闭此 Issue；如在最新版本中仍有复现，欢迎补充版本信息后重新打开。`;
+
+    try {
+      if (!dryRun) {
+        if (hasInProgress) {
+          try {
+            runGh([
+              'issue',
+              'edit',
+              String(num),
+              '--repo',
+              repo,
+              '--remove-label',
+              'in-progress',
+            ]);
+          } catch (labelErr) {
+            console.warn(
+              `[collect-release-issues] 移除 #${num} 的 in-progress 标签失败：${redactHomePaths(labelErr instanceof Error ? labelErr.message : String(labelErr))}`,
+            );
+          }
+        }
+        runGh([
+          'issue',
+          'close',
+          String(num),
+          '--repo',
+          repo,
+          '--comment',
+          comment,
+        ]);
+      }
+      closed.push({ number: num, title: String(issue.title || ''), comment });
+    } catch (err) {
+      failed.push({
+        number: num,
+        error: redactHomePaths(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  }
+
+  return { closed, skippedNotOpen, skippedExcludedLabel, failed };
+}
+
+export function formatCloseShippedSummaryMarkdown({
+  tag: rawTag,
+  closeResult,
+  partialRefNumbers = [],
+  ignoredPrNumbers = [],
+  dryRun = false,
+}) {
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const lines = [
+    `## 发版自动关单结果（\`${tag}\`${dryRun ? ' · 演练模式' : ''}）`,
+    '',
+  ];
+  if (closeResult.closed.length > 0) {
+    lines.push(`- ✅ 已自动关闭（${closeResult.closed.length} 个）：${closeResult.closed.map((i) => `#${i.number}`).join('、')}`);
+  } else {
+    lines.push('- 本次无可自动关闭的明确 `Closes/Fixes #N` 开放 Issue。');
+  }
+  if (closeResult.skippedExcludedLabel.length > 0) {
+    lines.push(
+      `- ⏭️ 跳过保留（含 \`proposal/wontfix/wish\` 等标签）：${closeResult.skippedExcludedLabel.map((n) => `#${n}`).join('、')}`,
+    );
+  }
+  if (partialRefNumbers.length > 0) {
+    lines.push(
+      `- 📝 仅部分推进关联（\`关联/refs #N\` 未自动关闭，需人工确认）：${partialRefNumbers.map((n) => `#${n}`).join('、')}`,
+    );
+  }
+  if (ignoredPrNumbers.length > 0) {
+    lines.push(`- 🔀 已过滤 Squash PR 编号：${ignoredPrNumbers.map((n) => `#${n}`).join('、')}`);
+  }
+  if (closeResult.skippedNotOpen.length > 0) {
+    lines.push(`- ℹ️ 已关闭或非 Issue 编号：${closeResult.skippedNotOpen.map((n) => `#${n}`).join('、')}`);
+  }
+  if (closeResult.failed.length > 0) {
+    lines.push(
+      `- ❌ 关闭失败（${closeResult.failed.length} 个）：${closeResult.failed.map((f) => `#${f.number} (${f.error})`).join('；')}`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 export function collectCommitsWithBodiesSince(prevTag, currentTag = '', limit = 300, options = {}) {
@@ -181,7 +388,9 @@ export function formatPendingIssuesMarkdown({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['query-gh', 'allow-head-fallback'] });
+  const { values: args } = parseCliArgs(process.argv.slice(2), {
+    flags: ['query-gh', 'allow-head-fallback', 'close-shipped', 'dry-run'],
+  });
   const rawTag = args.tag || process.env.RESOLVED_TAG || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const { tag } = normalizeTagAndVersion(rawTag);
   const repo = args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO;
@@ -190,20 +399,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     allowHeadFallback: args['allow-head-fallback'] === true || args['allow-head-fallback'] === 'true',
   });
   const candidateNumbers = extractCandidateIssueNumbers(commits);
+  const closeTargets = extractShippedCloseTargets(commits);
+  const wantCloseShipped = args['close-shipped'] === true || args['close-shipped'] === 'true';
+  const dryRun = args['dry-run'] === true || args['dry-run'] === 'true';
 
   let queriedGitHub = false;
   let openIssues = [];
   let queryError = '';
-  if ((args['query-gh'] === true || args['query-gh'] === 'true') && candidateNumbers.length > 0) {
+  const shouldQueryGh =
+    args['query-gh'] === true || args['query-gh'] === 'true' || wantCloseShipped;
+  if (shouldQueryGh && (candidateNumbers.length > 0 || closeTargets.closeNumbers.length > 0)) {
     const res = queryOpenIssuesViaGh({ repo });
     queriedGitHub = res.ok;
     openIssues = res.openIssues;
     queryError = res.error;
-  } else if (candidateNumbers.length === 0) {
+  } else if (candidateNumbers.length === 0 && closeTargets.closeNumbers.length === 0) {
     queriedGitHub = true;
   }
 
-  const markdown = formatPendingIssuesMarkdown({
+  let markdown = formatPendingIssuesMarkdown({
     tag,
     prevTag,
     candidateNumbers,
@@ -213,11 +427,42 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     repo,
   });
 
+  let closeSummaryMarkdown = '';
+  let closeExitCode = 0;
+  if (wantCloseShipped) {
+    if (!queriedGitHub && !dryRun) {
+      console.error(`[collect-release-issues] --close-shipped 无法查询 GitHub 开放 Issue：${queryError}`);
+      process.exit(1);
+    }
+    const closeResult = closeShippedIssues({
+      tag,
+      repo,
+      closeTargets: closeTargets.closeNumbers,
+      openIssues,
+      dryRun,
+    });
+    closeSummaryMarkdown = formatCloseShippedSummaryMarkdown({
+      tag,
+      closeResult,
+      partialRefNumbers: closeTargets.partialRefNumbers,
+      ignoredPrNumbers: closeTargets.ignoredPrNumbers,
+      dryRun,
+    });
+    markdown += `\n${closeSummaryMarkdown}`;
+    if (closeResult.failed.length > 0) {
+      closeExitCode = 1;
+    }
+  }
+
   if (args.out) {
     writeFileAtomic(args.out, markdown, 'utf8');
   }
   if (args.summary) {
-    fs.appendFileSync(args.summary, `\n${markdown}\n`, 'utf8');
+    const summaryContent = wantCloseShipped ? closeSummaryMarkdown : markdown;
+    fs.appendFileSync(args.summary, `\n${summaryContent}\n`, 'utf8');
   }
   console.log(markdown);
+  if (closeExitCode !== 0) {
+    process.exit(closeExitCode);
+  }
 }

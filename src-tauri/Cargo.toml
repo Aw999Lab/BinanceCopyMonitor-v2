@@ -45,7 +45,7 @@ thiserror = "2.0"
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = "0.7"
-ts-rs = "10.1"
+ts-rs = { version = "10.1", features = ["no-serde-warnings"] }
 url = "2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 zeroize = "1.8"

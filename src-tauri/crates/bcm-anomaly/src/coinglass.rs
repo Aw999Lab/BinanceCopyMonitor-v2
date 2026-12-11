@@ -134,7 +134,7 @@ pub struct DerivativesOverview {
     pub funding_top_negative: Vec<FundingRateRankItem>,
     pub recent_liquidations: Vec<LiquidationOrderTick>,
     pub coinglass_api_enhanced: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub coinglass_error: Option<String>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
@@ -410,5 +410,43 @@ mod tests {
             vec!["NEG4H", "NEG1H", "NEG8H"],
             "Negative ranking must sort by annualized yield ascending (most negative annualized first)"
         );
+    }
+
+    #[test]
+    fn derivatives_overview_omits_none_coinglass_error_on_serialize() {
+        let ov = DerivativesOverview {
+            symbol: "BTCUSDT".into(),
+            period: "5m".into(),
+            mark_price: 90_000.0,
+            index_price: 90_000.0,
+            funding_rate_pct: 0.01,
+            funding_interval_hours: 8,
+            annualized_pct: 10.95,
+            next_funding_time_ms: 0,
+            current_oi_usdt: 0.0,
+            oi_change_5m_pct: 0.0,
+            oi_change_1h_pct: 0.0,
+            top_trader_long_pct: 50.0,
+            top_trader_short_pct: 50.0,
+            top_trader_ls_ratio: 1.0,
+            taker_buy_pct: 50.0,
+            taker_sell_pct: 50.0,
+            taker_bs_ratio: 1.0,
+            liq_long_1h_usdt: 0.0,
+            liq_short_1h_usdt: 0.0,
+            oi_series: vec![],
+            top_ls_series: vec![],
+            taker_vol_series: vec![],
+            liquidation_bands: vec![],
+            funding_top_positive: vec![],
+            funding_top_negative: vec![],
+            recent_liquidations: vec![],
+            coinglass_api_enhanced: false,
+            coinglass_error: None,
+            fetched_at_ms: 0,
+        };
+        let v = serde_json::to_value(&ov).expect("serialize DerivativesOverview");
+        let obj = v.as_object().expect("json object");
+        assert!(!obj.contains_key("coinglass_error"));
     }
 }

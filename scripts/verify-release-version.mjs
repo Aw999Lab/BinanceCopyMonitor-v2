@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,6 +12,55 @@ const WORKSPACE_CRATES = [
   'bcm-strategy',
   'bcm-app',
 ];
+
+export function compareSemver(a, b) {
+  const pa = String(a).replace(/^v/, '').split('.').map((n) => Number(n));
+  const pb = String(b).replace(/^v/, '').split('.').map((n) => Number(n));
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function verifyTagNotLowerThanLatest(repoRoot, expectedVersion) {
+  const cleanVer = String(expectedVersion || '').trim().replace(/^v/, '');
+  if (!/^\d+\.\d+\.\d+$/.test(cleanVer)) {
+    throw new Error(`Invalid expected release version '${expectedVersion}'`);
+  }
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+    return cleanVer;
+  }
+  let rawTags = '';
+  try {
+    rawTags = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return cleanVer;
+  }
+  const semverTags = rawTags
+    .split(/\r?\n/)
+    .map((t) => t.trim())
+    .filter((t) => /^v\d+\.\d+\.\d+$/.test(t));
+  if (semverTags.length === 0) {
+    return cleanVer;
+  }
+  let highest = semverTags[0];
+  for (const t of semverTags) {
+    if (compareSemver(t, highest) > 0) {
+      highest = t;
+    }
+  }
+  if (compareSemver(cleanVer, highest) < 0) {
+    throw new Error(
+      `Release version '${cleanVer}' must not be lower than latest existing release tag '${highest}'`,
+    );
+  }
+  return cleanVer;
+}
 
 export function verifyReleaseManifestVersions(repoRoot, expectedVersion) {
   const errors = [];
@@ -76,5 +126,6 @@ if (isEntrypoint) {
   const tagIdx = process.argv.indexOf('--tag');
   const tagArg = tagIdx !== -1 ? process.argv[tagIdx + 1] : '';
   const ver = verifyReleaseManifestVersions(process.cwd(), tagArg);
+  verifyTagNotLowerThanLatest(process.cwd(), ver);
   console.log(`verify-release-version.mjs: all manifests match ${ver}`);
 }

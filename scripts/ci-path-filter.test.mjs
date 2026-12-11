@@ -95,6 +95,8 @@ describe('ci-path-filter', () => {
 
     for (const winTestFile of [
       'scripts/release.test.mjs',
+      'scripts/check-invariants.mjs',
+      'scripts/check-invariants.test.mjs',
       'scripts/dogfood/lib/concurrency.test.mjs',
       'scripts/dogfood/install-latest.test.mjs',
     ]) {

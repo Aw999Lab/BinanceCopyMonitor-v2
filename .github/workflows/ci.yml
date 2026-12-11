@@ -188,6 +188,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path src-tauri/Cargo.toml --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bindingsDrift = & git status --porcelain -- 'src-tauri/crates/*/bindings'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($bindingsDrift) {
+            Write-Error "ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:`n$($bindingsDrift -join "`n")"
+            exit 1
+          }
           cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -254,6 +260,12 @@ jobs:
       - name: Run Rust workspace tests, Clippy, and custom-protocol check on Linux
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          BINDINGS_DRIFT="$(git status --porcelain -- 'src-tauri/crates/*/bindings')"
+          if [ -n "$BINDINGS_DRIFT" ]; then
+            echo "::error::ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:" >&2
+            echo "$BINDINGS_DRIFT" >&2
+            exit 1
+          fi
           cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
           cargo check --manifest-path src-tauri/Cargo.toml -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
 
@@ -295,6 +307,12 @@ jobs:
       - name: Run Rust workspace tests, Clippy, and dual-arch macOS check
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --workspace
+          BINDINGS_DRIFT="$(git status --porcelain -- 'src-tauri/crates/*/bindings')"
+          if [ -n "$BINDINGS_DRIFT" ]; then
+            echo "::error::ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:" >&2
+            echo "$BINDINGS_DRIFT" >&2
+            exit 1
+          fi
           cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
           cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-apple-darwin -p bcm-app --bin binance-copy-monitor --release --features custom-protocol

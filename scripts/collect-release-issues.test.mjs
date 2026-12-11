@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  closeShippedIssues,
   collectCommitsWithBodiesSince,
   extractCandidateIssueNumbers,
+  extractShippedCloseTargets,
+  formatCloseShippedSummaryMarkdown,
   formatPendingIssuesMarkdown,
+  isAutoCloseEligibleIssue,
 } from './collect-release-issues.mjs';
 
 describe('collect-release-issues', () => {
@@ -67,5 +71,113 @@ describe('collect-release-issues', () => {
     expect(() => collectCommitsWithBodiesSince('', nonexistentTag, 5)).toThrow(/nonexistent-tag|not found|allow-head-fallback/i);
     const fallbackCommits = collectCommitsWithBodiesSince('', nonexistentTag, 2, { allowHeadFallback: true });
     expect(Array.isArray(fallbackCommits)).toBe(true);
+  });
+
+  it('distinguishes explicit Closes/Fixes #N from partial 关联/refs #N and filters squash PR suffixes (#471)', () => {
+    const commits = [
+      {
+        sha: 'aaa1111',
+        subject: 'fix(copy): 修复持仓均价显示（关联 #429, #367） (#473)',
+        body: 'Closes #367\nFixes #481, #482\nrefs #374',
+      },
+      {
+        sha: 'bbb2222',
+        subject: 'feat(ui): 增强弹窗交互（关联 #356） (#474)',
+        body: '修复 #490',
+      },
+      {
+        sha: 'ccc3333',
+        subject: 'fix(ci): 误引用 PR 号 (#473)',
+        body: 'See #473\n暂不关闭 #495\n未修复 #496\ndo not close #497',
+      },
+    ];
+
+    const targets = extractShippedCloseTargets(commits);
+    expect(targets.closeNumbers).toEqual([367, 481, 482, 490]);
+    expect(targets.partialRefNumbers).toEqual([356, 374, 429, 495, 496, 497]);
+    expect(targets.ignoredPrNumbers).toEqual([473, 474]);
+  });
+
+  it('closes only open non-proposal/non-wontfix/non-wish issues, removes in-progress, and posts Chinese release URL (#471)', () => {
+    const openIssues = [
+      {
+        number: 367,
+        title: '均价口径异常',
+        state: 'OPEN',
+        labels: [{ name: 'bug' }, { name: 'in-progress' }],
+      },
+      {
+        number: 481,
+        title: '大型架构提案',
+        state: 'OPEN',
+        labels: [{ name: 'proposal' }, { name: 'in-progress' }],
+      },
+      {
+        number: 482,
+        title: '不做处理单',
+        state: 'OPEN',
+        labels: [{ name: 'wontfix' }],
+      },
+      {
+        number: 483,
+        title: '远期许愿单',
+        state: 'OPEN',
+        labels: [{ name: 'wish' }],
+      },
+    ];
+
+    expect(isAutoCloseEligibleIssue(openIssues[0])).toBe(true);
+    expect(isAutoCloseEligibleIssue(openIssues[1])).toBe(false);
+    expect(isAutoCloseEligibleIssue(openIssues[2])).toBe(false);
+    expect(isAutoCloseEligibleIssue(openIssues[3])).toBe(false);
+
+    const ghCalls = [];
+    const runGh = vi.fn((args) => {
+      ghCalls.push(args);
+      return '';
+    });
+
+    const result = closeShippedIssues({
+      tag: 'v0.5.30',
+      repo: 'Aw999Lab/bcm-terminal',
+      closeTargets: [367, 473, 481, 482, 483],
+      openIssues,
+      runGh,
+    });
+
+    expect(result.closed.map((c) => c.number)).toEqual([367]);
+    expect(result.skippedNotOpen).toEqual([473]);
+    expect(result.skippedExcludedLabel).toEqual([481, 482, 483]);
+    expect(result.failed).toEqual([]);
+
+    expect(ghCalls).toHaveLength(2);
+    expect(ghCalls[0]).toEqual([
+      'issue',
+      'edit',
+      '367',
+      '--repo',
+      'Aw999Lab/bcm-terminal',
+      '--remove-label',
+      'in-progress',
+    ]);
+    expect(ghCalls[1][0]).toBe('issue');
+    expect(ghCalls[1][1]).toBe('close');
+    expect(ghCalls[1][2]).toBe('367');
+    const commentIdx = ghCalls[1].indexOf('--comment');
+    expect(commentIdx).toBeGreaterThan(-1);
+    const comment = ghCalls[1][commentIdx + 1];
+    expect(comment).toContain('v0.5.30');
+    expect(comment).toContain('https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.30');
+
+    const md = formatCloseShippedSummaryMarkdown({
+      tag: 'v0.5.30',
+      closeResult: result,
+      partialRefNumbers: [429],
+      ignoredPrNumbers: [473],
+    });
+    expect(md).toContain('#367');
+    expect(md).toContain('#481');
+    expect(md).toContain('#429');
+    expect(md).toContain('#473');
   });
 });

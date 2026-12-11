@@ -1667,6 +1667,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             >
               <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
               <input
+                aria-label="单笔最大止损风险 (0.25%–5%)"
                 type="text"
                 inputMode="decimal"
                 maxLength={16}
@@ -1681,6 +1682,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>最大杠杆上限 (1x–20x)</span>
               <input
+                aria-label="最大杠杆上限 (1x–20x)"
                 type="text"
                 inputMode="numeric"
                 maxLength={16}
@@ -1695,6 +1697,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>日内回撤熔断线 (1%–25%)</span>
               <input
+                aria-label="日内回撤熔断线 (1%–25%)"
                 type="text"
                 inputMode="decimal"
                 maxLength={16}

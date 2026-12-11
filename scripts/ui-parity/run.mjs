@@ -176,8 +176,40 @@ export function stopChild(child, deps = {}) {
   }
 }
 
+export function evaluateBinanceNovaFontStatus({
+  computedFontFamily = '',
+  fontFaces = [],
+  fontsCheckPassed = false,
+} = {}) {
+  const declared = /BinanceNova/i.test(String(computedFontFamily || ''));
+  const normalizedFaces = Array.isArray(fontFaces)
+    ? fontFaces.map((f) => ({
+        family: String(f?.family || '').replace(/['"]/g, '').trim(),
+        status: String(f?.status || '').trim().toLowerCase(),
+      }))
+    : [];
+  const matchingFaces = normalizedFaces.filter((f) => /BinanceNova/i.test(f.family));
+  const loadedCount = matchingFaces.filter((f) => f.status === 'loaded').length;
+  const failedCount = matchingFaces.filter((f) => f.status === 'error').length;
+  const loaded = Boolean(declared && fontsCheckPassed && loadedCount > 0);
+  return {
+    declared,
+    fontsCheckPassed: Boolean(fontsCheckPassed),
+    faceCount: matchingFaces.length,
+    loadedCount,
+    failedCount,
+    loaded,
+  };
+}
+
 async function extractPageProbe(page, tokens) {
-  const raw = await page.evaluate((brandTokens) => {
+  const raw = await page.evaluate(async (brandTokens) => {
+    if (document.fonts && document.fonts.ready) {
+      await Promise.race([
+        document.fonts.ready,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]).catch(() => {});
+    }
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
     const vpArea = vw * vh;
@@ -322,6 +354,15 @@ async function extractPageProbe(page, tokens) {
       }
     }
 
+    const fontFaces = Array.from(document.fonts || []).map((f) => ({
+      family: String(f.family || ''),
+      status: String(f.status || ''),
+    }));
+    const fontsCheckPassed =
+      typeof document.fonts?.check === 'function'
+        ? document.fonts.check('12px "BinanceNova"')
+        : false;
+
     return {
       vw,
       vh,
@@ -342,12 +383,20 @@ async function extractPageProbe(page, tokens) {
         background: bodyStyle.backgroundColor,
         color: bodyStyle.color,
         fontFamily: bodyStyle.fontFamily,
+        fontFaces,
+        fontsCheckPassed,
       },
       headerHeightPx: headerEl ? Math.round(headerEl.getBoundingClientRect().height) : null,
       tokenCounts,
       topFontSizes,
     };
   }, tokens);
+
+  const fontStatus = evaluateBinanceNovaFontStatus({
+    computedFontFamily: raw.body.fontFamily,
+    fontFaces: raw.body.fontFaces,
+    fontsCheckPassed: raw.body.fontsCheckPassed,
+  });
 
   return {
     ...raw,
@@ -356,7 +405,8 @@ async function extractPageProbe(page, tokens) {
       background: rgbToHex(raw.body.background),
       color: rgbToHex(raw.body.color),
       fontFamily: raw.body.fontFamily,
-      hasBinanceNova: /BinanceNova/i.test(raw.body.fontFamily || ''),
+      fontStatus,
+      hasBinanceNova: fontStatus.loaded,
     },
   };
 }

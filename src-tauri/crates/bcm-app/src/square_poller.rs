@@ -1,20 +1,11 @@
-use crate::commands::{present_alert_on_host, AppCoreState};
+use crate::commands::{present_alert_on_host, AppCoreState, PollerSyncSource, PollerSyncStatus};
 use bcm_binance::{SquareFeedQuery, SquareFeedTab, SquarePost};
 use bcm_core::{AlertCategory, AlertEvent, AlertSeverity};
 use bcm_storage::WatchedSquareCreatorRecord;
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
-
-#[derive(Debug, Clone, Serialize)]
-struct SquarePollerSyncStatus {
-    source: &'static str,
-    ok: bool,
-    error: Option<String>,
-    timestamp_ms: i64,
-}
 
 #[derive(Debug, Default)]
 pub struct SquarePollDiff {
@@ -601,8 +592,8 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     last_poll_failed = false;
                     let _ = app.emit(
                         "poller-sync-status",
-                        SquarePollerSyncStatus {
-                            source: "square",
+                        PollerSyncStatus {
+                            source: PollerSyncSource::Square,
                             ok: true,
                             error: None,
                             timestamp_ms: current_epoch_ms(),
@@ -713,8 +704,8 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     last_poll_failed = true;
                     let _ = app.emit(
                         "poller-sync-status",
-                        SquarePollerSyncStatus {
-                            source: "square",
+                        PollerSyncStatus {
+                            source: PollerSyncSource::Square,
                             ok: false,
                             error: Some(err_msg),
                             timestamp_ms: current_epoch_ms(),
@@ -732,8 +723,8 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 last_poll_failed = false;
                 let _ = app.emit(
                     "poller-sync-status",
-                    SquarePollerSyncStatus {
-                        source: "square",
+                    PollerSyncStatus {
+                        source: PollerSyncSource::Square,
                         ok: true,
                         error: None,
                         timestamp_ms: current_epoch_ms(),

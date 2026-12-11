@@ -151,13 +151,13 @@ pub struct AppSettings {
     pub voice_phone_provider: VoicePhoneProvider,
     pub voice_phone_enabled: bool,
     pub personal_readonly_api_enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub ntfy_enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub alert_sound_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub android_bg_keepalive_enabled: Option<bool>,
 }
@@ -682,5 +682,25 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn app_settings_ts_optional_fields_omit_none_on_serialize() {
+        let s = AppSettings {
+            ntfy_enabled: None,
+            alert_sound_mode: None,
+            android_bg_keepalive_enabled: None,
+            ..AppSettings::default()
+        };
+        let v = serde_json::to_value(&s).expect("serialize AppSettings");
+        let obj = v.as_object().expect("json object");
+        assert!(!obj.contains_key("ntfy_enabled"));
+        assert!(!obj.contains_key("alert_sound_mode"));
+        assert!(!obj.contains_key("android_bg_keepalive_enabled"));
+
+        let rt: AppSettings = serde_json::from_value(v).expect("deserialize AppSettings");
+        assert_eq!(rt.ntfy_enabled, None);
+        assert_eq!(rt.alert_sound_mode, None);
+        assert_eq!(rt.android_bg_keepalive_enabled, None);
     }
 }

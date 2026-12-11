@@ -119,7 +119,7 @@ pub struct SquareFeedPage {
     pub has_more: bool,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub resolved_page_index: Option<u32>,
 }
@@ -1655,5 +1655,18 @@ mod tests {
         });
         let page_end = parse_community_feed_response(&explicit_end, 40).expect("parse explicit end");
         assert!(!page_end.has_more, "explicit data.hasMore=false must be respected");
+    }
+
+    #[test]
+    fn square_feed_page_omits_none_resolved_page_index_on_serialize() {
+        let page = SquareFeedPage {
+            posts: vec![],
+            has_more: false,
+            fetched_at_ms: 0,
+            resolved_page_index: None,
+        };
+        let v = serde_json::to_value(&page).expect("serialize SquareFeedPage");
+        let obj = v.as_object().expect("json object");
+        assert!(!obj.contains_key("resolved_page_index"));
     }
 }

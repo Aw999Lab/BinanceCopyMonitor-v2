@@ -18,6 +18,7 @@ const WINDOWS_SCRIPT_PATTERNS = [
   /^scripts\/dogfood\/.*\.ps1$/,
   /^scripts\/dogfood\/.*\.test\.mjs$/,
   /^scripts\/release\.test\.mjs$/,
+  /^scripts\/check-invariants(?:\.test)?\.mjs$/,
 ];
 
 const FRONTEND_OR_SCRIPT_PATTERNS = [

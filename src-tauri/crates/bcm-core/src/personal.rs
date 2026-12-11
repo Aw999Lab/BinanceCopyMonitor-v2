@@ -68,10 +68,10 @@ pub struct PositionDeviationRow {
     pub weight_diff_pct: f64,
     pub entry_slippage_pct: Option<f64>,
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub personal_isolated: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub personal_liquidation_price: Option<f64>,
 }
@@ -824,5 +824,31 @@ mod tests {
         let sol = report.rows.iter().find(|r| r.symbol == "SOLUSDT").unwrap();
         assert_ne!(sol.status, DeviationStatus::Matched, "zero-price trader position must not be Matched");
         assert!(sol.summary.contains("有效") || sol.summary.contains("缺"));
+    }
+
+    #[test]
+    fn position_deviation_row_ts_optional_fields_omit_none_on_serialize() {
+        let row = PositionDeviationRow {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            status: DeviationStatus::Matched,
+            trader_qty: 1.0,
+            trader_notional_usdt: 90_000.0,
+            trader_weight_pct: 50.0,
+            trader_entry_price: Some(90_000.0),
+            personal_qty: 1.0,
+            personal_notional_usdt: 90_000.0,
+            personal_weight_pct: 50.0,
+            personal_entry_price: Some(90_000.0),
+            weight_diff_pct: 0.0,
+            entry_slippage_pct: Some(0.0),
+            summary: "ok".into(),
+            personal_isolated: None,
+            personal_liquidation_price: None,
+        };
+        let v = serde_json::to_value(&row).expect("serialize PositionDeviationRow");
+        let obj = v.as_object().expect("json object");
+        assert!(!obj.contains_key("personal_isolated"));
+        assert!(!obj.contains_key("personal_liquidation_price"));
     }
 }
