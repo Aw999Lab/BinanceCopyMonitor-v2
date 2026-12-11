@@ -335,7 +335,7 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
     });
 
     // Switch proxy_mode in Notification & Network drawer
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
@@ -365,7 +365,7 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
     await user.click(screen.getByRole('button', { name: '广场' }));
     const [watchedTab] = await screen.findAllByRole('tab', { name: /^监控博主/ });
     await user.click(watchedTab);
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer2 = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     await user.click(within(drawer2).getByLabelText(/免梯直连优先/));

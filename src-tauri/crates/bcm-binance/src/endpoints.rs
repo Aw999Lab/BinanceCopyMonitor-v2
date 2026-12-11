@@ -50,8 +50,22 @@ enum ClientPassFailure {
     },
 }
 
+enum RequestPath<'a> {
+    Static(&'a str),
+    Dynamic(&'a (dyn Fn() -> String + Send + Sync)),
+}
+
+impl<'a> RequestPath<'a> {
+    fn resolve(&self) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Static(s) => std::borrow::Cow::Borrowed(s),
+            Self::Dynamic(build) => std::borrow::Cow::Owned(build()),
+        }
+    }
+}
+
 struct RequestSpec<'a> {
-    path_and_query: &'a str,
+    path: RequestPath<'a>,
     post_body: Option<&'a serde_json::Value>,
     extra_headers: Option<&'a [(&'a str, &'a str)]>,
 }
@@ -1981,7 +1995,7 @@ impl EndpointPool {
     }
 
     pub async fn get_json(&self, path_and_query: &str) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(path_and_query, None, None)
+        self.request_json_with_headers(RequestPath::Static(path_and_query), None, None)
             .await
     }
 
@@ -1990,8 +2004,29 @@ impl EndpointPool {
         path_and_query: &str,
         extra_headers: &[(&str, &str)],
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(path_and_query, None, Some(extra_headers))
-            .await
+        self.request_json_with_headers(
+            RequestPath::Static(path_and_query),
+            None,
+            Some(extra_headers),
+        )
+        .await
+    }
+
+    /// Executes a GET request where the path and signed query string are regenerated per mirror/retry attempt.
+    pub async fn get_json_with_headers_builder<F>(
+        &self,
+        build_path_and_query: F,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<serde_json::Value, BinanceNetError>
+    where
+        F: Fn() -> String + Send + Sync,
+    {
+        self.request_json_with_headers(
+            RequestPath::Dynamic(&build_path_and_query),
+            None,
+            Some(extra_headers),
+        )
+        .await
     }
 
     pub async fn post_json(
@@ -1999,7 +2034,7 @@ impl EndpointPool {
         path_and_query: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(path_and_query, Some(body), None)
+        self.request_json_with_headers(RequestPath::Static(path_and_query), Some(body), None)
             .await
     }
 
@@ -2047,6 +2082,7 @@ impl EndpointPool {
                 ));
                 break;
             }
+            let resolved_path = req.path.resolve();
             let fetch_res = if target.abort_if_proxy_preferred {
                 tokio::select! {
                     _ = async {
@@ -2061,7 +2097,7 @@ impl EndpointPool {
                     res = Self::fetch_checked_with_headers(
                         target.client,
                         base_url,
-                        req.path_and_query,
+                        resolved_path.as_ref(),
                         req.post_body,
                         req.extra_headers,
                     ) => res,
@@ -2070,7 +2106,7 @@ impl EndpointPool {
                 Self::fetch_checked_with_headers(
                     target.client,
                     base_url,
-                    req.path_and_query,
+                    resolved_path.as_ref(),
                     req.post_body,
                     req.extra_headers,
                 )
@@ -2241,7 +2277,7 @@ impl EndpointPool {
 
     async fn request_json_with_headers(
         &self,
-        path_and_query: &str,
+        path: RequestPath<'_>,
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<serde_json::Value, BinanceNetError> {
@@ -2254,7 +2290,7 @@ impl EndpointPool {
             guard.iter().map(|e| e.base_url.clone()).collect()
         };
         let req = RequestSpec {
-            path_and_query,
+            path,
             post_body,
             extra_headers,
         };

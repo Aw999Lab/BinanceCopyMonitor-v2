@@ -74,6 +74,8 @@ interface AnomalyRadarProps {
   rules: PriceAlertRule[];
   ruleConfig: AnomalyRuleConfig;
   voicePhoneEnabled: boolean;
+  popupEnabled?: boolean;
+  onEnablePopup?: () => void | Promise<void>;
   onOpenSettingsDrawer: () => void;
   onRefreshRules: (next: PriceAlertRule[]) => void;
   onRefreshConfig: (next: AnomalyRuleConfig) => void;
@@ -113,17 +115,92 @@ const ANOMALY_NUMERIC_FIELDS: ReadonlyArray<{
   min: number;
   max: number;
   fallback: number;
+  help: string;
   isInteger?: boolean;
 }> = [
-  { key: 'rapid_move_1m_pct', label: '1m 急涨急跌幅度 (%)', min: 0.1, max: 100, fallback: 2.2 },
-  { key: 'rapid_move_5m_pct', label: '5m 急涨急跌幅度 (%)', min: 0.2, max: 200, fallback: 4.0 },
-  { key: 'whale_trade_usdt', label: '主力大单成交额门槛 (USDT)', min: 1000, max: 100_000_000, fallback: 500000, isInteger: true },
-  { key: 'cascade_liq_60s_usdt', label: '60s 连环爆仓门槛 (USDT)', min: 1000, max: 500_000_000, fallback: 500000, isInteger: true },
-  { key: 'extreme_funding_pct', label: '极端资金费率阈值 (%)', min: 0.01, max: 10, fallback: 0.1 },
-  { key: 'oi_surge_5m_pct', label: '5m OI 持仓突增阈值 (%)', min: 0.2, max: 500, fallback: 3.0 },
-  { key: 'volume_surge_mult', label: '1m 放量激增倍数 (x)', min: 1.2, max: 100, fallback: 3.5 },
-  { key: 'symbol_cooldown_secs', label: '同币种防骚扰冷却秒数 (s)', min: 30, max: 86400, fallback: 300, isInteger: true },
+  {
+    key: 'rapid_move_1m_pct',
+    label: '1m 急涨急跌幅度 (%)',
+    min: 0.1,
+    max: 100,
+    fallback: 2.2,
+    help: '1 分钟内涨跌幅达到该百分比即触发异动提醒，值越小越灵敏（默认 2.2%）。',
+  },
+  {
+    key: 'rapid_move_5m_pct',
+    label: '5m 急涨急跌幅度 (%)',
+    min: 0.2,
+    max: 200,
+    fallback: 4.0,
+    help: '5 分钟内累计涨跌幅达到该百分比即触发异动提醒，用于捕捉趋势突破（默认 4.0%）。',
+  },
+  {
+    key: 'whale_trade_usdt',
+    label: '主力大单成交额门槛 (USDT)',
+    min: 1000,
+    max: 100_000_000,
+    fallback: 500000,
+    help: '单笔逐笔成交金额达到该 USDT 门槛时记录为主力大单（默认 500,000 USDT）。',
+    isInteger: true,
+  },
+  {
+    key: 'cascade_liq_60s_usdt',
+    label: '60s 连环爆仓门槛 (USDT)',
+    min: 1000,
+    max: 500_000_000,
+    fallback: 500000,
+    help: '60 秒滚动窗口内单币种强平总额达到该门槛即触发连环爆仓提醒（默认 500,000 USDT）。',
+    isInteger: true,
+  },
+  {
+    key: 'extreme_funding_pct',
+    label: '极端资金费率阈值 (%)',
+    min: 0.01,
+    max: 10,
+    fallback: 0.1,
+    help: '单期资金费率绝对值达到或超过该百分比时触发极端费率提醒（默认 0.1%）。',
+  },
+  {
+    key: 'oi_surge_5m_pct',
+    label: '5m OI 持仓突增阈值 (%)',
+    min: 0.2,
+    max: 500,
+    fallback: 3.0,
+    help: '5 分钟内未平仓合约总价值增速达到该百分比时触发持仓突增提醒（默认 3.0%）。',
+  },
+  {
+    key: 'volume_surge_mult',
+    label: '1m 放量激增倍数 (x)',
+    min: 1.2,
+    max: 100,
+    fallback: 3.5,
+    help: '当前 1 分钟成交额达到近期均量该倍数时触发放量提醒（默认 3.5x）。',
+  },
+  {
+    key: 'symbol_cooldown_secs',
+    label: '同币种防骚扰冷却时间 (秒)',
+    min: 30,
+    max: 86400,
+    fallback: 300,
+    help: '同一币种触发异动提醒后的静默间隔，避免插针行情连续刷屏（默认 300 秒）。',
+    isInteger: true,
+  },
 ];
+
+const DEFAULT_ANOMALY_THRESHOLDS: AnomalyRuleConfig = {
+  rapid_move_1m_pct: 2.2,
+  rapid_move_5m_pct: 4.0,
+  volume_surge_mult: 3.5,
+  whale_trade_usdt: 500_000,
+  single_liq_usdt: 100_000,
+  cascade_liq_60s_usdt: 500_000,
+  extreme_funding_pct: 0.1,
+  oi_surge_5m_pct: 3.0,
+  symbol_cooldown_secs: 300,
+  phone_on_rapid_move: true,
+  phone_on_liquidation_cascade: true,
+  phone_on_oi_funding: false,
+};
 
 function configToTextDraft(cfg: AnomalyRuleConfig): Record<AnomalyNumericFieldKey, string> {
   return {
@@ -841,6 +918,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   rules,
   ruleConfig,
   voicePhoneEnabled,
+  popupEnabled = true,
+  onEnablePopup,
   onOpenSettingsDrawer,
   onRefreshRules,
   onRefreshConfig,
@@ -1335,7 +1414,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       setRuleStatusMsg(
         rulePhone && !voicePhoneEnabled
           ? `已添加 ${cleanSym} 点位预警（注意：请开启全局语音电话直呼以激活手机响铃）`
-          : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
+          : !popupEnabled
+            ? `已添加 ${cleanSym} 点位预警（桌面弹窗未开启，触发时仅写入警报记录${rulePhone ? '并拨打语音电话' : '与声音播报'}）`
+            : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
       );
     } catch (err) {
       if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
@@ -1413,10 +1494,27 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     setCfgText(configToTextDraft(normalizedCfg));
     try {
       const saved = await bridge.saveAnomalyRuleConfig(normalizedCfg);
+      if (!viewMountedRef.current) return;
       onRefreshConfig(saved);
       setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
     } catch (err) {
+      if (!viewMountedRef.current) return;
       setRuleStatusMsg(`阈值保存失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    }
+  };
+
+  const handleResetDefaultConfig = async () => {
+    const defaults = { ...DEFAULT_ANOMALY_THRESHOLDS };
+    try {
+      const saved = await bridge.saveAnomalyRuleConfig(defaults);
+      if (!viewMountedRef.current) return;
+      setCfgDraft(saved);
+      setCfgText(configToTextDraft(saved));
+      onRefreshConfig(saved);
+      setRuleStatusMsg('已恢复短线精灵默认异动阈值并持久化保存');
+    } catch (err) {
+      if (!viewMountedRef.current) return;
+      setRuleStatusMsg(`恢复默认失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
 
@@ -1808,7 +1906,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     </span>
                   </span>
                   {overview?.coinglass_api_enhanced && (
-                    <span className="bn-badge-tag">CG增强</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span className="bn-badge-tag">CoinGlass 汇总</span>
+                      <HelpTip
+                        label="CoinGlass 跨所汇总"
+                        text="已使用 CoinGlass API Key 补充全网多交易所近 1 小时爆仓汇总数据；未配置时仅统计本地客户端开启后的币安实时爆仓流。"
+                      />
+                    </span>
                   )}
                 </div>
                 <b style={{ fontSize: 16, color: card.color }}>
@@ -2383,15 +2487,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               自定义价格突破 / 跌破语音电话闹钟
             </div>
 
-            {!voicePhoneEnabled && (
+            {(!voicePhoneEnabled || !popupEnabled) && (
               <div
                 role="status"
                 aria-live="polite"
                 style={{
                   padding: '10px 12px',
                   borderRadius: 8,
-                  background: 'var(--color-DepthSellBg)',
-                  border: '1px solid var(--color-Sell)',
+                  background: !voicePhoneEnabled ? 'var(--color-DepthSellBg)' : 'rgba(240, 185, 11, 0.12)',
+                  border: !voicePhoneEnabled ? '1px solid var(--color-Sell)' : '1px solid var(--color-PrimaryYellow)',
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
@@ -2400,16 +2504,34 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 }}
               >
                 <span style={{ color: 'var(--color-PrimaryText)' }}>
-                  全局语音电话直呼当前未开启，规则触发时仅本机弹窗与语音播报，不会呼入手机。
+                  {!voicePhoneEnabled && !popupEnabled
+                    ? '全局语音电话直呼与桌面弹窗当前均未开启，规则触发时仅写入警报记录与声音播报（若已开启声音），不会呼入手机或弹出桌面窗。'
+                    : !voicePhoneEnabled
+                      ? '全局语音电话直呼当前未开启，规则触发时仅本机弹窗与语音播报，不会呼入手机。'
+                      : '桌面信号弹窗当前未开启，规则触发时不会弹出桌面提醒窗（仅写入警报记录并按规则拨打电话）。'}
                 </span>
-                <button
-                  type="button"
-                  className="bn-btn-yellow"
-                  style={{ height: 28, padding: '0 10px', fontSize: 12 }}
-                  onClick={onOpenSettingsDrawer}
-                >
-                  去开启电话直呼与配置密钥
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {!popupEnabled && onEnablePopup && (
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => void onEnablePopup()}
+                    >
+                      一键开启桌面弹窗
+                    </button>
+                  )}
+                  {!voicePhoneEnabled && (
+                    <button
+                      type="button"
+                      className={!popupEnabled && onEnablePopup ? 'bn-btn-gray' : 'bn-btn-yellow'}
+                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                      onClick={onOpenSettingsDrawer}
+                    >
+                      去开启电话直呼与配置密钥
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -2598,13 +2720,19 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             ) : (
                               <span
                                 style={{ color: 'var(--color-PrimaryYellow)' }}
-                                title="全局语音电话直呼当前未开启，规则触发时仅本机弹窗"
+                                title={
+                                  popupEnabled
+                                    ? '全局语音电话直呼当前未开启，规则触发时仅本机弹窗'
+                                    : '全局语音电话直呼与桌面弹窗均未开启，规则触发时仅写入记录与声音播报'
+                                }
                               >
                                 已勾直呼（全局未开）
                               </span>
                             )
-                          ) : (
+                          ) : popupEnabled ? (
                             '仅弹窗'
+                          ) : (
+                            '仅站内记录'
                           )}
                         </td>
                         <td style={{ whiteSpace: 'nowrap', color: status.color }}>
@@ -2659,12 +2787,24 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 const inputId = `anomaly-cfg-${field.key}`;
                 return (
                   <div key={field.key} style={{ minWidth: 0 }}>
-                    <label
-                      htmlFor={inputId}
-                      style={{ display: 'block', color: 'var(--color-TertiaryText)', marginBottom: 4 }}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        marginBottom: 4,
+                        color: 'var(--color-TertiaryText)',
+                      }}
                     >
-                      {field.label}
-                    </label>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <label htmlFor={inputId}>{field.label}</label>
+                        <HelpTip label={field.label} text={field.help} />
+                      </div>
+                      <span style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                        默认 {field.fallback}
+                      </span>
+                    </div>
                     <div className="bn-field" style={{ height: 34 }}>
                       <input
                         id={inputId}
@@ -2716,14 +2856,24 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </label>
             </div>
 
-            <button
-              type="button"
-              className="bn-btn-yellow"
-              style={{ height: 38 }}
-              onClick={() => void handleSaveConfig()}
-            >
-              保存短线精灵阈值配置
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                style={{ height: 38, flex: '1 1 180px' }}
+                onClick={() => void handleSaveConfig()}
+              >
+                保存短线精灵阈值配置
+              </button>
+              <button
+                type="button"
+                className="bn-btn-gray"
+                style={{ height: 38 }}
+                onClick={() => void handleResetDefaultConfig()}
+              >
+                恢复默认阈值
+              </button>
+            </div>
           </div>
         </div>
       )}

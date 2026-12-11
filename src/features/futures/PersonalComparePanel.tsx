@@ -6,6 +6,7 @@ import {
   formatFixed,
   formatPct,
   formatSignedPct,
+  formatSmartPrice,
   formatSmartQty,
   isFiniteNumber,
 } from '../../utils/priceFormat';
@@ -91,18 +92,30 @@ export function PersonalComparePanel({
                     个人权益 / 杠杆：
                     <b>
                       {formatCompactDollar(comparisonReport.personal_margin_balance_usdt)} ·{' '}
-                      {isFiniteNumber(comparisonReport.personal_effective_leverage)
-                        ? `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
-                        : '--'}
+                      {isFiniteNumber(comparisonReport.personal_effective_leverage) ? (
+                        `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
+                      ) : comparisonReport.rows.some(
+                          (r) => isFiniteNumber(r.personal_qty) && r.personal_qty > 0,
+                        ) ? (
+                        <span style={{ color: 'var(--color-Sell)' }}>极高风险 (净值不足)</span>
+                      ) : (
+                        '--'
+                      )}
                     </b>
                   </span>
                   <span>
                     带单权益 / 杠杆：
                     <b>
                       {formatCompactDollar(comparisonReport.trader_margin_balance_usdt)} ·{' '}
-                      {isFiniteNumber(comparisonReport.trader_effective_leverage)
-                        ? `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
-                        : '--'}
+                      {isFiniteNumber(comparisonReport.trader_effective_leverage) ? (
+                        `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
+                      ) : comparisonReport.rows.some(
+                          (r) => isFiniteNumber(r.trader_qty) && r.trader_qty > 0,
+                        ) ? (
+                        <span style={{ color: 'var(--color-PrimaryYellow)' }}>极高风险 (净值不足)</span>
+                      ) : (
+                        '--'
+                      )}
                     </b>
                   </span>
                   <span style={{ color: comparisonReport.warning_count > 0 ? 'var(--color-Sell)' : 'var(--color-Buy)', fontWeight: 700 }}>
@@ -157,7 +170,7 @@ export function PersonalComparePanel({
                       <span>状态</span>
                       <HelpTip
                         label="持仓偏差状态"
-                        text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例。"
+                        text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例；净值待核对：带单或个人保证金余额不足，暂无法核对等比占比。"
                       />
                     </span>
                   </th>
@@ -188,9 +201,19 @@ export function PersonalComparePanel({
                           ? { text: '漏跟缺口', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' }
                           : row.status === 'ExtraPersonal'
                             ? { text: '防漏平', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                            : row.status === 'OverAllocated'
-                              ? { text: '超配重仓', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                              : { text: '欠配少跟', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' };
+                            : row.status === 'MarginUnavailable'
+                              ? { text: '净值待核对', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' }
+                              : row.status === 'OverAllocated'
+                                ? { text: '超配重仓', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
+                                : { text: '欠配少跟', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' };
+                  const diffColor =
+                    row.status === 'Matched'
+                      ? 'var(--color-Buy)'
+                      : row.status === 'MissingCopy' ||
+                          row.status === 'UnderAllocated' ||
+                          row.status === 'MarginUnavailable'
+                        ? 'var(--color-PrimaryYellow)'
+                        : 'var(--color-Sell)';
                   return (
                     <tr
                       key={`${row.symbol}-${row.side}`}
@@ -229,17 +252,40 @@ export function PersonalComparePanel({
                           : '--'}
                       </td>
                       <td className="num-col">
-                        {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
-                          ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
-                          : '--'}
+                        {isFiniteNumber(row.personal_qty) && row.personal_qty > 0 ? (
+                          <div>
+                            <div>
+                              {formatSmartQty(row.personal_qty, row.symbol)} ({formatPct(row.personal_weight_pct, 1)})
+                            </div>
+                            {(typeof row.personal_isolated === 'boolean' ||
+                              (isFiniteNumber(row.personal_liquidation_price) &&
+                                row.personal_liquidation_price > 0)) && (
+                              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
+                                {typeof row.personal_isolated === 'boolean'
+                                  ? row.personal_isolated
+                                    ? '逐仓'
+                                    : '全仓'
+                                  : ''}
+                                {typeof row.personal_isolated === 'boolean' &&
+                                isFiniteNumber(row.personal_liquidation_price) &&
+                                row.personal_liquidation_price > 0
+                                  ? ' · '
+                                  : ''}
+                                {isFiniteNumber(row.personal_liquidation_price) &&
+                                row.personal_liquidation_price > 0
+                                  ? `强平 ${formatSmartPrice(row.personal_liquidation_price, undefined, row.symbol)}`
+                                  : ''}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          '--'
+                        )}
                       </td>
                       <td
                         className="num-col"
                         style={{
-                          color:
-                            isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
-                              ? 'var(--color-Buy)'
-                              : 'var(--color-Sell)',
+                          color: diffColor,
                           fontWeight: 600,
                         }}
                       >

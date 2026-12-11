@@ -391,6 +391,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [dismissedStartupBanner, setDismissedStartupBanner] = useState(false);
   const [themePersistWarning, setThemePersistWarning] = useState<string | null>(null);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
+  const [personalApiEpoch, setPersonalApiEpoch] = useState(0);
   const secretStatusUpdatedAtMsRef = useRef(0);
   const [lazyResetSeq, setLazyResetSeq] = useState(0);
   const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
@@ -1785,6 +1786,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     };
   }, []);
 
+  const handlePersonalReadonlySecretsMutated = useCallback(() => {
+    setPersonalApiEpoch((n) => n + 1);
+  }, []);
+  const handleEnablePopup = useCallback(async () => {
+    const cur = settingsRef.current;
+    if (cur.popup_enabled) return;
+    try {
+      await handleSaveSettings({ ...cur, popup_enabled: true });
+    } catch (err) {
+      console.warn('[bcm] enable popup failed:', err);
+    }
+  }, [handleSaveSettings]);
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
     strategyCacheRef.current = next;
   }, []);
@@ -1966,6 +1979,37 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               更新 v{updateInfo.latest_version}
             </button>
           )}
+          {!isMobile && section !== 'futures' && (
+            <button
+              type="button"
+              className="bn-tiny-btn num"
+              aria-label={`网络状态：${netSummary.proxyModeDetail}，点击打开免梯网络诊断`}
+              title={`当前网络策略：${netSummary.proxyModeDetail}，点击打开免梯网络诊断`}
+              onClick={() => openDrawer('network')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                color:
+                  netSummary.status === 'down'
+                    ? 'var(--color-Sell)'
+                    : netSummary.status === 'switching' || netSummary.status === 'probing'
+                      ? 'var(--color-PrimaryYellow)'
+                      : netSummary.status === 'healthy' || netSummary.status === 'fallback'
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-SecondaryText)',
+              }}
+            >
+              <span>●</span>
+              <span>
+                {netSummary.status === 'down'
+                  ? '网络异常'
+                  : netSummary.bestHealthy && netSummary.bestHealthy.latency_ms !== null
+                    ? `${netSummary.bestHealthy.via_proxy ? '代理' : '直连'} ${netSummary.bestHealthy.latency_ms}ms`
+                    : netSummary.proxyModeLabel}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="bn-tiny-btn"
@@ -1976,8 +2020,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           <button
             type="button"
             className="util-icon"
-            aria-label="通知与语音电话配置"
-            title="通知与语音电话配置"
+            aria-label="系统设置（通知、网络代理、只读 API 与版本更新）"
+            title="系统设置（通知、网络代理、只读 API 与版本更新）"
             onClick={() => openDrawer('notify')}
           >
             <SettingsHexIcon />
@@ -2187,6 +2231,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             storageProfileReady={runtimeProfileLoaded}
             onlineResyncSeq={onlineResyncSeq}
             cacheEpoch={proxyCacheEpoch}
+            personalApiEpoch={personalApiEpoch}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -2243,6 +2288,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               rules={priceRules}
               ruleConfig={anomalyConfig}
               voicePhoneEnabled={settings.voice_phone_enabled}
+              popupEnabled={settings.popup_enabled}
+              onEnablePopup={handleEnablePopup}
               onOpenSettingsDrawer={handleOpenSettingsDrawer}
               onRefreshRules={handleRefreshPriceRules}
               onRefreshConfig={handleRefreshAnomalyConfig}
@@ -2283,6 +2330,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
               cacheEpoch={proxyCacheEpoch}
+              popupEnabled={settings.popup_enabled}
+              onEnablePopup={handleEnablePopup}
               onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
@@ -2390,7 +2439,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 语音电话直呼: {settings.voice_phone_enabled ? '已开启' : '待启用'}
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <span>冷却锁: {settings.phone_cooldown_secs}s</span>
+                <span>冷却锁: {settings.phone_cooldown_secs} 秒</span>
                 <HelpTip
                   label="同币种电话冷却锁"
                   text="触发某币种语音电话通知后进入冷却期（默认 300 秒），期间同币种不再重复拨号，避免插针行情造成语音电话连环轰炸。"
@@ -2538,6 +2587,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               initialSecretStatus={secretStatus}
               initialSecretStatusUpdatedAtMs={secretStatusUpdatedAtMsRef.current}
               onSecretStatusChange={handleSecretStatusChange}
+              onPersonalReadonlySecretsMutated={handlePersonalReadonlySecretsMutated}
             />
           </Suspense>
         </ErrorBoundary>

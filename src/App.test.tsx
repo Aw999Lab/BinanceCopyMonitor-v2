@@ -963,7 +963,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const bridge = createMockBridge();
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
 
     const tokenInput = await screen.findByPlaceholderText(/输入 PushPlus Token/);
     await user.clear(tokenInput);
@@ -982,10 +982,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const bridge = createMockBridge();
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     expect(screen.queryByRole('button', { name: '网络测速诊断' })).not.toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
+    await user.click(await screen.findByRole('button', { name: '立即测速' }));
 
     expect(bridge.probeEndpoints).toHaveBeenCalled();
     expect(await screen.findByText('https://fapi.binance.com')).toBeInTheDocument();
@@ -2098,7 +2098,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       );
     });
 
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const cooldownInput = screen.getByLabelText('同标的防轰炸冷却秒数');
     await user.clear(cooldownInput);
     expect(cooldownInput).toHaveValue('');
@@ -2537,7 +2537,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/默认不弹窗验证/)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const popupToggle = await screen.findByLabelText(/开启桌面信号弹窗/);
     expect(popupToggle).not.toBeChecked();
   });
@@ -2554,7 +2554,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     const { unmount } = render(<App bridge={fallbackBridge} />);
-    await user.click(await screen.findByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(await screen.findByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const popupToggle = await screen.findByLabelText(/开启桌面信号弹窗/);
     await user.click(popupToggle);
     await waitFor(() => {
@@ -3695,9 +3695,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     void resolveDeriv;
 
     // 3) Network probe button disables while in-flight and ignores duplicate clicks
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     await user.click(screen.getByRole('tab', { name: '免梯网络' }));
-    const probeBtn = screen.getByRole('button', { name: '立即并发重测' });
+    const probeBtn = screen.getByRole('button', { name: '立即测速' });
     await user.click(probeBtn);
     const probingBtn = screen.getByRole('button', { name: '测速中...' });
     expect(probingBtn).toBeDisabled();
@@ -3769,8 +3769,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Drawer failure is surfaced in feedback banner instead of unhandled rejection
     bridge.saveSettings = vi.fn().mockRejectedValueOnce(new Error('invalid custom proxy url'));
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    await user.click(await screen.findByLabelText('自然语音 TTS 实时念单'));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    await user.click(await screen.findByLabelText('声音与语音播报'));
     expect(await screen.findByText(/保存配置失败/)).toBeInTheDocument();
   });
 
@@ -3892,7 +3892,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     const feishuInput = screen.getByPlaceholderText('飞书 Webhook 地址');
     await user.type(feishuInput, 'http://open.feishu.cn/open-apis/bot/v2/hook/abc');
     await user.click(screen.getByRole('button', { name: '保存飞书配置' }));
@@ -3951,7 +3951,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     expect(await screen.findByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
 
     // 1) Empty and whitespace-only submits on all channels must NOT call saveSecret or falsely report success
@@ -4062,7 +4062,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(screen.getByRole('tab', { name: '版本更新' }));
 
     expect(screen.getByText(/当前版本 v0\.5\.4/)).toBeInTheDocument();
@@ -4122,7 +4122,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const bridge = createMockBridge();
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     const header = screen.getByText('通知电话与免梯网络中枢').parentElement as HTMLElement;
     const tabBar = drawer.querySelector('.bn-line-tabs') as HTMLElement;
@@ -4237,9 +4237,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText('本机置顶弹窗')).not.toBeInTheDocument();
 
     // Network diagnostics must render actionable Chinese guidance instead of raw "region or firewall blocked: HTTP 451"
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
-    await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
+    await user.click(await screen.findByRole('button', { name: '立即测速' }));
     expect(await screen.findByText(/当前节点受地区或防火墙限制（HTTP 451）/)).toBeInTheDocument();
     expect(screen.queryByText(/region or firewall blocked/)).not.toBeInTheDocument();
 
@@ -4428,7 +4428,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(false);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
     const tabBar = drawer.querySelector('.bn-line-tabs') as HTMLElement;
 
@@ -4493,7 +4493,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
 
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
@@ -4506,11 +4506,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(latencyHeader.style.whiteSpace).toBe('nowrap');
 
     // 1) Start first probe -> clear loading banner & disabled busy button
-    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(drawer).getByRole('button', { name: '立即测速' }));
     const probingBtn = within(drawer).getByRole('button', { name: '测速中...' });
     expect(probingBtn).toBeDisabled();
     expect(probingBtn).toHaveAttribute('aria-busy', 'true');
-    expect(within(drawer).getByRole('status')).toHaveTextContent(/正在并发检测/);
+    expect(within(drawer).getByRole('status')).toHaveTextContent(/正在检测/);
 
     // Resolve with scrambled order (fapi -> info -> com)
     await act(async () => {
@@ -4522,7 +4522,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     const getRowUrls = () =>
-      Array.from(table.querySelectorAll('tbody tr')).map((tr) => tr.querySelector('td')?.textContent?.trim());
+      Array.from(table.querySelectorAll('tbody tr')).map(
+        (tr) => tr.querySelector('td > div')?.textContent?.trim() ?? tr.querySelector('td')?.textContent?.trim(),
+      );
 
     expect(getRowUrls()).toEqual([
       'https://www.binance.com',
@@ -4542,7 +4544,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(directFirstRadio.checked).toBe(false);
 
     // Re-probe with another scrambled latency order (info -> com -> fapi)
-    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(drawer).getByRole('button', { name: '立即测速' }));
     await act(async () => {
       resolveProbe2([
         { base_url: 'https://www.binance.info', latency_ms: 22, healthy: true, via_proxy: true, last_error: null },
@@ -4558,12 +4560,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 3) Start an in-flight probe #3, switch back to direct_first_auto (pending saveSettings #2),
     //    verify stale probe #3 unlocks button & ignores late stale response, and clicking 关闭 closes immediately!
-    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(drawer).getByRole('button', { name: '立即测速' }));
     expect(within(drawer).getByRole('button', { name: '测速中...' })).toBeDisabled();
 
     await user.click(directFirstRadio);
     expect(directFirstRadio.checked).toBe(true);
-    expect(within(drawer).getByRole('button', { name: '立即并发重测' })).not.toBeDisabled();
+    expect(within(drawer).getByRole('button', { name: '立即测速' })).not.toBeDisabled();
 
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     expect(screen.queryByRole('dialog', { name: '通知与网络配置抽屉' })).not.toBeInTheDocument();
@@ -4577,7 +4579,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     // Re-open drawer -> stale probe #3 must NOT have overwritten the table
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     expect(screen.queryByText('9999 ms')).not.toBeInTheDocument();
   }, 15000);
@@ -4865,7 +4867,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     render(<App bridge={bridge} />);
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
@@ -4876,14 +4878,14 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(customRadio);
     expect(customRadio.checked).toBe(true);
     expect(directRadio.checked).toBe(false);
-    const proxyInput = within(drawer).getByPlaceholderText('http://127.0.0.1:7890') as HTMLInputElement;
+    const proxyInput = within(drawer).getByPlaceholderText(/127\.0\.0\.1:7890/) as HTMLInputElement;
     const applyBtn = within(drawer).getByRole('button', { name: '应用' });
     expect(proxyInput.value).toBe('http://127.0.0.1:7890');
     expect(applyBtn).toBeInTheDocument();
     expect(saveSettings).not.toHaveBeenCalled();
 
     // 2) Clicking 立即并发重测 before clicking 应用 probes using previous active strategy (direct_first_auto), NOT 7890, and warns clearly
-    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(drawer).getByRole('button', { name: '立即测速' }));
     expect(saveSettings).not.toHaveBeenCalled();
     expect(probeEndpoints).toHaveBeenCalledTimes(1);
     expect(await within(drawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
@@ -4892,23 +4894,23 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // 3) Switching back to direct_first_auto radio hides draft input without mutating saved settings
     await user.click(directRadio);
     expect(directRadio.checked).toBe(true);
-    expect(within(drawer).queryByPlaceholderText('http://127.0.0.1:7890')).not.toBeInTheDocument();
+    expect(within(drawer).queryByPlaceholderText(/127\.0\.0\.1:7890/)).not.toBeInTheDocument();
     expect(saveSettings).not.toHaveBeenCalled();
 
     // 4) Re-select 固定自定义代理地址, close without applying, and reopen -> radio resets to active strategy
     await user.click(within(drawer).getByLabelText(/固定自定义代理地址/));
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const reopenedDrawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(
       (within(reopenedDrawer).getByLabelText(/免梯直连优先/) as HTMLInputElement).checked,
     ).toBe(true);
-    expect(within(reopenedDrawer).queryByPlaceholderText('http://127.0.0.1:7890')).not.toBeInTheDocument();
+    expect(within(reopenedDrawer).queryByPlaceholderText(/127\.0\.0\.1:7890/)).not.toBeInTheDocument();
 
     // 5) Select custom proxy, edit to 7897, click 应用 -> saves, auto-probes new proxy, and shows 已应用自定义代理 feedback
     await user.click(within(reopenedDrawer).getByLabelText(/固定自定义代理地址/));
-    const input2 = within(reopenedDrawer).getByPlaceholderText('http://127.0.0.1:7890') as HTMLInputElement;
+    const input2 = within(reopenedDrawer).getByPlaceholderText(/127\.0\.0\.1:7890/) as HTMLInputElement;
     await user.clear(input2);
     await user.type(input2, '  http://127.0.0.1:7897  ');
     await user.click(within(reopenedDrawer).getByRole('button', { name: '应用' }));
@@ -4930,7 +4932,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // 6) Editing an already-applied custom proxy URL without clicking 应用 also flags draft & keeps saved URL on probe
     await user.clear(input2);
     await user.type(input2, 'http://127.0.0.1:10808');
-    await user.click(within(reopenedDrawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(reopenedDrawer).getByRole('button', { name: '立即测速' }));
     expect(saveSettings).toHaveBeenCalledTimes(1);
     expect(probeEndpoints).toHaveBeenCalledTimes(3);
     expect(await within(reopenedDrawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
@@ -4962,12 +4964,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     render(<App bridge={bridge} />);
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
-    const input = within(drawer).getByPlaceholderText('http://127.0.0.1:7890');
+    const input = within(drawer).getByPlaceholderText(/127\.0\.0\.1:7890/);
 
     // Empty URL -> validation message, never calls saveSettings
     await user.clear(input);
@@ -5085,7 +5087,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     expect(await screen.findByTestId('startup-recovery-banner')).toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
@@ -5961,7 +5963,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/系统连接稳定 \(免梯直连 318ms\)/)).toBeInTheDocument();
 
     // Open drawer -> 免梯网络
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(within(drawer).getAllByText('免梯直连').length).toBe(2);
@@ -6026,7 +6028,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/系统连接稳定 \(免梯直连 351ms\)/)).toBeInTheDocument();
 
     // Reopen drawer -> table shows fresh 免梯直连 351 ms, never stale 代理连通
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const reopened = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(within(reopened).getAllByText('免梯直连').length).toBe(2);
@@ -6049,7 +6051,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
     expect(await screen.findByText(/系统连接稳定 \(免梯直连 410ms\)/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: /系统设置.*网络/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
 
@@ -6131,7 +6133,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 2) Single probe entry: duplicate 网络测速诊断 button in drawer header tabs is removed (#159)
     expect(within(drawer).queryByRole('button', { name: '网络测速诊断' })).not.toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: '立即并发重测' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '立即测速' })).toBeInTheDocument();
 
     // 3) Under system_proxy + HTTP 451 on fapi + healthy mirrors (#190):
     //    - Must NOT show contradictory "可在「免梯网络」开启系统/自定义代理"
@@ -6148,7 +6150,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       { base_url: 'https://www.binance.info', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' },
       { base_url: 'https://fapi.binance.com', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' },
     ]);
-    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await user.click(within(drawer).getByRole('button', { name: '立即测速' }));
     expect(await within(drawer).findByText(/全部节点不可达（0\/3 可用）/)).toBeInTheDocument();
     const switchDirectBtn = within(drawer).getByRole('button', { name: '切回免梯直连优先' });
     expect(within(drawer).getByRole('button', { name: '配置自定义代理' })).toBeInTheDocument();
@@ -6978,7 +6980,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText(/Infinity/)).not.toBeInTheDocument();
 
     // 2) Settings drawer clamps 1e20 cooldown to 86400 and rejects protocol-less custom proxy before IPC
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const cooldownInput = await screen.findByLabelText('同标的防轰炸冷却秒数');
     await user.clear(cooldownInput);
     await user.type(cooldownInput, '1e20');

@@ -992,8 +992,8 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
       saveSettings: vi.fn().mockResolvedValue(undefined),
     };
     const earlyApp = render(<App bridge={earlyBridge} />);
-    await user.click(await screen.findByRole('button', { name: '通知与语音电话配置' }));
-    const earlyTtsCheckbox = await screen.findByLabelText('自然语音 TTS 实时念单');
+    await user.click(await screen.findByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    const earlyTtsCheckbox = await screen.findByLabelText('声音与语音播报');
     expect(earlyTtsCheckbox).toBeDisabled();
     expect(earlyBridge.saveSettings).not.toHaveBeenCalled();
     await act(async () => {
@@ -1042,7 +1042,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
       />,
     );
 
-    const ttsCheckbox = screen.getByLabelText('自然语音 TTS 实时念单');
+    const ttsCheckbox = screen.getByLabelText('声音与语音播报');
     // Trigger two concurrent saves that both fail (tts_enabled=false, popup_enabled=true)
     await user.click(ttsCheckbox);
     await user.click(screen.getByLabelText('开启桌面信号弹窗（默认关闭，仅右下角单处弹出）'));
@@ -1071,7 +1071,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
     await act(async () => {
       deferredResolveFirst.resolve(undefined);
     });
-    await user.click(screen.getByLabelText('自然语音 TTS 实时念单'));
+    await user.click(screen.getByLabelText('声音与语音播报'));
     expect(saveMock).toHaveBeenLastCalledWith(
       expect.objectContaining({
         wechat_pushplus_enabled: true,

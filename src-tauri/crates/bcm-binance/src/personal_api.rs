@@ -39,16 +39,20 @@ impl PersonalAccountClient {
             ));
         }
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let query = format!("recvWindow=5000&timestamp={now_ms}");
-        let sig = sign_hmac_sha256_hex(secret, &query);
-        let path_and_query = format!("{path}?{query}&signature={sig}");
         let headers = [("X-MBX-APIKEY", key)];
         self.pool
-            .get_json_with_headers(&path_and_query, &headers)
+            .get_json_with_headers_builder(
+                || {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let query = format!("recvWindow=10000&timestamp={now_ms}");
+                    let sig = sign_hmac_sha256_hex(secret, &query);
+                    format!("{path}?{query}&signature={sig}")
+                },
+                &headers,
+            )
             .await
     }
 
@@ -202,7 +206,9 @@ impl PersonalAccountClient {
         let total_notional_usdt: f64 = positions.iter().map(|p| p.notional_usdt).sum();
         let effective_leverage = if total_notional_usdt <= 1e-8 {
             Some(0.0)
-        } else if margin_balance_usdt.is_finite() && margin_balance_usdt > 0.01 {
+        } else if margin_balance_usdt.is_finite()
+            && margin_balance_usdt > bcm_core::MIN_EFFECTIVE_MARGIN_USDT
+        {
             let lev = total_notional_usdt / margin_balance_usdt;
             lev.is_finite().then_some(lev)
         } else {
@@ -472,6 +478,88 @@ mod tests {
         let snap = client.fetch_personal_account("k", "s").await.expect("snap");
         assert!(
             (snap.effective_leverage.expect("0.80 USDT margin must compute 6.25x") - 6.25).abs() < 1e-6
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_478_get_signed_recomputes_timestamp_and_signature_across_failover() {
+        fn extract_param(req: &str, name: &str) -> Option<String> {
+            let line = req.lines().next()?;
+            let path = line.split_whitespace().nth(1)?;
+            let query = path.split_once('?')?.1;
+            query.split('&').find_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                (k == name).then(|| v.to_string())
+            })
+        }
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+        let slow_addr = slow_listener.local_addr().expect("slow addr");
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backup");
+        let backup_addr = backup_listener.local_addr().expect("backup addr");
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_slow = seen.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = slow_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let (Some(ts), Some(sig)) = (extract_param(&req, "timestamp"), extract_param(&req, "signature")) {
+                    seen_slow.lock().unwrap().push((ts, sig));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let body = r#"{"code":-1,"msg":"upstream gateway timeout"}"#;
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let seen_backup = seen.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = backup_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let (Some(ts), Some(sig)) = (extract_param(&req, "timestamp"), extract_param(&req, "signature")) {
+                    seen_backup.lock().unwrap().push((ts, sig));
+                }
+                let body = r#"{"totalWalletBalance":"100.0","totalMarginBalance":"100.0","availableBalance":"100.0","totalUnrealizedProfit":"0.0","positions":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{slow_addr}"), format!("http://{backup_addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let _ = client.get_signed("/fapi/v2/account", "k", "my_secret").await.expect("failover ok");
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "must hit primary then failover mirror");
+        let ts1: i64 = recorded[0].0.parse().expect("ts1");
+        let ts2: i64 = recorded[1].0.parse().expect("ts2");
+        assert!(
+            ts2 > ts1,
+            "mirror failover must regenerate a fresher timestamp (ts1={ts1}, ts2={ts2})"
+        );
+        assert_ne!(
+            recorded[0].1, recorded[1].1,
+            "mirror failover must recompute HMAC signature for the new timestamp"
         );
     }
 }

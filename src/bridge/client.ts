@@ -167,7 +167,7 @@ const rawDefaultBridge: BcmBridge = {
       binance_testnet_api_key_masked: '<empty>',
       binance_testnet_api_secret_masked: '<empty>',
       ai_filter_api_key_masked: '<empty>',
-      secret_storage_backend: 'Browser Preview',
+      secret_storage_backend: '浏览器预览模式',
     };
   },
 
@@ -179,6 +179,16 @@ const rawDefaultBridge: BcmBridge = {
     return {
       ok: true,
       message: `[浏览器预览模式] 已模拟触发 ${formatChannelLabelZh(kind)}`,
+    };
+  },
+
+  async testCoinGlassApiKey() {
+    if (isTauriRuntime()) {
+      return invoke<TestChannelResult>('test_coinglass_api_key');
+    }
+    return {
+      ok: true,
+      message: '[浏览器预览模式] CoinGlass 接口连通正常（模拟验证）',
     };
   },
 

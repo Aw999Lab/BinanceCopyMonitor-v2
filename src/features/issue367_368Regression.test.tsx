@@ -557,7 +557,7 @@ describe('Issues #367 & #368 regressions: responsive SVGs, IME/modifier guards, 
     });
     await screen.findByRole('alert');
 
-    const settingsBtn = screen.getByRole('button', { name: '通知与语音电话配置' });
+    const settingsBtn = screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' });
     await user.click(settingsBtn);
     const dialog = await screen.findByRole('dialog');
     const shell = container.querySelector('.bn-app-shell');

@@ -334,6 +334,7 @@ interface FuturesWorkspaceProps {
   storageProfileReady?: boolean;
   onlineResyncSeq?: number;
   cacheEpoch?: number;
+  personalApiEpoch?: number;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -2226,6 +2227,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   storageProfileReady = true,
   onlineResyncSeq = 0,
   cacheEpoch = 0,
+  personalApiEpoch = 0,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -5392,6 +5394,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, [scrollToBottomSeq]);
 
   useEffect(() => {
+    comparisonCacheRef.current = null;
+    compareReqSeq.current += 1;
+    setComparingPersonal(false);
+    setComparisonState(null);
+    setCompareErrorState(null);
+  }, [settings.personal_readonly_api_enabled, personalApiEpoch]);
+
+  useEffect(() => {
     if (
       bottomTab === 'personal_compare' &&
       settings.personal_readonly_api_enabled &&
@@ -5420,6 +5430,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, [
     bottomTab,
     settings.personal_readonly_api_enabled,
+    personalApiEpoch,
     targetComparePid,
     copyRatio,
     targetCompareTimeRange,

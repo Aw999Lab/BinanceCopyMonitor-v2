@@ -43,7 +43,7 @@ export async function run(page, ctx) {
   }
 
   // Open Network & Notification drawer -> Network tab -> run endpoint probe (NEVER touch Notify/Secrets/API)
-  await page.locator('button[aria-label="通知与语音电话配置"]').click();
+  await page.locator('button[aria-label="通知与语音电话配置"], button[aria-label*="通知"][aria-label*="网络"]').first().click();
   const drawer = page.locator('aside[aria-label="通知与网络配置抽屉"]');
   await drawer.waitFor({ state: 'visible', timeout: 5000 });
 
@@ -51,7 +51,7 @@ export async function run(page, ctx) {
   const netBtnRole = drawer.getByRole('button', { name: '免梯网络', exact: true });
   const netTab = typeof netTabRole.or === 'function' ? netTabRole.or(netBtnRole).first() : netBtnRole;
   await netTab.click();
-  await drawer.getByRole('button', { name: /立即并发重测|测速中/ }).click();
+  await drawer.getByRole('button', { name: /立即测速|立即并发重测|测速中/ }).click();
 
   await page.waitForFunction(
     () => {

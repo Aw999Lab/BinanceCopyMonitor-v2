@@ -30,11 +30,7 @@ fn parse_f64(v: Option<&Value>) -> f64 {
 }
 
 fn parse_i64(v: Option<&Value>) -> i64 {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    }
+    crate::futures_api::parse_i64_val(v).unwrap_or(0)
 }
 
 pub fn validate_symbol(raw: &str) -> Result<String, BinanceNetError> {
@@ -327,12 +323,7 @@ impl DerivativesClient {
             else {
                 continue;
             };
-            let hours = row
-                .get("fundingIntervalHours")
-                .and_then(|v| {
-                    v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                })
+            let hours = crate::futures_api::parse_u64_val(row.get("fundingIntervalHours"))
                 .and_then(|h| u32::try_from(h).ok())
                 .map(sanitize_funding_interval_hours)
                 .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
@@ -444,23 +435,23 @@ impl DerivativesClient {
         Ok(items)
     }
 
-    async fn try_fetch_coinglass_1h_liq_with_base(
+    async fn fetch_coinglass_1h_liq_map_with_base(
         &self,
         base_url: &str,
-        symbol: &str,
         api_key: &str,
         now_ms: i64,
-    ) -> Result<Option<(f64, f64)>, String> {
-        let base_coin = symbol
-            .strip_suffix("USDT")
-            .or_else(|| symbol.strip_suffix("USDC"))
-            .unwrap_or(symbol);
+        bypass_cache: bool,
+    ) -> Result<HashMap<String, (f64, f64)>, String> {
+        let trimmed_key = api_key.trim();
+        if trimmed_key.is_empty() {
+            return Err("请先配置 CoinGlass API Key".to_string());
+        }
 
-        {
+        if !bypass_cache {
             let guard = self.cg_cache.read().await;
             if let Some((cached_at, map)) = guard.as_ref() {
                 if now_ms.saturating_sub(*cached_at) <= 25_000 {
-                    return Ok(map.get(base_coin).copied());
+                    return Ok(map.clone());
                 }
             }
         }
@@ -468,7 +459,7 @@ impl DerivativesClient {
         let url = format!("{}/api/futures/liquidation/v2/coin-list", base_url.trim_end_matches('/'));
         let clients = self.cg_clients.as_ref().map_err(Clone::clone)?;
         let resp = clients
-            .send_request_with_fallback(&url, |c| c.get(&url).header("CG-API-KEY", api_key.trim()))
+            .send_request_with_fallback(&url, |c| c.get(&url).header("CG-API-KEY", trimmed_key))
             .await
             .map_err(|e| {
                 let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
@@ -507,12 +498,45 @@ impl DerivativesClient {
                 fresh_map.insert(coin.to_string(), (l1, s1));
             }
         }
-        let found = fresh_map.get(base_coin).copied();
         {
             let mut w = self.cg_cache.write().await;
-            *w = Some((now_ms, fresh_map));
+            *w = Some((now_ms, fresh_map.clone()));
         }
-        Ok(found)
+        Ok(fresh_map)
+    }
+
+    async fn try_fetch_coinglass_1h_liq_with_base(
+        &self,
+        base_url: &str,
+        symbol: &str,
+        api_key: &str,
+        now_ms: i64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        let base_coin = symbol
+            .strip_suffix("USDT")
+            .or_else(|| symbol.strip_suffix("USDC"))
+            .unwrap_or(symbol);
+        let map = self
+            .fetch_coinglass_1h_liq_map_with_base(base_url, api_key, now_ms, false)
+            .await?;
+        Ok(map.get(base_coin).copied())
+    }
+
+    /// Verifies live CoinGlass Open API Key connectivity (bypassing cache) and returns coin count.
+    pub async fn verify_coinglass_api_key(
+        &self,
+        api_key: &str,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        let map = self
+            .fetch_coinglass_1h_liq_map_with_base(
+                "https://open-api-v3.coinglass.com",
+                api_key,
+                now_ms,
+                true,
+            )
+            .await?;
+        Ok(map.len())
     }
 
     async fn try_fetch_coinglass_1h_liq(
@@ -1726,5 +1750,56 @@ mod tests {
         assert_eq!(res, Some((111.0, 222.0)));
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
         proxy_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_447_478_coinglass_verify_bypasses_cache_and_parse_i64_supports_sci() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(parse_i64(Some(&serde_json::json!(1_700_000_000_000.0_f64))), 1_700_000_000_000);
+        assert_eq!(parse_i64(Some(&serde_json::json!("1.7e12"))), 1_700_000_000_000);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.to_ascii_lowercase().contains("cg-api-key: good_cg_key") {
+                    ("200 OK", r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":10,"shortVolUsd1h":20},{"symbol":"ETH","longVolUsd1h":5,"shortVolUsd1h":6}]}"#)
+                } else {
+                    ("401 Unauthorized", r#"{"code":"401","msg":"invalid api key"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let map = client
+            .fetch_coinglass_1h_liq_map_with_base(&format!("http://{addr}"), "good_cg_key", 1000, true)
+            .await
+            .expect("good key");
+        assert_eq!(map.len(), 2);
+
+        // Bad key with bypass_cache=true must fail instead of returning cached good_cg_key map
+        let err = client
+            .fetch_coinglass_1h_liq_map_with_base(&format!("http://{addr}"), "bad_cg_key", 1001, true)
+            .await
+            .expect_err("bad key must bypass cache");
+        assert!(err.contains("401"));
+        srv.abort();
     }
 }

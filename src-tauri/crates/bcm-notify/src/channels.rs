@@ -307,10 +307,28 @@ pub async fn send_channel_payload(
 }
 
 fn extract_code_as_i64(val: &serde_json::Value) -> Option<i64> {
+    let finite_to_i64 = |f: f64| -> Option<i64> {
+        if !f.is_finite() {
+            return None;
+        }
+        let trunc = f.trunc();
+        (trunc >= (i64::MIN as f64) && trunc < (i64::MAX as f64)).then_some(trunc as i64)
+    };
     if let Some(n) = val.as_i64() {
         return Some(n);
     }
-    val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    if let Some(f) = val.as_f64() {
+        return finite_to_i64(f);
+    }
+    val.as_str().and_then(|s| {
+        let t = s.trim();
+        t.parse::<i64>()
+            .ok()
+            .or_else(|| t.parse::<f64>().ok().and_then(finite_to_i64))
+    })
 }
 
 async fn verify_provider_response(

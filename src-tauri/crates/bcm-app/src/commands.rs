@@ -4492,11 +4492,18 @@ pub async fn save_secret(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     let st = state.inner().clone();
+    let is_cg = key == "coinglass_api_key";
     sanitize_ui_result(
         tokio::task::spawn_blocking(move || st.save_secret_sync(&key, &value))
             .await
             .map_err(|e| format!("保存密钥任务异常: {e}"))?,
-    )
+    )?;
+    if is_cg {
+        state.derivatives_cache.write().await.clear();
+        let cg_cache = state.derivatives_http_pool.read().await.cg_cache().clone();
+        *cg_cache.write().await = None;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4517,6 +4524,48 @@ pub async fn test_channel(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<TestChannelResult, String> {
     sanitize_ui_result(state.run_test_channel(kind).await)
+}
+
+#[tauri::command]
+pub async fn test_coinglass_api_key(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<TestChannelResult, String> {
+    let storage = state.active_storage();
+    let cg_key = sanitize_ui_result(
+        tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let k = storage
+                .get_secret("coinglass_api_key")
+                .map_err(|_| {
+                    "已保存的 CoinGlass API Key 无法解密（可能更换设备或主密钥已重建），请重新保存"
+                        .to_string()
+                })?
+                .unwrap_or_default();
+            Ok(k.as_str().to_string())
+        })
+        .await
+        .map_err(|e| format!("读取 CoinGlass 密钥任务异常: {e}"))?,
+    )?;
+    if cg_key.trim().is_empty() {
+        return Ok(TestChannelResult {
+            ok: false,
+            message: "请先在上方保存 CoinGlass API Key".into(),
+        });
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let client = state.derivatives_client().await;
+    match client.verify_coinglass_api_key(&cg_key, now_ms).await {
+        Ok(count) => Ok(TestChannelResult {
+            ok: true,
+            message: format!("CoinGlass 接口连通正常，已获取 {count} 个币种的 1 小时全网爆仓数据"),
+        }),
+        Err(err) => Ok(TestChannelResult {
+            ok: false,
+            message: sanitize_error_for_ui(&format!("CoinGlass 连通失败：{err}")),
+        }),
+    }
 }
 
 #[tauri::command]

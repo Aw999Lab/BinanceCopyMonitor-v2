@@ -166,8 +166,8 @@ describe('Issue #396 frontend race, stale cache, and mutex isolation', () => {
     });
 
     // Open settings drawer and trigger an in-flight handleSaveSettings (e.g. toggle TTS)
-    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    const ttsCheckbox = await screen.findByLabelText('自然语音 TTS 实时念单', {}, { timeout: 4000 });
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    const ttsCheckbox = await screen.findByLabelText('声音与语音播报', {}, { timeout: 4000 });
     await user.click(ttsCheckbox);
     expect(saveSettings).toHaveBeenCalledTimes(1);
 

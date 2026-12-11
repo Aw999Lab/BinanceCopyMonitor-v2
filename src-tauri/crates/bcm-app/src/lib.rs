@@ -900,6 +900,7 @@ pub fn run() {
             commands::save_secret,
             commands::get_secret_status,
             commands::test_channel,
+            commands::test_coinglass_api_key,
             commands::probe_endpoints,
             commands::get_endpoint_health,
             commands::list_alerts,

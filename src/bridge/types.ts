@@ -233,6 +233,7 @@ export interface BcmBridge {
   saveSecret(key: SecretKey, value: string): Promise<void>;
   getSecretStatus(): Promise<SecretStatus>;
   testChannel(kind: ChannelKind): Promise<TestChannelResult>;
+  testCoinGlassApiKey?(): Promise<TestChannelResult>;
   probeEndpoints(): Promise<EndpointHealth[]>;
   getEndpointHealth(): Promise<EndpointHealth[]>;
   listAlerts(limit: number): Promise<StoredAlertRecord[]>;
