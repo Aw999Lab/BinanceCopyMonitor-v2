@@ -864,6 +864,7 @@ const rawDefaultBridge: BcmBridge = {
       'MeanReversion',
       'CompoundRollingExp',
       'EventDrivenAoying',
+      'LiquiditySweepStructure',
     ];
     return presets.map((p) => buildDemoBacktestReport(symbol, interval, p, limit));
   },

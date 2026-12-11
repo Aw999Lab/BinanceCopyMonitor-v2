@@ -16,6 +16,7 @@ pub enum StrategyPreset {
     MeanReversion,
     CompoundRollingExp,
     EventDrivenAoying,
+    LiquiditySweepStructure,
 }
 
 impl<'de> Deserialize<'de> for StrategyPreset {
@@ -28,6 +29,7 @@ impl<'de> Deserialize<'de> for StrategyPreset {
                 ("MeanReversion", Self::MeanReversion),
                 ("CompoundRollingExp", Self::CompoundRollingExp),
                 ("EventDrivenAoying", Self::EventDrivenAoying),
+                ("LiquiditySweepStructure", Self::LiquiditySweepStructure),
             ],
             Self::RegimeAdaptive,
             "StrategyPreset",
@@ -43,6 +45,7 @@ impl StrategyPreset {
             Self::MeanReversion => "均值回归反打 (高胜率)",
             Self::CompoundRollingExp => "小资金浮盈滚仓实验 (高风险)",
             Self::EventDrivenAoying => "事件驱动 · 熬鹰预期差 (情绪反打)",
+            Self::LiquiditySweepStructure => "裸K结构 · 流动性扫损 (窄止损高盈亏比)",
         }
     }
 
@@ -50,13 +53,14 @@ impl StrategyPreset {
         matches!(self, Self::CompoundRollingExp)
     }
 
-    pub fn all() -> [StrategyPreset; 5] {
+    pub fn all() -> [StrategyPreset; 6] {
         [
             StrategyPreset::RegimeAdaptive,
             StrategyPreset::TrendBreakout,
             StrategyPreset::MeanReversion,
             StrategyPreset::CompoundRollingExp,
             StrategyPreset::EventDrivenAoying,
+            StrategyPreset::LiquiditySweepStructure,
         ]
     }
 }

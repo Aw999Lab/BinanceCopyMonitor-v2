@@ -48,7 +48,7 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
 
     // Strategy count & core new features (#348)
     expect(readmeMd).not.toMatch(/(?:4|四)\s*套(?:确定性)?策略/);
-    expect(readmeMd).toContain('5 套');
+    expect(readmeMd).toContain('6 套');
     expect(readmeMd).toMatch(/链上\s*P\s*小将\s*·\s*枯坐抓金狗|链上金狗雷达/);
     expect(readmeMd).toMatch(/个人只读\s*API\s*仓位对照|个人仓位对照/);
     expect(readmeMd).toMatch(/端内签名(?:自动|在线)更新/);
@@ -107,7 +107,7 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
 
   it('keeps docs/subsystems/README.md, UI tokens spec, GitHub templates, and taste canvas synchronized', () => {
     expect(subsystemsReadmeMd).toContain('10 anomaly types');
-    expect(subsystemsReadmeMd).toContain('5 quant presets');
+    expect(subsystemsReadmeMd).toContain('6 quant presets');
     expect(subsystemsReadmeMd).toContain('6-tab');
     expect(subsystemsReadmeMd).toContain('MemeRadarTab');
 
@@ -125,10 +125,10 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
 
   it('provides consistent, rich browser-preview fixtures for AI 策略 backtest and paper portfolio', async () => {
     const reports = await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 240);
-    expect(reports).toHaveLength(5);
+    expect(reports).toHaveLength(6);
 
     const profitFactors = new Set(reports.map((r) => r.profit_factor));
-    expect(profitFactors.size).toBe(5);
+    expect(profitFactors.size).toBe(6);
 
     for (const rep of reports) {
       expect(rep.equity_curve.length).toBeGreaterThanOrEqual(10);

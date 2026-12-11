@@ -647,6 +647,184 @@ fn evaluate_signal_from_values(
 
             hold(regime, "等待事件预期差或极端情绪分位触发")
         }
+        StrategyPreset::LiquiditySweepStructure => {
+            // Pure Naked-K structure + liquidity sweep rejection + volume confirmation (zero MA dependency)
+            if end_idx < 21 {
+                return hold(MarketRegime::Warmup, "K 线结构预热不足 21 根");
+            }
+            let prev_window = &bars[end_idx - 20..end_idx];
+            let prev_high = prev_window
+                .iter()
+                .map(|b| b.high)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let prev_low = prev_window
+                .iter()
+                .map(|b| b.low)
+                .fold(f64::INFINITY, f64::min);
+            let avg_vol = prev_window.iter().map(|b| b.volume).sum::<f64>()
+                / (prev_window.len() as f64);
+
+            let recent8 = &bars[end_idx.saturating_sub(8)..end_idx];
+            let recent_high_8 = recent8
+                .iter()
+                .map(|b| b.high)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let recent_low_8 = recent8
+                .iter()
+                .map(|b| b.low)
+                .fold(f64::INFINITY, f64::min);
+
+            let range = (bar.high - bar.low).max(1e-9);
+            let body = (bar.close - bar.open).abs();
+            let lower_wick = bar.open.min(bar.close) - bar.low;
+            let upper_wick = bar.high - bar.open.max(bar.close);
+            let close_pos = (bar.close - bar.low) / range;
+            let vol_ok = avg_vol <= 0.0 || bar.volume >= avg_vol * 1.10;
+
+            if let Some(side) = open_side {
+                match side {
+                    PositionSideLabel::Long => {
+                        let struct_broken = bar.close < recent_low_8;
+                        let exhaustion = unrealized_r >= 1.5
+                            && bar.high >= prev_high * 0.998
+                            && upper_wick >= range * 0.45
+                            && bar.close < bar.open;
+                        if struct_broken || exhaustion {
+                            return StrategySignal {
+                                action: SignalAction::CloseAll,
+                                stop_price: None,
+                                take_profit_price: None,
+                                regime,
+                                reason: if struct_broken {
+                                    format!(
+                                        "跌破近8根结构低点 ({})，破坏多头结构离场",
+                                        bcm_core::format_smart_price(recent_low_8, None, None)
+                                    )
+                                } else {
+                                    format!("浮盈 {unrealized_r:.1}R 触及前高长上影受阻止盈")
+                                },
+                                sub_mode: Some(active_mode),
+                            };
+                        }
+                    }
+                    PositionSideLabel::Short => {
+                        let struct_broken = bar.close > recent_high_8;
+                        let exhaustion = unrealized_r >= 1.5
+                            && bar.low <= prev_low * 1.002
+                            && lower_wick >= range * 0.45
+                            && bar.close > bar.open;
+                        if struct_broken || exhaustion {
+                            return StrategySignal {
+                                action: SignalAction::CloseAll,
+                                stop_price: None,
+                                take_profit_price: None,
+                                regime,
+                                reason: if struct_broken {
+                                    format!(
+                                        "突破近8根结构高点 ({})，破坏空头结构离场",
+                                        bcm_core::format_smart_price(recent_high_8, None, None)
+                                    )
+                                } else {
+                                    format!("浮盈 {unrealized_r:.1}R 触及前低长下影止跌止盈")
+                                },
+                                sub_mode: Some(active_mode),
+                            };
+                        }
+                    }
+                }
+                return hold(regime, "结构未破坏，维持窄止损持有");
+            }
+
+            // Setup A: Liquidity sweep below prior swing low + rejection wick + reclaim above swing low
+            let sweep_low = bar.low <= prev_low * 1.0015
+                && bar.close > prev_low
+                && lower_wick >= range * 0.35
+                && lower_wick >= body * 0.9
+                && close_pos >= 0.50
+                && vol_ok;
+
+            if sweep_low {
+                let raw_stop = bar.low - 0.35 * atr;
+                let risk_dist = (bar.close - raw_stop).clamp(0.5 * atr, 2.2 * atr);
+                let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
+                let tp = (bar.close + 2.5 * risk_dist).max(prev_high);
+                return StrategySignal {
+                    action: SignalAction::OpenLong,
+                    stop_price: Some(stop),
+                    take_profit_price: Some(tp),
+                    regime,
+                    reason: format!(
+                        "扫破前低 ({}) 放量插针收回，窄止损博流动性反转多",
+                        bcm_core::format_smart_price(prev_low, None, None)
+                    ),
+                    sub_mode: Some(active_mode),
+                };
+            }
+
+            // Setup B: Liquidity sweep above prior swing high + rejection wick + reclaim below swing high
+            let sweep_high = bar.high >= prev_high * 0.9985
+                && bar.close < prev_high
+                && upper_wick >= range * 0.35
+                && upper_wick >= body * 0.9
+                && close_pos <= 0.50
+                && vol_ok;
+
+            if sweep_high {
+                let raw_stop = bar.high + 0.35 * atr;
+                let risk_dist = (raw_stop - bar.close).clamp(0.5 * atr, 2.2 * atr);
+                let stop = clamp_short_stop(bar.close, bar.close + risk_dist);
+                let tp = clamp_short_take_profit(
+                    bar.close,
+                    (bar.close - 2.5 * risk_dist).min(prev_low),
+                );
+                return StrategySignal {
+                    action: SignalAction::OpenShort,
+                    stop_price: Some(stop),
+                    take_profit_price: Some(tp),
+                    regime,
+                    reason: format!(
+                        "扫破前高 ({}) 放量上影回落，窄止损博拥挤反抽空",
+                        bcm_core::format_smart_price(prev_high, None, None)
+                    ),
+                    sub_mode: Some(active_mode),
+                };
+            }
+
+            // Setup C: Volume breakout retest hold above prior 20-bar high
+            if end_idx >= 22 {
+                let prior20_before_prev = &bars[end_idx - 21..end_idx - 1];
+                let prior_break_level = prior20_before_prev
+                    .iter()
+                    .map(|b| b.high)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let prev_vol_ok = avg_vol <= 0.0 || prev_bar.volume >= avg_vol * 1.20;
+                let breakout_retest = prev_bar.close > prior_break_level
+                    && prev_vol_ok
+                    && bar.low <= prior_break_level * 1.008
+                    && bar.close >= prior_break_level * 0.996
+                    && bar.close > bar.open
+                    && close_pos >= 0.55;
+                if breakout_retest {
+                    let raw_stop = bar.low.min(prior_break_level) - 0.4 * atr;
+                    let risk_dist = (bar.close - raw_stop).clamp(0.5 * atr, 2.2 * atr);
+                    let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
+                    let tp = bar.close + 2.5 * risk_dist;
+                    return StrategySignal {
+                        action: SignalAction::OpenLong,
+                        stop_price: Some(stop),
+                        take_profit_price: Some(tp),
+                        regime,
+                        reason: format!(
+                            "放量突破前高 ({}) 后回踩承接企稳，顺势多",
+                            bcm_core::format_smart_price(prior_break_level, None, None)
+                        ),
+                        sub_mode: Some(active_mode),
+                    };
+                }
+            }
+
+            hold(regime, "未触发前高/前低流动性扫损或突破回踩，空仓等待")
+        }
     }
 }
 
@@ -1170,5 +1348,74 @@ mod tests {
         );
         assert_eq!(hold_at.action, SignalAction::Hold, "got {hold_at:?}");
         assert_eq!(hold_ind.action, SignalAction::Hold, "got {hold_ind:?}");
+    }
+
+    #[test]
+    fn test_liquidity_sweep_structure_emits_long_short_and_struct_exit() {
+        // 1. Setup A: Sweep below 20-bar low (98.0) and reclaim above with long lower wick & volume
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 60_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low_bar = make_bar(60 * 60_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low_bar.volume = 180.0;
+        bars.push(sweep_low_bar);
+
+        let sig_long = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_long.action, SignalAction::OpenLong);
+        let stop = sig_long.stop_price.expect("long stop");
+        let tp = sig_long.take_profit_price.expect("long tp");
+        assert!(stop < 99.3 && tp > 99.3);
+        assert!((tp - 99.3) / (99.3 - stop) >= 2.4);
+
+        // 2. Setup B: Sweep above 20-bar high and close back below with long upper wick
+        let mut bars_short = Vec::new();
+        for i in 0..60 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 60_000, base, 101.5, base - 1.0, base - 0.1);
+            b.volume = 100.0;
+            bars_short.push(b);
+        }
+        let mut sweep_high_bar = make_bar(60 * 60_000, 101.2, 103.0, 100.6, 100.9);
+        sweep_high_bar.volume = 180.0;
+        bars_short.push(sweep_high_bar);
+
+        let sig_short = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars_short,
+            bars_short.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig_short.action, SignalAction::OpenShort);
+        let s_stop = sig_short.stop_price.expect("short stop");
+        let s_tp = sig_short.take_profit_price.expect("short tp");
+        assert!(s_stop > 100.9 && s_tp < 100.9);
+        assert!((100.9 - s_tp) / (s_stop - 100.9) >= 2.4);
+
+        // 3. Structural exit for existing Long when closing below 8-bar low
+        let mut break_bar = make_bar(61 * 60_000, 99.0, 99.1, 96.0, 96.5);
+        break_bar.volume = 150.0;
+        bars.push(break_bar);
+        let sig_exit = evaluate_signal_at(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            Some(PositionSideLabel::Long),
+            0.2,
+            0,
+        );
+        assert_eq!(sig_exit.action, SignalAction::CloseAll);
     }
 }

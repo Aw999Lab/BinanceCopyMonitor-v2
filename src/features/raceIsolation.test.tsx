@@ -1779,7 +1779,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     expect((riskInput as HTMLInputElement).value).toBe('2.5');
 
     // 3. Backtest cache preservation across unmount
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     cacheSpy.mockClear();
     unmount();
 
@@ -1825,7 +1825,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     render(<App bridge={appBridge} />);
     const nav = screen.getByRole('navigation', { name: '主导航' });
     await user.click(within(nav).getByRole('button', { name: 'AI 策略' }));
-    await user.click(await screen.findByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(await screen.findByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
 
     // Unmount AutoStrategyView by switching away, then remount before BTC backtest resolves
     await user.click(within(nav).getByRole('button', { name: '学院' }));
@@ -1835,7 +1835,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     const symInput = await screen.findByDisplayValue('BTCUSDT');
     await user.clear(symInput);
     await user.type(symInput, 'ETHUSDT');
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
 
     await act(async () => {
       ethDeferred.resolve(ethReports);

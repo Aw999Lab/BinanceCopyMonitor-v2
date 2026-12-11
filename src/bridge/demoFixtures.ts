@@ -1358,6 +1358,24 @@ const PRESET_FIXTURES: Record<StrategyPreset, PresetFixtureSpec> = {
       { side: 'Long', reason: 'FOMO减仓追踪止盈', pnlUsdt: 34.5, pnlPct: 3.1 },
     ],
   },
+  LiquiditySweepStructure: {
+    label: '裸K结构 · 流动性扫损 (窄止损高盈亏比)',
+    retPct: 21.6,
+    maxDdPct: 3.1,
+    winRatePct: 54.5,
+    profitFactor: 2.68,
+    sharpe: 2.48,
+    totalTrades: 11,
+    liquidations: 0,
+    equities: [1000, 991, 1029, 1020, 1068, 1059, 1105, 1142, 1131, 1178, 1169, 1216.0],
+    samplePnls: [
+      { side: 'Long', reason: '扫低插针收回2.5R止盈', pnlUsdt: 64.0, pnlPct: 5.8 },
+      { side: 'Short', reason: '扫高上影回落顺势空', pnlUsdt: 51.5, pnlPct: 4.7 },
+      { side: 'Long', reason: '破8根结构低点窄止损', pnlUsdt: -16.2, pnlPct: -1.5 },
+      { side: 'Long', reason: '放量突破回踩承接', pnlUsdt: 58.4, pnlPct: 5.2 },
+      { side: 'Short', reason: '结构破坏窄止损', pnlUsdt: -14.5, pnlPct: -1.3 },
+    ],
+  },
 };
 
 const INTERVAL_MS_MAP: Record<string, number> = {

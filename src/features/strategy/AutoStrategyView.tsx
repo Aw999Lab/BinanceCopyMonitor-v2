@@ -106,6 +106,11 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
     name: '事件驱动 · 熬鹰预期差',
     desc: '融合重大催化预期发酵顺势埋伏 + 恐慌抛售 / 盲目追高（FOMO）极端情绪接针反打 + >20% 逻辑破坏硬止损与宏观事件暂停',
   },
+  {
+    id: 'LiquiditySweepStructure',
+    name: '裸K结构 · 流动性扫损 (窄止损高盈亏比)',
+    desc: '零均线依赖：专打前高/前低放量插针扫损收回与突破回踩承接，窄止损放结构位外、目标 ≥2.5R，破结构即离场',
+  },
 ];
 
 const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'];
@@ -646,7 +651,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
           : '';
         setStatusMessage(
-          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 5 套策略真实回测对比${levText}`,
+          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}`,
         );
       } else if (onBacktestPatchRef.current) {
         onBacktestPatchRef.current(ticket, backtestPatch);
@@ -1238,7 +1243,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             默认 1,000 U 本地虚拟盘 · 免 API · 零真金风险
           </span>
           <span style={{ color: 'var(--color-SecondaryText)' }}>
-            新手 3 步试用：① 点「对比 5 套策略」跑实盘回测 → ② 下方确认策略与硬风控参数 → ③ 点「开启自动托管」纯虚拟资金运行
+            新手 3 步试用：① 点「对比 6 套策略」跑实盘回测 → ② 下方确认策略与硬风控参数 → ③ 点「开启自动托管」纯虚拟资金运行
           </span>
         </div>
       </div>
@@ -1388,7 +1393,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               onClick={() => void handleCompareBacktest()}
               style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
             >
-              {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 5 套策略'}
+              {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 6 套策略'}
             </button>
           </div>
         </div>
@@ -1580,7 +1585,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           </>
         ) : (
           <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
-            点击「拉取币安实盘 K 线并对比 5 套策略」按钮，实时拉取币安合约 K 线并对比 5 套策略的真实收益率、最大回撤与胜率。
+            点击「拉取币安实盘 K 线并对比 6 套策略」按钮，实时拉取币安合约 K 线并对比 6 套策略的真实收益率、最大回撤与胜率。
           </div>
         )}
       </section>
