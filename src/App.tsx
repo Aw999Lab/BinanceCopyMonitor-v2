@@ -479,6 +479,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [squareResetSeq, setSquareResetSeq] = useState(0);
   const prevSectionRef = useRef<NavSection>(section);
   const squareCacheBootstrappedRef = useRef(false);
+  const coldTabHydratedRef = useRef<{ square: boolean; copy: boolean }>({
+    square: false,
+    copy: false,
+  });
+  const coldSquareLoadingRef = useRef(false);
+  const coldSquareCacheLoadingRef = useRef(false);
+  const coreLoadWarningsRef = useRef<string[]>([]);
+  const coldLoadWarningsRef = useRef<string[]>([]);
+  const dbReconnectWarningsRef = useRef<string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -644,24 +653,163 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     return () => mql.removeEventListener?.('change', onChange);
   }, []);
 
+  const applyPartialLoadWarnings = useCallback(
+    (source: 'core' | 'cold' | 'dbReconnect', labels: string[]) => {
+      if (source === 'core') {
+        coreLoadWarningsRef.current = labels;
+      } else if (source === 'cold') {
+        coldLoadWarningsRef.current = labels;
+      } else {
+        dbReconnectWarningsRef.current = labels;
+      }
+      const next = Array.from(
+        new Set([
+          ...coreLoadWarningsRef.current,
+          ...coldLoadWarningsRef.current,
+          ...dbReconnectWarningsRef.current,
+        ]),
+      );
+      setPartialLoadWarnings((prev) =>
+        prev.length === next.length && prev.every((v, idx) => v === next[idx]) ? prev : next,
+      );
+    },
+    [],
+  );
+
+  const loadColdTabPersistedLists = useCallback(
+    (options?: {
+      preferDiskAuthority?: boolean;
+      target?: 'all' | 'square' | 'copy';
+      force?: boolean;
+      markEmptySquareChecked?: boolean;
+    }) => {
+      const target = options?.target ?? 'all';
+      const force = Boolean(options?.force);
+      const wantSquare = target === 'all' || target === 'square';
+      const wantCopy = target === 'all' || target === 'copy';
+
+      const fetchSquare =
+        wantSquare && (force || !coldTabHydratedRef.current.square) && !coldSquareLoadingRef.current;
+      const fetchSquareCache =
+        wantSquare &&
+        (force ||
+          (!squareCacheBootstrappedRef.current &&
+            cachedSquarePostsRef.current.length === 0 &&
+            !coldSquareCacheLoadingRef.current));
+      const fetchCopy = wantCopy && (force || !coldTabHydratedRef.current.copy);
+
+      if (!fetchSquare && !fetchSquareCache && !fetchCopy) {
+        return Promise.resolve();
+      }
+
+      const startupCreatorsSeq = fetchSquare ? ++watchedSquareCreatorsSeqRef.current : 0;
+      const startupBookmarksSeq = fetchSquare ? ++squareBookmarksSeqRef.current : 0;
+      if (fetchSquare) {
+        coldSquareLoadingRef.current = true;
+        coldTabHydratedRef.current.square = true;
+      }
+      if (fetchSquareCache) {
+        coldSquareCacheLoadingRef.current = true;
+      }
+      if (fetchCopy) {
+        coldTabHydratedRef.current.copy = true;
+      }
+
+      const creatorsP = fetchSquare
+        ? bridge.listWatchedSquareCreators()
+        : Promise.resolve<WatchedSquareCreatorRecord[] | null>(null);
+      const bookmarksP = fetchSquare
+        ? bridge.listSquareBookmarks()
+        : Promise.resolve<SquarePost[] | null>(null);
+      const sqCachedP = fetchSquareCache
+        ? bridge.listCachedSquarePosts(60)
+        : Promise.resolve<SquarePost[] | null>(null);
+      const lobbyP = fetchCopy
+        ? bridge.getCachedCopyLobby()
+        : Promise.resolve<LobbyPage | null | undefined>(undefined);
+
+      return Promise.allSettled([creatorsP, bookmarksP, sqCachedP, lobbyP]).then(
+        ([sqCreatorsRes, sqBookmarksRes, sqCachedRes, cachedLobbyRes]) => {
+          if (fetchSquare) {
+            coldSquareLoadingRef.current = false;
+          }
+          if (fetchSquareCache) {
+            coldSquareCacheLoadingRef.current = false;
+          }
+          if (!isMountedRef.current) return;
+          const nextColdWarnings: string[] = [];
+
+          if (fetchSquare) {
+            if (
+              sqCreatorsRes.status === 'fulfilled' &&
+              sqCreatorsRes.value !== null &&
+              startupCreatorsSeq === watchedSquareCreatorsSeqRef.current
+            ) {
+              setWatchedSquareCreators(sqCreatorsRes.value);
+            } else if (sqCreatorsRes.status === 'rejected') {
+              nextColdWarnings.push('广场关注博主');
+            }
+            if (
+              sqBookmarksRes.status === 'fulfilled' &&
+              sqBookmarksRes.value !== null &&
+              startupBookmarksSeq === squareBookmarksSeqRef.current
+            ) {
+              setSquareBookmarks(sqBookmarksRes.value);
+            } else if (sqBookmarksRes.status === 'rejected') {
+              nextColdWarnings.push('广场帖子收藏');
+            }
+          }
+
+          if (fetchSquareCache) {
+            if (sqCachedRes.status === 'fulfilled' && sqCachedRes.value !== null) {
+              if (sqCachedRes.value.length > 0 || options?.markEmptySquareChecked) {
+                squareCacheBootstrappedRef.current = true;
+              }
+              if (sqCachedRes.value.length > 0) {
+                setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value!, 60));
+              }
+            } else if (sqCachedRes.status === 'rejected') {
+              nextColdWarnings.push('广场缓存动态');
+            }
+          }
+
+          if (fetchCopy) {
+            if (cachedLobbyRes.status === 'fulfilled') {
+              const warmPage = cachedLobbyRes.value;
+              if (warmPage) {
+                setCachedCopyLobbyEntry((prev) =>
+                  options?.preferDiskAuthority
+                    ? { page: warmPage, updatedAtMs: 0 }
+                    : (prev ?? { page: warmPage, updatedAtMs: 0 }),
+                );
+              }
+            } else if (cachedLobbyRes.status === 'rejected') {
+              nextColdWarnings.push('带单大厅缓存');
+            }
+          }
+
+          // Preserve warnings for cold sub-groups that did not run in this invocation.
+          const kept = coldLoadWarningsRef.current.filter((w) => {
+            if (!fetchSquare && (w === '广场关注博主' || w === '广场帖子收藏')) return true;
+            if (!fetchSquareCache && w === '广场缓存动态') return true;
+            if (!fetchCopy && w === '带单大厅缓存') return true;
+            return false;
+          });
+          applyPartialLoadWarnings('cold', [...kept, ...nextColdWarnings]);
+        },
+      );
+    },
+    [applyPartialLoadWarnings, bridge],
+  );
+
   useEffect(() => {
-    if (section !== 'square') return;
-    if (squareCacheBootstrappedRef.current || cachedSquarePostsRef.current.length > 0) return;
-    let active = true;
-    void bridge
-      .listCachedSquarePosts(60)
-      .then((rows) => {
-        squareCacheBootstrappedRef.current = true;
-        if (!active || rows.length === 0) return;
-        setCachedSquarePosts((prev) => mergeSquarePosts(rows, prev, 60));
-      })
-      .catch((err) => {
-        console.warn('[bcm] listCachedSquarePosts failed:', err);
-      });
-    return () => {
-      active = false;
-    };
-  }, [bridge, section]);
+    if (section === 'square') {
+      void loadColdTabPersistedLists({ target: 'square', markEmptySquareChecked: true });
+    } else if (section === 'copy') {
+      // CopyTradingView lazily calls getCachedCopyLobby() on mount when cachedLobby is null.
+      coldTabHydratedRef.current.copy = true;
+    }
+  }, [loadColdTabPersistedLists, section]);
 
   const loadSettingsFromBridge = useCallback(
     (options?: { forceDiskRefresh?: boolean }) => {
@@ -779,16 +927,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, [bridge]);
 
   const loadStartupPersistedLists = useCallback(
-    (onNeedsEndpointPoll?: () => void, options?: { preferDiskAuthority?: boolean }) => {
+    (
+      onNeedsEndpointPoll?: () => void,
+      options?: { preferDiskAuthority?: boolean; includeCold?: boolean },
+    ) => {
       const startupAlertsSeq = ++alertsSeqRef.current;
       const startupPriceRulesSeq = ++priceRulesSeqRef.current;
       const startupWatchedSeq = ++watchedTradersSeqRef.current;
       const startupAnomalyCfgSeq = ++anomalyConfigSeqRef.current;
-      const startupCreatorsSeq = ++watchedSquareCreatorsSeqRef.current;
-      const startupBookmarksSeq = ++squareBookmarksSeqRef.current;
       const startupEndpointSeq = ++endpointHealthSeqRef.current;
 
-      return Promise.allSettled([
+      const corePromise = Promise.allSettled([
         bridge.getInitialTicks(),
         bridge.listAlerts(10),
         bridge.getEndpointHealth(),
@@ -797,10 +946,6 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         bridge.listElfAnomalies(120),
         bridge.listPriceAlertRules(),
         bridge.getAnomalyRuleConfig(),
-        bridge.listWatchedSquareCreators(),
-        bridge.listSquareBookmarks(),
-        bridge.listCachedSquarePosts(60),
-        bridge.getCachedCopyLobby(),
       ]).then(
         ([
           initialRes,
@@ -811,10 +956,6 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           elfsRes,
           pRulesRes,
           aCfgRes,
-          sqCreatorsRes,
-          sqBookmarksRes,
-          sqCachedRes,
-          cachedLobbyRes,
         ]) => {
           if (!isMountedRef.current) return;
           const failedLabels: string[] = [];
@@ -882,39 +1023,23 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           } else if (aCfgRes.status === 'rejected') {
             failedLabels.push('异动阈值配置');
           }
-          if (sqCreatorsRes.status === 'fulfilled' && startupCreatorsSeq === watchedSquareCreatorsSeqRef.current) {
-            setWatchedSquareCreators(sqCreatorsRes.value);
-          } else if (sqCreatorsRes.status === 'rejected') {
-            failedLabels.push('广场关注博主');
-          }
-          if (sqBookmarksRes.status === 'fulfilled' && startupBookmarksSeq === squareBookmarksSeqRef.current) {
-            setSquareBookmarks(sqBookmarksRes.value);
-          } else if (sqBookmarksRes.status === 'rejected') {
-            failedLabels.push('广场帖子收藏');
-          }
-          if (sqCachedRes.status === 'fulfilled') {
-            if (sqCachedRes.value.length > 0) {
-              squareCacheBootstrappedRef.current = true;
-            }
-            setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
-          } else if (sqCachedRes.status === 'rejected') {
-            failedLabels.push('广场缓存动态');
-          }
-          if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
-            const warmPage = cachedLobbyRes.value;
-            setCachedCopyLobbyEntry((prev) =>
-              options?.preferDiskAuthority
-                ? { page: warmPage, updatedAtMs: 0 }
-                : (prev ?? { page: warmPage, updatedAtMs: 0 }),
-            );
-          } else if (cachedLobbyRes.status === 'rejected') {
-            failedLabels.push('带单大厅缓存');
-          }
-          setPartialLoadWarnings(failedLabels);
+          applyPartialLoadWarnings('core', failedLabels);
         },
       );
+
+      if (options?.includeCold) {
+        return Promise.all([
+          corePromise,
+          loadColdTabPersistedLists({
+            preferDiskAuthority: options.preferDiskAuthority,
+            target: 'all',
+            force: true,
+          }),
+        ]).then(() => undefined);
+      }
+      return corePromise;
     },
-    [bridge, tickerStore],
+    [applyPartialLoadWarnings, bridge, loadColdTabPersistedLists, tickerStore],
   );
 
   const handleRetryOpenDb = useCallback(async () => {
@@ -928,10 +1053,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       setRuntimeProfile(nextProf);
       setRuntimeProfileLoaded(true);
       setDismissedStartupBanner(false);
-      setPartialLoadWarnings((prev) => prev.filter((w) => !w.startsWith('磁盘数据库重连')));
+      applyPartialLoadWarnings('dbReconnect', []);
       const diskAuthority = !nextProf.db_degraded;
       await loadSettingsFromBridge({ forceDiskRefresh: diskAuthority });
-      await loadStartupPersistedLists(undefined, { preferDiskAuthority: diskAuthority });
+      await loadStartupPersistedLists(undefined, {
+        preferDiskAuthority: diskAuthority,
+        includeCold: true,
+      });
       if (diskAuthority) {
         strategyCacheRef.current = {
           ...strategyCacheRef.current,
@@ -959,16 +1087,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     } catch (err) {
       if (!isMountedRef.current) return;
       const errLabel = `磁盘数据库重连(${formatUserErrorZh(err)})`;
-      setPartialLoadWarnings((prev) => [
-        ...prev.filter((w) => !w.startsWith('磁盘数据库重连')),
-        errLabel,
-      ]);
+      applyPartialLoadWarnings('dbReconnect', [errLabel]);
     } finally {
       if (isMountedRef.current) {
         setRetryingDb(false);
       }
     }
-  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, retryingDb]);
+  }, [applyPartialLoadWarnings, bridge, loadSettingsFromBridge, loadStartupPersistedLists, retryingDb]);
 
   useEffect(() => installAudioUnlockListeners(), []);
 
@@ -990,6 +1115,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenAndroidNotifStatus: (() => void) | undefined;
     let endpointRefreshTimer: number | undefined;
     let endpointPeriodicTimer: number | undefined;
+    let cancelColdIdle: (() => void) | undefined;
     setWsSubscribeFailures([]);
     const recordListenFailure = (label: string, err: unknown) => {
       console.warn(`[bcm] ${label} subscribe failed:`, err);
@@ -1020,6 +1146,25 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           });
       }, 3500);
     });
+
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(
+        () => {
+          if (mounted) {
+            void loadColdTabPersistedLists({ target: 'all' });
+          }
+        },
+        { timeout: 250 },
+      );
+      cancelColdIdle = () => window.cancelIdleCallback?.(idleId);
+    } else if (typeof window !== 'undefined') {
+      const coldTimerId = window.setTimeout(() => {
+        if (mounted) {
+          void loadColdTabPersistedLists({ target: 'all' });
+        }
+      }, 25);
+      cancelColdIdle = () => window.clearTimeout(coldTimerId);
+    }
 
     // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
     const initialBtcDerivEpoch = btcDerivEpochRef.current;
@@ -1527,6 +1672,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       if (endpointPeriodicTimer !== undefined) {
         window.clearInterval(endpointPeriodicTimer);
       }
+      cancelColdIdle?.();
       unlistenTicks?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
@@ -1541,7 +1687,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlistenMobileStatus?.();
       unlistenAndroidNotifStatus?.();
     };
-  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
+  }, [bridge, loadColdTabPersistedLists, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -1557,7 +1703,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       }
       if (forceImmediate) {
         invalidateCoalescedBridge(bridge);
-        void loadStartupPersistedLists();
+        void loadStartupPersistedLists(undefined, { includeCold: true });
         const resyncBtcEpoch = btcDerivEpochRef.current;
         void bridge
           .getDerivativesOverview('BTCUSDT', '5m', true)
@@ -2508,7 +2654,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void loadStartupPersistedLists()}
+                onClick={() => void loadStartupPersistedLists(undefined, { includeCold: true })}
               >
                 重试读取
               </button>
