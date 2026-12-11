@@ -852,4 +852,41 @@ describe('Binance design-system layout tokens', () => {
     const mobileCss = css.slice(mobileIdx);
     expect(mobileCss).toMatch(/\.bn-signal-toast\s*\{[^}]*max-height:\s*calc\(100dvh\s*-\s*84px\s*-\s*env\(safe-area-inset-bottom\)\)/s);
   });
+
+  it('places .copy-sizer-col in row 1 col 2 on 768px-1180px grids, resets it on mobile, and keeps .bn-nav-item nowrap (#534)', () => {
+    const navBtn = document.createElement('button');
+    navBtn.className = 'bn-nav-item';
+    navBtn.textContent = '数据与异动';
+    document.body.append(navBtn);
+
+    try {
+      const navStyle = getComputedStyle(navBtn);
+      expect(navStyle.whiteSpace).toBe('nowrap');
+      expect(navStyle.flexShrink).toBe('0');
+    } finally {
+      navBtn.remove();
+    }
+
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const desktopCss = css.slice(0, mobileIdx);
+    const mobileCss = css.slice(mobileIdx);
+
+    expect(desktopCss).toMatch(
+      /@media\s*\(max-width:\s*1180px\)\s*\{[\s\S]*?\.copy-sizer-col\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1;[^}]*align-self:\s*start;/s,
+    );
+    expect(desktopCss).toMatch(
+      /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.bn-h-left\s*\{[^}]*gap:\s*12px;/s,
+    );
+    expect(desktopCss).toMatch(
+      /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.bn-nav\s*\{[^}]*gap:\s*10px;/s,
+    );
+    expect(mobileCss).toMatch(
+      /\.copy-sizer-col\s*\{[^}]*grid-column:\s*auto;[^}]*grid-row:\s*auto;/s,
+    );
+  });
 });

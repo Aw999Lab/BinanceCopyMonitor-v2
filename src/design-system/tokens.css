@@ -100,6 +100,8 @@ body[data-section]:not([data-section='futures']) {
   align-items: center;
   gap: 4px;
   position: relative;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bn-nav-item:hover,
@@ -1030,6 +1032,11 @@ html.bn-drawer-open body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 4px;
   }
+  .copy-sizer-col {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: start;
+  }
 }
 
 @media (max-width: 1280px) {
@@ -1042,6 +1049,47 @@ html.bn-drawer-open body {
 }
 
 @media (max-width: 960px) {
+  .bn-header {
+    padding: 0 12px;
+  }
+  .bn-h-left {
+    gap: 12px;
+    min-width: 0;
+  }
+  .bn-futures-logo {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .bn-logo-top {
+    font-size: 10px;
+  }
+  .bn-logo-bot {
+    font-size: 14px;
+  }
+  .bn-nav {
+    gap: 10px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .bn-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .bn-nav-item {
+    font-size: 13px;
+  }
+  .bn-h-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .bn-h-right .bn-tiny-btn,
+  .bn-h-right .bn-update-btn {
+    padding: 0 8px;
+  }
+  .bn-h-right .util-icon {
+    width: 32px;
+    height: 32px;
+  }
   .sym-header {
     padding: 8px 12px;
     flex-wrap: wrap;
@@ -1096,6 +1144,7 @@ html.bn-drawer-open body {
   .bn-h-right {
     gap: 4px;
     min-width: 0;
+    flex-shrink: 1;
   }
   .bn-h-right .bn-tiny-btn,
   .bn-h-right .bn-update-btn {
@@ -1142,6 +1191,10 @@ html.bn-drawer-open body {
   }
   .mid-ob-col {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .copy-sizer-col {
+    grid-column: auto;
+    grid-row: auto;
   }
   .bn-signal-toast {
     bottom: calc(68px + env(safe-area-inset-bottom)) !important;

@@ -683,5 +683,8 @@ describe('Issues #367 & #368 regressions: responsive SVGs, IME/modifier guards, 
     // Benchmark trader holds 100 BTCUSD_PERP contracts ($10,000 face) on $10,000 margin => 本币等效杠杆 1.00x (NOT 800.00x!)
     expect(screen.getByText('1.00x')).toBeInTheDocument();
     expect(screen.getByText(/^\d+\s+张$/)).toBeInTheDocument();
+    const sizerCol = document.querySelector('.futures-workspace > .copy-sizer-col');
+    expect(sizerCol).toBeInTheDocument();
+    expect(sizerCol).toHaveTextContent('BTCUSD_PERP 等比跟单仓位计算器');
   });
 });

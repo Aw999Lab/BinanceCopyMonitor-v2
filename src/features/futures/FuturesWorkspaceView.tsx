@@ -1474,7 +1474,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
   return (
     <div
-      className="f-panel"
+      className="f-panel copy-sizer-col"
       style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}
     >
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
