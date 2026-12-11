@@ -107,6 +107,9 @@ describe('Correct-by-Construction UI Invariants', () => {
   });
 
   it('enforces offline Inter/Segoe UI font fallback, right-aligned .num-col, and taste/binance radius & motion parity (#295)', () => {
+    expect(baseTokensCss).toMatch(
+      /@font-face\s*\{[^}]*font-family:\s*['"]Inter['"][^}]*url\(['"]\.\/fonts\/Inter-Variable\.woff2['"]\)/s,
+    );
     expect(combinedTokensCss).toMatch(
       /font-family:\s*BinanceNova,\s*['"]?Inter['"]?,[\s\S]*?['"]Segoe UI['"],\s*['"]Microsoft YaHei UI['"]/,
     );

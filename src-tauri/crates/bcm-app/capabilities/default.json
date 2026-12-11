@@ -1,14 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
   "identifier": "default",
-  "description": "Default capabilities for the main terminal window",
+  "description": "Default cross-platform capabilities for the main terminal window",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:event:default",
-    "core:window:default",
-    "core:window:allow-show",
-    "core:window:allow-hide",
-    "core:window:allow-set-focus"
+    "core:window:default"
   ]
 }

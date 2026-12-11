@@ -8,7 +8,12 @@ import {
   trapFocusKeyDown,
 } from '../../design-system/a11y';
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
-import { normalizeAlertSoundMode, playAlertAudio, stopAlertAudio } from '../../utils/alertAudio';
+import {
+  isSpeechSynthesisSupported,
+  normalizeAlertSoundMode,
+  playAlertAudio,
+  stopAlertAudio,
+} from '../../utils/alertAudio';
 import { prefersReducedMotion } from '../../utils/scroll';
 import {
   normalizeTrustedReleaseUrl,
@@ -1684,6 +1689,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   停止
                 </button>
               </div>
+              {!isSpeechSynthesisSupported() && (
+                <div
+                  data-testid="speech-synthesis-unsupported-hint"
+                  style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}
+                >
+                  当前运行环境（如 Android WebView）不支持网页人声 TTS，将自动回退为清脆提示音与系统通知提醒。
+                </div>
+              )}
               {mobileStatus?.supported && (
                 <div
                   data-testid="android-keepalive-card"
