@@ -829,6 +829,7 @@ const rawDefaultBridge: BcmBridge = {
     preset: StrategyPreset,
     limit = 500,
     risk?: import('./types').StrategyRiskConfig,
+    eventCatalyst?: import('./types').EventCatalystConfig,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport>('run_strategy_backtest', {
@@ -837,10 +838,18 @@ const rawDefaultBridge: BcmBridge = {
         preset,
         limit,
         ...(risk ? { risk } : {}),
+        ...(eventCatalyst ? { eventCatalyst } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
-    return buildDemoBacktestReport(symbol, interval, preset, limit);
+    return buildDemoBacktestReport(
+      symbol,
+      interval,
+      preset,
+      limit,
+      risk ?? localStrategyState?.config.risk,
+      eventCatalyst ?? localStrategyState?.config.event_catalyst,
+    );
   },
 
   async compareStrategyPresets(
@@ -848,6 +857,7 @@ const rawDefaultBridge: BcmBridge = {
     interval: string,
     limit = 500,
     risk?: import('./types').StrategyRiskConfig,
+    eventCatalyst?: import('./types').EventCatalystConfig,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport[]>('compare_strategy_presets', {
@@ -855,6 +865,7 @@ const rawDefaultBridge: BcmBridge = {
         interval,
         limit,
         ...(risk ? { risk } : {}),
+        ...(eventCatalyst ? { eventCatalyst } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
@@ -866,7 +877,11 @@ const rawDefaultBridge: BcmBridge = {
       'EventDrivenAoying',
       'LiquiditySweepStructure',
     ];
-    return presets.map((p) => buildDemoBacktestReport(symbol, interval, p, limit));
+    const effectiveRisk = risk ?? localStrategyState?.config.risk;
+    const effectiveEvent = eventCatalyst ?? localStrategyState?.config.event_catalyst;
+    return presets.map((p) =>
+      buildDemoBacktestReport(symbol, interval, p, limit, effectiveRisk, effectiveEvent),
+    );
   },
 
   async resetPaperPortfolio(initialCapitalUsdt: number) {

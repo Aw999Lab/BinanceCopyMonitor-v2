@@ -617,6 +617,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     const reqInterval = btInterval;
     const reqLimit = btLimit;
     const reqRisk = effectiveRisk ?? null;
+    const rawEventCatalyst = draftConfig?.event_catalyst ?? state?.config.event_catalyst;
+    const reqEventCatalyst = rawEventCatalyst
+      ? {
+          ...rawEventCatalyst,
+          catalyst_note: rawEventCatalyst.catalyst_note.trim().slice(0, 400),
+        }
+      : undefined;
     const seq = ++compareBacktestSeqRef.current;
     const ticket = onBacktestStartRef.current ? onBacktestStartRef.current() : seq;
     comparePendingRef.current = true;
@@ -628,6 +635,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         reqInterval,
         reqLimit,
         reqRisk ?? undefined,
+        reqEventCatalyst,
       );
       if (seq !== compareBacktestSeqRef.current) return;
       const curPreset = selectedReportPresetRef.current;
@@ -650,8 +658,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         const levText = reqRisk
           ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
           : '';
+        const eventText =
+          reqEventCatalyst && reqEventCatalyst.bias !== 'Neutral'
+            ? ` · 事件方向 ${reqEventCatalyst.bias === 'Bullish' ? '看多发酵' : '看空/兑现'}`
+            : '';
         setStatusMessage(
-          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}`,
+          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 6 套策略真实回测对比${levText}${eventText}`,
         );
       } else if (onBacktestPatchRef.current) {
         onBacktestPatchRef.current(ticket, backtestPatch);

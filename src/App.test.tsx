@@ -2629,7 +2629,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
 
     // 1) Run 5-preset backtest comparison
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     expect(bridge.compareStrategyPresets).toHaveBeenCalledWith(
       'BTCUSDT',
       '15m',
@@ -2639,6 +2639,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         risk_per_trade_pct: 1,
         daily_max_drawdown_pct: 3,
       }),
+      expect.objectContaining({ bias: 'Neutral' }),
     );
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
     expect(screen.getByText('+14.80%')).toBeInTheDocument();
@@ -3141,7 +3142,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(container.querySelector('.as-container')).toBeTruthy();
     expect(container.querySelector('.as-portfolio-grid')).toBeTruthy();
 
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
     expect(container.querySelector('.as-backtest-split')).toBeTruthy();
 
@@ -3483,7 +3484,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
     expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
 
     // Return to 合约: 5m interval and SOLUSDT must be preserved without reverting to 15m or refetching fresh cache

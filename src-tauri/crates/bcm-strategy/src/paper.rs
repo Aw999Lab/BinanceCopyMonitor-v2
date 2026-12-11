@@ -950,6 +950,12 @@ impl PaperPortfolio {
             self.refresh_equity();
             self.daily_anchor_equity_usdt = self.equity_usdt;
             self.circuit_breaker_reason = None;
+            // Keep yesterday's breaker bucket during the immediate next day (`b + 1 == day_bucket`)
+            // so lagged `23:45` candles from `b` on sibling symbols stay locked at `00:00:xx`,
+            // and clear it once `day_bucket` advances past `b + 1`.
+            if self.last_breaker_day_bucket.is_some_and(|b| b + 1 < day_bucket) {
+                self.last_breaker_day_bucket = None;
+            }
             if let Some(saved) = self.paper_saved_ledger.as_mut() {
                 if saved.day_bucket < day_bucket {
                     saved.circuit_breaker_reason = None;
@@ -4473,5 +4479,61 @@ mod tests {
         let json = serde_json::to_string(&p_serde).expect("serialize");
         let restored: PaperPortfolio = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.open_positions[0].entry_mode, Some(StrategyPreset::TrendBreakout));
+    }
+
+    #[test]
+    fn test_rollover_day_clears_last_breaker_day_bucket() {
+        let day100 = 100_i64;
+        let day100_base = day100 * 86_400_000;
+        let mut paper = PaperPortfolio::new(1_000.0, day100_base + 1_000);
+        paper.last_day_bucket = day100;
+        paper.trigger_circuit_breaker("触发日内最大回撤熔断 (-5.00% >= 阈值 -3.00%)".into());
+        assert_eq!(paper.last_breaker_day_bucket, Some(day100));
+        assert!(paper.circuit_breaker_reason.is_some());
+
+        // On day 101 (immediately after midnight), breaker clears for day 101 while keeping
+        // last_breaker_day_bucket == Some(100) so sibling symbols' lagged day-100 23:45 bars stay locked.
+        paper.rollover_day_if_needed(101);
+        assert!(
+            paper.circuit_breaker_reason.is_none(),
+            "cross-day rollover without open positions or persistent lock must clear breaker"
+        );
+        assert_eq!(
+            paper.last_breaker_day_bucket,
+            Some(day100),
+            "day 101 rollover must preserve Some(100) to block lagged day-100 23:45 bars"
+        );
+
+        let mut lagged_bars = Vec::new();
+        for i in 0..55_i64 {
+            let open_ms = day100_base + (40 + i) * 900_000;
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            lagged_bars.push(make_bar(open_ms, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Final bar is day 100 23:45 (open_ms = day100_base + 95 * 900_000) with strong breakout
+        lagged_bars.push(make_bar(
+            day100_base + 95 * 900_000,
+            114.5,
+            121.5,
+            105.0,
+            121.0,
+        ));
+        let trend_cfg = StrategyConfig {
+            preset: StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        let _ = paper.step_bar("ETHUSDT", &lagged_bars, &trend_cfg, 1.0, day100_base + 86_400_000 + 5_000);
+        assert!(
+            paper.open_positions.is_empty(),
+            "lagged day-100 23:45 breakout bar must remain blocked on day 101"
+        );
+
+        // Once day_bucket advances past day 101 (day 102+), stale last_breaker_day_bucket must be cleared.
+        paper.rollover_day_if_needed(102);
+        assert_eq!(
+            paper.last_breaker_day_bucket, None,
+            "rollover_day_if_needed past b+1 must clear stale last_breaker_day_bucket"
+        );
     }
 }

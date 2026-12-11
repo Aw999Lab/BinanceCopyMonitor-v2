@@ -280,6 +280,25 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
     run_strategy_cycle_inner(Some(app), state).await;
 }
 
+const AI_FALLBACK_LOG_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn should_log_ai_fallback_warn(state: &AppCoreState, reason: &str) -> bool {
+    let epoch = state.strategy_epoch.load(Ordering::SeqCst);
+    let Ok(mut guard) = state.last_ai_fallback_warn.lock() else {
+        return true;
+    };
+    if let Some((prev_epoch, prev_reason, prev_at)) = guard.as_ref() {
+        if *prev_epoch == epoch
+            && prev_reason == reason
+            && prev_at.elapsed() < AI_FALLBACK_LOG_COOLDOWN
+        {
+            return false;
+        }
+    }
+    *guard = Some((epoch, reason.to_string(), std::time::Instant::now()));
+    true
+}
+
 fn is_testnet_rate_limit_msg(msg: &str) -> bool {
     msg.contains("HTTP 418") || msg.contains("HTTP 429")
 }
@@ -1678,11 +1697,11 @@ pub(crate) async fn process_symbol_bars_with_options(
             else {
                 return reconciled_dirty;
             };
+            if epoch_stale(state, expected_epoch) {
+                return reconciled_dirty;
+            }
             match verdict.decision {
                 AiDecision::Reject => {
-                    if epoch_stale(state, expected_epoch) {
-                        return reconciled_dirty;
-                    }
                     // Block new entries / pyramid adds while still running step_bar_with_options
                     // so day rollover, last_regime, SL/TP/2R checks, and daily breaker still execute.
                     effective_allow_new_entries = false;
@@ -1705,15 +1724,39 @@ pub(crate) async fn process_symbol_bars_with_options(
                 }
                 AiDecision::ReduceHalf => {
                     risk_mult = 0.5;
+                    let level = if verdict.used_fallback { "WARN" } else { "INFO" };
                     state
                         .append_strategy_log(
-                            "INFO",
+                            level,
                             sym,
-                            format!("AI 过滤建议减半仓位: {}", verdict.reason),
+                            format!(
+                                "AI 过滤建议减半仓位 ({}): {}",
+                                cfg.ai_filter.model, verdict.reason
+                            ),
                         )
                         .await;
                 }
-                AiDecision::Allow => {}
+                AiDecision::Allow => {
+                    if verdict.used_fallback
+                        && should_log_ai_fallback_warn(state, &verdict.reason)
+                    {
+                        let action_zh = if sig.action == SignalAction::AddPyramid {
+                            "加仓"
+                        } else {
+                            "开仓"
+                        };
+                        state
+                            .append_strategy_log(
+                                "WARN",
+                                sym,
+                                format!(
+                                    "AI 过滤异常降级放行{} ({}): {}",
+                                    action_zh, cfg.ai_filter.model, verdict.reason
+                                ),
+                            )
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -5992,5 +6035,92 @@ mod tests {
             "manual scan must NOT block on background meme scan HTTP (took {elapsed:?})"
         );
         let _ = bg_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_issue486_ai_filter_fallback_allow_logs_throttled_warn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"error":"upstream failed"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        *state.paper_portfolio.write().await = bcm_strategy::PaperPortfolio::new(1_000.0, 0);
+        {
+            let mut specs = state.futures_specs_cache.write().await;
+            for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+                specs.insert(s.into(), default_symbol_trade_spec(s));
+            }
+        }
+        let fc = state.futures_client().await;
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: bcm_strategy::StrategyPreset::TrendBreakout,
+            symbols: vec!["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()],
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: true,
+                endpoint_url: format!("http://{addr}/v1/chat/completions"),
+                model: "test-model".into(),
+                timeout_secs: 2,
+            },
+            ..Default::default()
+        };
+
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 105.0, 121.0));
+        bars.push(make_bar(56 * 900_000, 121.0, 122.2, 120.8, 122.0));
+
+        // 1) Missing AI API Key triggers fallback Allow -> must log WARN once and throttle identical 2nd symbol
+        let _ = process_symbol_bars(&state, &fc, "BTCUSDT", &bars, &cfg, None, None, None, 56 * 900_000 + 5_000).await;
+        let _ = process_symbol_bars(&state, &fc, "ETHUSDT", &bars, &cfg, None, None, None, 56 * 900_000 + 5_000).await;
+
+        let missing_key_warns: Vec<_> = {
+            let logs = state.strategy_logs.read().await;
+            logs.iter()
+                .filter(|l| l.level == "WARN" && l.message.contains("AI 过滤") && l.message.contains("未配置 AI API Key"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            missing_key_warns.len(),
+            1,
+            "missing-key AI fallback Allow must emit 1 throttled WARN log across symbols, got: {missing_key_warns:?}"
+        );
+
+        // 2) Different fallback reason (HTTP 500 with key present) must emit a new WARN log immediately
+        cfg.risk.max_open_positions = 5;
+        let _ = process_symbol_bars(&state, &fc, "SOLUSDT", &bars, &cfg, Some("sk-test"), None, None, 56 * 900_000 + 6_000).await;
+        let http500_warns: Vec<_> = {
+            let logs = state.strategy_logs.read().await;
+            logs.iter()
+                .filter(|l| l.level == "WARN" && l.message.contains("AI 过滤") && l.message.contains("HTTP 500"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            http500_warns.len(),
+            1,
+            "distinct HTTP 500 fallback reason must log immediately, got: {http500_warns:?}"
+        );
     }
 }

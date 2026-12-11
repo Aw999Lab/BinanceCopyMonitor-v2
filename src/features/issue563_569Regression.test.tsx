@@ -566,7 +566,7 @@ describe('Issue #569 error recovery actions, multi-error visibility & startup hy
     expect(within(localAlert).queryByRole('button', { name: '打开免梯网络' })).not.toBeInTheDocument();
 
     // Network backtest error still exposes 打开免梯网络
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     const netAlert = await screen.findByRole('alert');
     expect(netAlert).toHaveTextContent('全部币安节点均不可用');
     expect(within(netAlert).getByRole('button', { name: '打开免梯网络' })).toBeInTheDocument();

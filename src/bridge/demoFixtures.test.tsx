@@ -134,4 +134,35 @@ describe('demoFixtures relative timestamps (#537)', () => {
     expect(futureNow - (watchedCreators[0].last_seen_post_ts ?? 0) * 1000).toBeLessThan(1_200_000);
     expect(watchedCreators[0].last_seen_post_ts).toBe(feed.posts[0].published_at_sec);
   });
+
+  it('consumes risk and event_catalyst drafts in browser preview backtest mocks (#486)', async () => {
+    const customRisk = {
+      risk_per_trade_pct: 2.5,
+      max_leverage: 10,
+      daily_max_drawdown_pct: 5,
+      max_open_positions: 2,
+      initial_capital_usdt: 5000,
+    };
+    const bullReports = await defaultBridge.compareStrategyPresets(
+      'BTCUSDT',
+      '15m',
+      500,
+      customRisk,
+      { bias: 'Bullish', catalyst_note: '降息预期', pause_before_macro_event: false },
+    );
+    const bearReports = await defaultBridge.compareStrategyPresets(
+      'BTCUSDT',
+      '15m',
+      500,
+      customRisk,
+      { bias: 'Bearish', catalyst_note: '利好出尽', pause_before_macro_event: false },
+    );
+    const bullEvent = bullReports.find((r) => r.preset === 'EventDrivenAoying')!;
+    const bearEvent = bearReports.find((r) => r.preset === 'EventDrivenAoying')!;
+    expect(bullEvent.initial_capital_usdt).toBe(5000);
+    expect(bullEvent.trades[0].leverage).toBe(10);
+    expect(bullEvent.total_return_pct).not.toBe(bearEvent.total_return_pct);
+    expect(bullEvent.trades[0].side).toBe('Long');
+    expect(bearEvent.trades[0].side).toBe('Short');
+  });
 });

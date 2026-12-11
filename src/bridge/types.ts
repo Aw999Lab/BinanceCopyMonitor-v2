@@ -306,12 +306,14 @@ export interface BcmBridge {
     preset: StrategyPreset,
     limit?: number,
     risk?: StrategyRiskConfig,
+    eventCatalyst?: EventCatalystConfig,
   ): Promise<BacktestReport>;
   compareStrategyPresets(
     symbol: string,
     interval: string,
     limit?: number,
     risk?: StrategyRiskConfig,
+    eventCatalyst?: EventCatalystConfig,
   ): Promise<BacktestReport[]>;
   resetPaperPortfolio(initialCapitalUsdt: number): Promise<StrategyDashboardState>;
   triggerStrategyKillSwitch(): Promise<StrategyDashboardState>;
