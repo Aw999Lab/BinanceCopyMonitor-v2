@@ -266,6 +266,66 @@ pub(crate) fn parse_retry_after_header_secs(headers: &HeaderMap, now_unix_secs: 
     Some(target_unix.saturating_sub(now_unix_secs).max(0) as u64)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedSystemProxy {
+    pub https_proxy: Option<String>,
+    pub http_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub pac_url: Option<String>,
+    pub bypass_rules: Vec<String>,
+    pub signature: Option<String>,
+    pub invalid_error: Option<String>,
+}
+
+impl ResolvedSystemProxy {
+    pub fn has_static_proxy(&self) -> bool {
+        self.invalid_error.is_none()
+            && (self.https_proxy.is_some()
+                || self.http_proxy.is_some()
+                || self.all_proxy.is_some())
+    }
+
+    pub fn is_pac_only(&self) -> bool {
+        self.invalid_error.is_none() && !self.has_static_proxy() && self.pac_url.is_some()
+    }
+
+    pub fn normalized_no_proxy_csv(&self) -> Option<String> {
+        normalize_no_proxy_rules_for_reqwest(&self.bypass_rules)
+    }
+
+    pub fn should_bypass_url(&self, target_url: &str) -> bool {
+        should_bypass_proxy_url(target_url, &self.bypass_rules)
+    }
+
+    fn finalize_signature(&mut self) {
+        let mut parts = Vec::new();
+        if let Some(ref err) = self.invalid_error {
+            parts.push(format!("invalid={err}"));
+        } else {
+            if let Some(ref u) = self.https_proxy {
+                parts.push(format!("https={u}"));
+            }
+            if let Some(ref u) = self.http_proxy {
+                parts.push(format!("http={u}"));
+            }
+            if let Some(ref u) = self.all_proxy {
+                parts.push(format!("all={u}"));
+            }
+            if let Some(ref pac) = self.pac_url {
+                parts.push(format!("pac={pac}"));
+            }
+        }
+        if parts.is_empty() {
+            self.signature = None;
+        } else {
+            if !self.bypass_rules.is_empty() {
+                parts.push(format!("bypass={}", self.bypass_rules.join(",")));
+            }
+            self.signature = Some(parts.join("|"));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum SystemProxyDetector {
     Os,
@@ -273,6 +333,8 @@ pub(crate) enum SystemProxyDetector {
     StaticFallback(String),
     #[cfg(test)]
     Mock(Arc<dyn Fn() -> Option<String> + Send + Sync>),
+    #[cfg(test)]
+    MockResolved(Arc<dyn Fn() -> ResolvedSystemProxy + Send + Sync>),
 }
 
 impl std::fmt::Debug for SystemProxyDetector {
@@ -283,6 +345,8 @@ impl std::fmt::Debug for SystemProxyDetector {
             Self::StaticFallback(u) => f.debug_tuple("StaticFallback").field(u).finish(),
             #[cfg(test)]
             Self::Mock(_) => f.write_str("Mock(<fn>)"),
+            #[cfg(test)]
+            Self::MockResolved(_) => f.write_str("MockResolved(<fn>)"),
         }
     }
 }
@@ -295,6 +359,31 @@ impl SystemProxyDetector {
             Self::StaticFallback(u) => Some(u.clone()),
             #[cfg(test)]
             Self::Mock(func) => func(),
+            #[cfg(test)]
+            Self::MockResolved(func) => func().signature,
+        }
+    }
+
+    pub(crate) fn resolve_for_os_mode(&self) -> ResolvedSystemProxy {
+        match self {
+            Self::Os => resolve_system_proxy(),
+            #[cfg(test)]
+            Self::MockResolved(func) => func(),
+            #[cfg(test)]
+            Self::StaticFallback(u) => ResolvedSystemProxy {
+                all_proxy: Some(u.clone()),
+                signature: Some(u.clone()),
+                ..ResolvedSystemProxy::default()
+            },
+            #[cfg(test)]
+            Self::Mock(func) => match func() {
+                Some(u) => ResolvedSystemProxy {
+                    all_proxy: Some(u.clone()),
+                    signature: Some(u),
+                    ..ResolvedSystemProxy::default()
+                },
+                None => ResolvedSystemProxy::default(),
+            },
         }
     }
 
@@ -303,6 +392,8 @@ impl SystemProxyDetector {
             Self::Os => false,
             #[cfg(test)]
             Self::StaticFallback(_) | Self::Mock(_) => true,
+            #[cfg(test)]
+            Self::MockResolved(_) => false,
         }
     }
 }
@@ -313,6 +404,7 @@ struct PoolClients {
     system_proxy_sig: Option<String>,
     primary_client: reqwest::Client,
     primary_uses_proxy: bool,
+    pac_only: bool,
     fallback_proxy_client: Option<reqwest::Client>,
 }
 
@@ -334,46 +426,54 @@ pub struct EndpointPool {
     rate_limit_until: StdRwLock<(Option<Instant>, Option<Instant>)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WindowsRegistryProxy {
+    pub enabled: bool,
+    pub server: Option<String>,
+    pub proxy_override: Option<String>,
+    pub auto_config_url: Option<String>,
+}
+
 #[cfg(windows)]
-pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    };
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
-    fn wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+#[cfg(windows)]
+fn read_windows_registry_dword(subkey: &[u16], value_name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
-    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let enable_name = wide_null("ProxyEnable");
-    let mut enable_val: u32 = 0;
-    let mut enable_len = std::mem::size_of::<u32>() as u32;
-
+    let name = wide_null(value_name);
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
     // SAFETY: Valid null-terminated UTF-16 strings and properly sized stack output buffer.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
-            enable_name.as_ptr(),
+            name.as_ptr(),
             RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
-            (&mut enable_val as *mut u32).cast(),
-            &mut enable_len,
+            (&mut val as *mut u32).cast(),
+            &mut len,
         )
     };
-    if status != 0 || enable_val == 0 {
-        return None;
-    }
+    (status == 0).then_some(val)
+}
 
-    let server_name = wide_null("ProxyServer");
-    let mut buf = [0u16; 512];
+#[cfg(windows)]
+fn read_windows_registry_sz(subkey: &[u16], value_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let name = wide_null(value_name);
+    let mut buf = [0u16; 1024];
     let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
-    // SAFETY: `buf` is 1024 bytes of valid writable memory and `buf_bytes` tracks exact byte length.
+    // SAFETY: `buf` is valid writable memory and `buf_bytes` tracks exact byte length.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
-            server_name.as_ptr(),
+            name.as_ptr(),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buf.as_mut_ptr().cast(),
@@ -388,12 +488,36 @@ pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(u16_len);
-    let proxy_str = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
-    (!proxy_str.is_empty()).then_some(proxy_str)
+    let s = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_windows_registry_proxy_settings() -> Option<WindowsRegistryProxy> {
+    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let enabled = read_windows_registry_dword(&subkey, "ProxyEnable").unwrap_or(0) != 0;
+    let server = if enabled {
+        read_windows_registry_sz(&subkey, "ProxyServer")
+    } else {
+        None
+    };
+    let proxy_override = read_windows_registry_sz(&subkey, "ProxyOverride");
+    let auto_config_url = read_windows_registry_sz(&subkey, "AutoConfigURL")
+        .filter(|u| !u.chars().any(char::is_control));
+    if server.is_some() || auto_config_url.is_some() {
+        Some(WindowsRegistryProxy {
+            enabled,
+            server,
+            proxy_override,
+            auto_config_url,
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
+pub(crate) fn read_windows_registry_proxy_settings() -> Option<WindowsRegistryProxy> {
     None
 }
 
@@ -403,9 +527,11 @@ pub(crate) struct MacosScutilProxy {
     pub http: Option<(String, u16)>,
     pub socks: Option<(String, u16)>,
     pub pac_url: Option<String>,
+    pub exceptions: Vec<String>,
 }
 
 impl MacosScutilProxy {
+    #[cfg(test)]
     pub(crate) fn signature(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some((ref h, p)) = self.https {
@@ -428,7 +554,7 @@ impl MacosScutilProxy {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn valid_macos_proxy_host_port(
     enabled: bool,
     host: Option<&str>,
@@ -452,6 +578,8 @@ fn valid_macos_proxy_host_port(
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilProxy> {
     let mut depth: i32 = 0;
+    let mut in_exceptions = false;
+    let mut exceptions: Vec<String> = Vec::new();
     let mut http_enable = false;
     let mut http_host: Option<String> = None;
     let mut http_port: Option<u16> = None;
@@ -469,7 +597,16 @@ pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilPr
         if trimmed.is_empty() {
             continue;
         }
-        if depth == 1 && !trimmed.ends_with('{') && trimmed != "}" {
+        if depth == 1 && trimmed.starts_with("ExceptionsList") && trimmed.ends_with('{') {
+            in_exceptions = true;
+        } else if depth == 2 && in_exceptions && trimmed != "}" {
+            if let Some((_, v)) = trimmed.split_once(':') {
+                let entry = v.trim();
+                if !entry.is_empty() && !entry.chars().any(char::is_control) {
+                    exceptions.push(entry.to_string());
+                }
+            }
+        } else if depth == 1 && !trimmed.ends_with('{') && trimmed != "}" {
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim();
                 let val = v.trim();
@@ -496,6 +633,9 @@ pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilPr
                 depth += 1;
             } else if ch == '}' {
                 depth = (depth - 1).max(0);
+                if depth < 2 {
+                    in_exceptions = false;
+                }
             }
         }
     }
@@ -511,6 +651,7 @@ pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilPr
         } else {
             None
         },
+        exceptions,
     };
     if parsed.https.is_some()
         || parsed.http.is_some()
@@ -570,36 +711,693 @@ pub(crate) fn read_macos_scutil_proxy() -> Option<MacosScutilProxy> {
     None
 }
 
-/// Returns a canonical signature of the active OS/env system proxy, or `None` when no
-/// system proxy is enabled. Changes whenever the user turns Clash/v2rayN on/off or swaps ports.
-pub fn current_system_proxy_signature() -> Option<String> {
-    let mut parts = Vec::new();
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                parts.push(format!("{key}={trimmed}"));
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LinuxGsettingsProxy {
+    pub https: Option<(String, u16)>,
+    pub http: Option<(String, u16)>,
+    pub socks: Option<(String, u16)>,
+    pub pac_url: Option<String>,
+    pub ignore_hosts: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_gsettings_quoted_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("@as") {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(trimmed)
+        .trim();
+    (!unquoted.is_empty() && !unquoted.chars().any(char::is_control))
+        .then(|| unquoted.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_gsettings_ignore_hosts(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("@as") {
+        return Vec::new();
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner
+        .split(',')
+        .filter_map(parse_gsettings_quoted_string)
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_linux_gsettings_proxy_values(
+    mode_raw: &str,
+    https_host: Option<&str>,
+    https_port: Option<u16>,
+    http_host: Option<&str>,
+    http_port: Option<u16>,
+    socks_host: Option<&str>,
+    socks_port: Option<u16>,
+    autoconfig_raw: Option<&str>,
+    ignore_hosts_raw: Option<&str>,
+) -> Option<LinuxGsettingsProxy> {
+    let mode = parse_gsettings_quoted_string(mode_raw)?;
+    match mode.as_str() {
+        "manual" => {
+            let parsed = LinuxGsettingsProxy {
+                https: valid_macos_proxy_host_port(
+                    true,
+                    https_host.and_then(parse_gsettings_quoted_string).as_deref(),
+                    https_port,
+                ),
+                http: valid_macos_proxy_host_port(
+                    true,
+                    http_host.and_then(parse_gsettings_quoted_string).as_deref(),
+                    http_port,
+                ),
+                socks: valid_macos_proxy_host_port(
+                    true,
+                    socks_host.and_then(parse_gsettings_quoted_string).as_deref(),
+                    socks_port,
+                ),
+                pac_url: None,
+                ignore_hosts: ignore_hosts_raw
+                    .map(parse_gsettings_ignore_hosts)
+                    .unwrap_or_default(),
+            };
+            (parsed.https.is_some() || parsed.http.is_some() || parsed.socks.is_some())
+                .then_some(parsed)
+        }
+        "auto" => {
+            let pac_url = autoconfig_raw.and_then(parse_gsettings_quoted_string)?;
+            Some(LinuxGsettingsProxy {
+                pac_url: Some(pac_url),
+                ignore_hosts: ignore_hosts_raw
+                    .map(parse_gsettings_ignore_hosts)
+                    .unwrap_or_default(),
+                ..LinuxGsettingsProxy::default()
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_gsettings_get(schema: &str, key: &str) -> Option<String> {
+    let out = std::process::Command::new("gsettings")
+        .args(["get", schema, key])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_gsettings_proxy() -> Option<LinuxGsettingsProxy> {
+    use std::sync::{Mutex, OnceLock};
+
+    type LinuxProxyCache = Mutex<Option<(Instant, Option<LinuxGsettingsProxy>)>>;
+    const CACHE_TTL: Duration = Duration::from_millis(1_500);
+    static CACHE: OnceLock<LinuxProxyCache> = OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((checked_at, ref cached)) = *guard {
+            if checked_at.elapsed() < CACHE_TTL {
+                return cached.clone();
             }
         }
     }
-    if let Some(reg) = read_windows_registry_proxy_server() {
-        parts.push(format!("winreg={reg}"));
-    }
-    if let Some(mac_sig) = read_macos_scutil_proxy().and_then(|m| m.signature()) {
-        parts.push(format!("macos={mac_sig}"));
-    }
-    if parts.is_empty() {
-        None
+
+    let parsed = (|| {
+        let mode_raw = run_gsettings_get("org.gnome.system.proxy", "mode")?;
+        let mode = parse_gsettings_quoted_string(&mode_raw)?;
+        let ignore_raw = run_gsettings_get("org.gnome.system.proxy", "ignore-hosts");
+        match mode.as_str() {
+            "manual" => {
+                let https_h = run_gsettings_get("org.gnome.system.proxy.https", "host");
+                let https_p = run_gsettings_get("org.gnome.system.proxy.https", "port")
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                let http_h = run_gsettings_get("org.gnome.system.proxy.http", "host");
+                let http_p = run_gsettings_get("org.gnome.system.proxy.http", "port")
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                let socks_h = run_gsettings_get("org.gnome.system.proxy.socks", "host");
+                let socks_p = run_gsettings_get("org.gnome.system.proxy.socks", "port")
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                parse_linux_gsettings_proxy_values(
+                    &mode_raw,
+                    https_h.as_deref(),
+                    https_p,
+                    http_h.as_deref(),
+                    http_p,
+                    socks_h.as_deref(),
+                    socks_p,
+                    None,
+                    ignore_raw.as_deref(),
+                )
+            }
+            "auto" => {
+                let pac = run_gsettings_get("org.gnome.system.proxy", "autoconfig-url");
+                parse_linux_gsettings_proxy_values(
+                    &mode_raw,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    pac.as_deref(),
+                    ignore_raw.as_deref(),
+                )
+            }
+            _ => None,
+        }
+    })();
+
+    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((Instant::now(), parsed.clone()));
+    parsed
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_linux_gsettings_proxy() -> Option<LinuxGsettingsProxy> {
+    None
+}
+
+fn format_proxy_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
     } else {
-        Some(parts.join("|"))
+        format!("{clean}:{port}")
     }
+}
+
+pub(crate) fn normalize_proxy_endpoint(raw: &str, default_scheme: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("代理地址为空或包含非法空白/控制字符".into());
+    }
+    let candidate = if trimmed.contains("://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks5h://"))
+        {
+            return Err("不支持的系统代理协议，仅支持 http/https/socks5/socks5h".into());
+        }
+        trimmed.to_string()
+    } else {
+        format!("{default_scheme}://{trimmed}")
+    };
+
+    let parsed = url::Url::parse(&candidate).map_err(|_| "系统代理地址格式无效".to_string())?;
+    if parsed
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']))
+        .filter(|h| !h.is_empty())
+        .is_none()
+    {
+        return Err("系统代理地址缺少主机名".into());
+    }
+    if !has_explicit_valid_proxy_port(&candidate) {
+        return Err("系统代理地址缺少有效端口".into());
+    }
+    Ok(candidate)
+}
+
+pub(crate) type ProxyProtocolRoutes = (Option<String>, Option<String>, Option<String>);
+
+pub(crate) fn parse_windows_registry_proxy_routes(
+    raw: &str,
+) -> Result<ProxyProtocolRoutes, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Windows 注册表 ProxyServer 为空".into());
+    }
+    if trimmed.contains("://") {
+        let u = normalize_proxy_endpoint(trimmed, "http")?;
+        return Ok((None, None, Some(u)));
+    }
+    if trimmed.contains('=') {
+        let mut https_proxy: Option<String> = None;
+        let mut http_proxy: Option<String> = None;
+        let mut all_proxy: Option<String> = None;
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            let Some((key, val)) = part.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.trim().to_ascii_lowercase().as_str() {
+                "https" => https_proxy = https_proxy.or_else(|| normalize_proxy_endpoint(val, "http").ok()),
+                "http" => http_proxy = http_proxy.or_else(|| normalize_proxy_endpoint(val, "http").ok()),
+                "socks" | "socks5" | "socks5h" => {
+                    all_proxy = all_proxy.or_else(|| normalize_proxy_endpoint(val, "socks5h").ok())
+                }
+                _ => {}
+            }
+        }
+        if https_proxy.is_none() && http_proxy.is_none() && all_proxy.is_none() {
+            return Err("Windows 注册表 ProxyServer 缺少可识别的代理协议".into());
+        }
+        Ok((https_proxy, http_proxy, all_proxy))
+    } else {
+        let u = normalize_proxy_endpoint(trimmed, "http")?;
+        Ok((None, None, Some(u)))
+    }
+}
+
+fn split_bypass_entries(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_string)
+        .collect()
+}
+
+fn expand_short_ipv4_cidr_or_glob(rule: &str) -> Option<String> {
+    if let Some(prefix) = rule.strip_suffix(".*") {
+        let octets: Vec<&str> = prefix.split('.').collect();
+        if (1..=3).contains(&octets.len())
+            && octets.iter().all(|o| o.parse::<u8>().is_ok())
+        {
+            let mut full = Vec::with_capacity(4);
+            for o in &octets {
+                full.push((*o).to_string());
+            }
+            while full.len() < 4 {
+                full.push("0".to_string());
+            }
+            return Some(format!("{}/{}", full.join("."), octets.len() * 8));
+        }
+    }
+    if let Some((ip_part, bits_part)) = rule.split_once('/') {
+        if let Ok(bits) = bits_part.parse::<u8>() {
+            let octets: Vec<&str> = ip_part.split('.').collect();
+            if (1..=3).contains(&octets.len())
+                && bits <= 32
+                && octets.iter().all(|o| o.parse::<u8>().is_ok())
+            {
+                let mut full = Vec::with_capacity(4);
+                for o in &octets {
+                    full.push((*o).to_string());
+                }
+                while full.len() < 4 {
+                    full.push("0".to_string());
+                }
+                return Some(format!("{}/{}", full.join("."), bits));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_single_no_proxy_entry(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.eq_ignore_ascii_case("<local>") {
+        return vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ];
+    }
+    if trimmed == "*" {
+        return vec!["*".to_string()];
+    }
+    if let Some(expanded) = expand_short_ipv4_cidr_or_glob(trimmed) {
+        return vec![expanded];
+    }
+    let stripped_brackets = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Some(rest) = stripped_brackets.strip_prefix("*.") {
+        if !rest.is_empty() {
+            return vec![format!(".{rest}")];
+        }
+    }
+    vec![stripped_brackets.to_string()]
+}
+
+fn normalize_no_proxy_rules_for_reqwest(rules: &[String]) -> Option<String> {
+    let mut out = Vec::new();
+    for raw in rules {
+        for item in normalize_single_no_proxy_entry(raw) {
+            if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&item)) {
+                out.push(item);
+            }
+        }
+    }
+    (!out.is_empty()).then(|| out.join(","))
+}
+
+fn ip_matches_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u32>() else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.trim_matches(['[', ']']).parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub fn should_bypass_proxy_url(target_url: &str, bypass_rules: &[String]) -> bool {
+    if bypass_rules.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_matches(['[', ']']);
+    if host.is_empty() {
+        return false;
+    }
+    let host_ip = host.parse::<std::net::IpAddr>().ok();
+    let target_port = parsed.port_or_known_default();
+
+    for raw_rule in bypass_rules {
+        let rule = raw_rule.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+        if rule.eq_ignore_ascii_case("<local>") {
+            if host.eq_ignore_ascii_case("localhost")
+                || host_ip.is_some_and(|ip| ip.is_loopback())
+                || (host_ip.is_none() && !host.contains('.'))
+            {
+                return true;
+            }
+            continue;
+        }
+        for normalized in normalize_single_no_proxy_entry(rule) {
+            if let Some(ip) = host_ip {
+                if normalized.contains('/') && ip_matches_cidr(ip, &normalized) {
+                    return true;
+                }
+                if let Ok(rule_ip) = normalized.parse::<std::net::IpAddr>() {
+                    if ip == rule_ip {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            // Domain match (strip optional :port suffix from non-IPv6 rule)
+            let (dom_part, rule_port) = if let Some((h_part, p_part)) = normalized.rsplit_once(':')
+            {
+                if let Ok(p) = p_part.parse::<u16>() {
+                    (h_part, Some(p))
+                } else {
+                    (normalized.as_str(), None)
+                }
+            } else {
+                (normalized.as_str(), None)
+            };
+            if let Some(rp) = rule_port {
+                if target_port != Some(rp) {
+                    continue;
+                }
+            }
+            let dom = dom_part.trim_start_matches('.');
+            if dom.is_empty() {
+                continue;
+            }
+            if host.eq_ignore_ascii_case(dom)
+                || (host.len() > dom.len()
+                    && host.as_bytes()[host.len() - dom.len() - 1] == b'.'
+                    && host[host.len() - dom.len()..].eq_ignore_ascii_case(dom))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_unique_bypass_rules(dest: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !dest
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            dest.push(trimmed.to_string());
+        }
+    }
+}
+
+pub(crate) fn resolve_system_proxy_with_sources<FEnv, FWin, FMac, FLin>(
+    get_env: FEnv,
+    get_win: FWin,
+    get_mac: FMac,
+    get_lin: FLin,
+) -> ResolvedSystemProxy
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWin: Fn() -> Option<WindowsRegistryProxy>,
+    FMac: Fn() -> Option<MacosScutilProxy>,
+    FLin: Fn() -> Option<LinuxGsettingsProxy>,
+{
+    let mut resolved = ResolvedSystemProxy::default();
+
+    let first_env = |keys: &[&str]| -> Option<(&'static str, String)> {
+        for &k in keys {
+            if let Some(v) = get_env(k) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some((
+                        match k {
+                            "HTTPS_PROXY" => "HTTPS_PROXY",
+                            "https_proxy" => "https_proxy",
+                            "HTTP_PROXY" => "HTTP_PROXY",
+                            "http_proxy" => "http_proxy",
+                            "ALL_PROXY" => "ALL_PROXY",
+                            _ => "all_proxy",
+                        },
+                        t.to_string(),
+                    ));
+                }
+            }
+        }
+        None
+    };
+
+    let env_https = first_env(&["HTTPS_PROXY", "https_proxy"]);
+    let env_http = first_env(&["HTTP_PROXY", "http_proxy"]);
+    let env_all = first_env(&["ALL_PROXY", "all_proxy"]);
+
+    if env_https.is_some() || env_http.is_some() || env_all.is_some() {
+        if let Some((k, v)) = env_https {
+            match normalize_proxy_endpoint(&v, "http") {
+                Ok(u) => resolved.https_proxy = Some(u),
+                Err(_) => resolved.invalid_error = Some(format!("invalid system proxy env {k}")),
+            }
+        }
+        if resolved.invalid_error.is_none() {
+            if let Some((k, v)) = env_http {
+                match normalize_proxy_endpoint(&v, "http") {
+                    Ok(u) => resolved.http_proxy = Some(u),
+                    Err(_) => resolved.invalid_error = Some(format!("invalid system proxy env {k}")),
+                }
+            }
+        }
+        if resolved.invalid_error.is_none() {
+            if let Some((k, v)) = env_all {
+                match normalize_proxy_endpoint(&v, "http") {
+                    Ok(u) => resolved.all_proxy = Some(u),
+                    Err(_) => resolved.invalid_error = Some(format!("invalid system proxy env {k}")),
+                }
+            }
+        }
+    } else if let Some(win) = get_win() {
+        if win.enabled {
+            if let Some(ref raw_server) = win.server {
+                match parse_windows_registry_proxy_routes(raw_server) {
+                    Ok((https_p, http_p, all_p)) => {
+                        resolved.https_proxy = https_p;
+                        resolved.http_proxy = http_p;
+                        resolved.all_proxy = all_p;
+                    }
+                    Err(_) => {
+                        resolved.invalid_error =
+                            Some("invalid windows registry proxy setting".to_string());
+                    }
+                }
+            }
+        }
+        if resolved.invalid_error.is_none() && !resolved.has_static_proxy() {
+            resolved.pac_url = win.auto_config_url;
+        }
+        if let Some(ref ovr) = win.proxy_override {
+            push_unique_bypass_rules(&mut resolved.bypass_rules, split_bypass_entries(ovr));
+        }
+    } else if let Some(mac) = get_mac() {
+        resolved.https_proxy = mac
+            .https
+            .map(|(h, p)| format!("http://{}", format_proxy_host_port(&h, p)));
+        resolved.http_proxy = mac
+            .http
+            .map(|(h, p)| format!("http://{}", format_proxy_host_port(&h, p)));
+        resolved.all_proxy = mac
+            .socks
+            .map(|(h, p)| format!("socks5h://{}", format_proxy_host_port(&h, p)));
+        resolved.pac_url = mac.pac_url;
+        push_unique_bypass_rules(&mut resolved.bypass_rules, mac.exceptions);
+    } else if let Some(lin) = get_lin() {
+        resolved.https_proxy = lin
+            .https
+            .map(|(h, p)| format!("http://{}", format_proxy_host_port(&h, p)));
+        resolved.http_proxy = lin
+            .http
+            .map(|(h, p)| format!("http://{}", format_proxy_host_port(&h, p)));
+        resolved.all_proxy = lin
+            .socks
+            .map(|(h, p)| format!("socks5h://{}", format_proxy_host_port(&h, p)));
+        resolved.pac_url = lin.pac_url;
+        push_unique_bypass_rules(&mut resolved.bypass_rules, lin.ignore_hosts);
+    }
+
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Some(raw_np) = get_env(key) {
+            push_unique_bypass_rules(&mut resolved.bypass_rules, split_bypass_entries(&raw_np));
+        }
+    }
+
+    resolved.finalize_signature();
+    resolved
+}
+
+pub fn resolve_system_proxy() -> ResolvedSystemProxy {
+    resolve_system_proxy_with_sources(
+        |key| std::env::var(key).ok(),
+        read_windows_registry_proxy_settings,
+        read_macos_scutil_proxy,
+        read_linux_gsettings_proxy,
+    )
+}
+
+pub async fn resolve_system_proxy_async() -> ResolvedSystemProxy {
+    tokio::task::spawn_blocking(resolve_system_proxy)
+        .await
+        .unwrap_or_default()
+}
+
+pub fn has_usable_static_system_proxy() -> bool {
+    resolve_system_proxy().has_static_proxy()
+}
+
+/// Applies explicit OS/env system proxy routes + bypass list to a `reqwest::ClientBuilder`.
+/// Preserves native `reqwest` lookup when no static OS proxy is configured.
+pub fn configure_system_proxy_on_reqwest_builder(
+    mut builder: reqwest::ClientBuilder,
+    resolved: &ResolvedSystemProxy,
+) -> Result<reqwest::ClientBuilder, BinanceNetError> {
+    if let Some(ref err) = resolved.invalid_error {
+        return Err(BinanceNetError::Transport(format!("系统代理配置无效：{err}")));
+    }
+    if !resolved.has_static_proxy() {
+        return Ok(builder);
+    }
+    let no_proxy = resolved
+        .normalized_no_proxy_csv()
+        .and_then(|csv| reqwest::NoProxy::from_string(&csv));
+
+    let map_proxy_err = |e: reqwest::Error| {
+        let redacted = bcm_core::redact_url_userinfo(&e.to_string());
+        BinanceNetError::Transport(format!("系统代理地址格式无效（{redacted}）"))
+    };
+
+    if let Some(ref https_url) = resolved.https_proxy {
+        let proxy = reqwest::Proxy::https(https_url)
+            .map_err(map_proxy_err)?
+            .no_proxy(no_proxy.clone());
+        builder = builder.proxy(proxy);
+    }
+    if let Some(ref http_url) = resolved.http_proxy {
+        let proxy = reqwest::Proxy::http(http_url)
+            .map_err(map_proxy_err)?
+            .no_proxy(no_proxy.clone());
+        builder = builder.proxy(proxy);
+    }
+    if let Some(ref all_url) = resolved.all_proxy {
+        let proxy = reqwest::Proxy::all(all_url)
+            .map_err(map_proxy_err)?
+            .no_proxy(no_proxy);
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder)
+}
+
+/// Applies explicit OS/env system proxy routes + bypass list to a `reqwest::ClientBuilder`,
+/// returning a fail-closed builder routed to an unreachable loopback proxy if configuration fails.
+pub fn configure_system_proxy_on_reqwest_builder_or_fail_closed(
+    builder: reqwest::ClientBuilder,
+    resolved: &ResolvedSystemProxy,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    match configure_system_proxy_on_reqwest_builder(builder, resolved) {
+        Ok(configured) => configured,
+        Err(_) => {
+            let mut fail_closed = reqwest::Client::builder()
+                .connect_timeout(connect_timeout)
+                .read_timeout(read_timeout);
+            if let Ok(dead_proxy) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fail_closed = fail_closed.proxy(dead_proxy);
+            }
+            fail_closed
+        }
+    }
+}
+
+/// Returns a canonical signature of the active OS/env system proxy, or `None` when no
+/// system proxy is enabled. Changes whenever the user turns Clash/v2rayN on/off or swaps ports.
+pub fn current_system_proxy_signature() -> Option<String> {
+    resolve_system_proxy().signature
 }
 
 /// Non-blocking async wrapper around [`current_system_proxy_signature`] for Tokio worker threads.
@@ -765,6 +1563,62 @@ fn is_loopback_url(raw_url: &str) -> bool {
     )
 }
 
+pub fn is_trusted_github_release_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lc = host.to_ascii_lowercase();
+    host_lc == "github.com"
+        || host_lc.ends_with(".github.com")
+        || host_lc.ends_with(".githubusercontent.com")
+}
+
+pub fn github_release_redirect_policy() -> reqwest::redirect::Policy {
+    build_release_redirect_policy(false)
+}
+
+fn build_release_redirect_policy(allow_loopback_http_for_test: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let url = attempt.url();
+        if is_trusted_github_release_redirect_url(url) {
+            return attempt.follow();
+        }
+        if allow_loopback_http_for_test
+            && url.scheme() == "http"
+            && matches!(
+                url.host_str().map(str::to_ascii_lowercase).as_deref(),
+                Some("127.0.0.1" | "localhost" | "::1")
+            )
+        {
+            return attempt.follow();
+        }
+        attempt.error("不允许重定向到非受信任的 GitHub HTTPS 地址")
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectMode {
+    None,
+    TrustedGithubRelease,
+    TrustedGithubOrLoopbackTest,
+}
+
+impl RedirectMode {
+    fn into_policy(self) -> reqwest::redirect::Policy {
+        match self {
+            Self::None => reqwest::redirect::Policy::none(),
+            Self::TrustedGithubRelease => github_release_redirect_policy(),
+            Self::TrustedGithubOrLoopbackTest => build_release_redirect_policy(true),
+        }
+    }
+}
+
 /// Shared proxy-aware HTTP client pair (`primary` + optional `SystemProxy` fallback for `DirectFirstAuto`).
 #[derive(Debug, Clone)]
 pub struct ProxyHttpClients {
@@ -782,12 +1636,58 @@ impl ProxyHttpClients {
         timeout: Duration,
         user_agent: Option<&str>,
     ) -> Result<Self, BinanceNetError> {
-        let sys_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
-            None
+        let resolved = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            ResolvedSystemProxy::default()
         } else {
-            current_system_proxy_signature()
+            resolve_system_proxy()
         };
-        Self::build_with_sys_sig(proxy_mode, sys_sig, timeout, user_agent, false)
+        Self::build_with_resolved(
+            proxy_mode,
+            resolved.signature.clone(),
+            Some(&resolved),
+            timeout,
+            user_agent,
+            false,
+            RedirectMode::None,
+        )
+    }
+
+    /// Builds `ProxyHttpClients` for read-only GitHub Release manifest checks, allowing up to 5
+    /// HTTPS redirects strictly within `github.com` / `*.github.com` / `*.githubusercontent.com`.
+    pub fn build_for_release_manifest(
+        proxy_mode: &ProxyMode,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<Self, BinanceNetError> {
+        let resolved = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            ResolvedSystemProxy::default()
+        } else {
+            resolve_system_proxy()
+        };
+        Self::build_with_resolved(
+            proxy_mode,
+            resolved.signature.clone(),
+            Some(&resolved),
+            timeout,
+            user_agent,
+            false,
+            RedirectMode::TrustedGithubRelease,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn build_for_release_manifest_loopback_test(
+        timeout: Duration,
+    ) -> Result<Self, BinanceNetError> {
+        Self::build_with_resolved(
+            &ProxyMode::DirectFirstAuto,
+            None,
+            None,
+            timeout,
+            None,
+            false,
+            RedirectMode::TrustedGithubOrLoopbackTest,
+        )
     }
 
     pub fn build_with_sys_sig(
@@ -797,11 +1697,34 @@ impl ProxyHttpClients {
         user_agent: Option<&str>,
         explicit_proxy_url: bool,
     ) -> Result<Self, BinanceNetError> {
-        let build_plain = |mode: &ProxyMode, no_proxy: bool| -> Result<reqwest::Client, BinanceNetError> {
+        Self::build_with_resolved(
+            proxy_mode,
+            sys_sig,
+            None,
+            timeout,
+            user_agent,
+            explicit_proxy_url,
+            RedirectMode::None,
+        )
+    }
+
+    fn build_with_resolved(
+        proxy_mode: &ProxyMode,
+        sys_sig: Option<String>,
+        pre_resolved: Option<&ResolvedSystemProxy>,
+        timeout: Duration,
+        user_agent: Option<&str>,
+        explicit_proxy_url: bool,
+        redirect_mode: RedirectMode,
+    ) -> Result<Self, BinanceNetError> {
+        let build_plain = |mode: &ProxyMode,
+                           no_proxy: bool,
+                           resolved_sys: Option<&ResolvedSystemProxy>|
+         -> Result<reqwest::Client, BinanceNetError> {
             ensure_rustls_provider();
             let connect_timeout = timeout.min(Duration::from_secs(2));
             let mut builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(redirect_mode.into_policy())
                 .timeout(timeout)
                 .connect_timeout(connect_timeout)
                 .read_timeout(timeout)
@@ -819,6 +1742,8 @@ impl ProxyHttpClients {
                 builder = builder.no_proxy();
             } else if let ProxyMode::CustomProxy { url } = mode {
                 builder = builder.proxy(parse_custom_proxy(url)?);
+            } else if let Some(resolved) = resolved_sys {
+                builder = configure_system_proxy_on_reqwest_builder(builder, resolved)?;
             }
             builder.build().map_err(|e| {
                 let redacted = bcm_core::redact_url_userinfo(&e.to_string());
@@ -826,18 +1751,37 @@ impl ProxyHttpClients {
             })
         };
 
+        let owned_resolved;
+        let resolved_for_os = if !explicit_proxy_url && sys_sig.is_some() {
+            Some(match pre_resolved {
+                Some(r) => r,
+                None => {
+                    owned_resolved = resolve_system_proxy();
+                    &owned_resolved
+                }
+            })
+        } else {
+            None
+        };
+
         let (primary, fallback) = match proxy_mode {
             ProxyMode::DirectFirstAuto => {
-                let direct = build_plain(proxy_mode, true)?;
+                let direct = build_plain(proxy_mode, true, None)?;
                 let fb = match sys_sig.as_deref() {
                     Some(sig) if explicit_proxy_url => build_plain(
                         &ProxyMode::CustomProxy {
                             url: sig.to_string(),
                         },
                         false,
+                        None,
                     )
                     .ok(),
-                    Some(_) => build_plain(&ProxyMode::SystemProxy, false).ok(),
+                    Some(_) => match resolved_for_os {
+                        Some(r) if r.has_static_proxy() => {
+                            build_plain(&ProxyMode::SystemProxy, false, Some(r)).ok()
+                        }
+                        _ => None,
+                    },
                     None => None,
                 };
                 (direct, fb)
@@ -849,16 +1793,17 @@ impl ProxyHttpClients {
                             url: sig.to_string(),
                         },
                         false,
+                        None,
                     )?,
-                    Some(_) => build_plain(proxy_mode, false)?,
+                    Some(_) => build_plain(proxy_mode, false, resolved_for_os)?,
                     // Never force `.no_proxy()` in OS `SystemProxy` mode; preserve reqwest native OS proxy lookup.
-                    None if explicit_proxy_url => build_plain(&ProxyMode::DirectFirstAuto, true)?,
-                    None => build_plain(proxy_mode, false)?,
+                    None if explicit_proxy_url => build_plain(&ProxyMode::DirectFirstAuto, true, None)?,
+                    None => build_plain(proxy_mode, false, None)?,
                 };
                 (client, None)
             }
             ProxyMode::CustomProxy { .. } => {
-                let client = build_plain(proxy_mode, false)?;
+                let client = build_plain(proxy_mode, false, None)?;
                 (client, None)
             }
         };
@@ -1105,11 +2050,12 @@ impl SharedProxyHttpClient {
     }
 }
 
-fn build_client_with_proxy(
+fn build_client_with_options(
     timeout: Duration,
     mode: &ProxyMode,
     force_no_proxy: bool,
     proxy_override: Option<reqwest::Proxy>,
+    resolved_system_proxy: Option<&ResolvedSystemProxy>,
 ) -> Result<reqwest::Client, BinanceNetError> {
     ensure_rustls_provider();
     let connect_timeout = timeout.min(Duration::from_secs(3));
@@ -1134,6 +2080,8 @@ fn build_client_with_proxy(
         builder = builder.no_proxy();
     } else if let ProxyMode::CustomProxy { url } = mode {
         builder = builder.proxy(parse_custom_proxy(url)?);
+    } else if let Some(resolved) = resolved_system_proxy {
+        builder = configure_system_proxy_on_reqwest_builder(builder, resolved)?;
     }
 
     builder
@@ -1146,12 +2094,21 @@ fn build_client_with_proxy(
         })
 }
 
+fn build_client_with_proxy(
+    timeout: Duration,
+    mode: &ProxyMode,
+    force_no_proxy: bool,
+    proxy_override: Option<reqwest::Proxy>,
+) -> Result<reqwest::Client, BinanceNetError> {
+    build_client_with_options(timeout, mode, force_no_proxy, proxy_override, None)
+}
+
 fn build_client(
     timeout: Duration,
     mode: &ProxyMode,
     force_no_proxy: bool,
 ) -> Result<reqwest::Client, BinanceNetError> {
-    build_client_with_proxy(timeout, mode, force_no_proxy, None)
+    build_client_with_options(timeout, mode, force_no_proxy, None, None)
 }
 
 fn sort_health_entries(entries: &mut [EndpointHealth]) {
@@ -1170,6 +2127,7 @@ fn build_system_proxy_client(
     timeout: Duration,
     sys_sig: Option<&str>,
     detector: &SystemProxyDetector,
+    resolved: &ResolvedSystemProxy,
 ) -> Result<reqwest::Client, BinanceNetError> {
     if detector.uses_explicit_proxy_url() {
         return match sys_sig {
@@ -1183,7 +2141,7 @@ fn build_system_proxy_client(
             None => build_client(timeout, &ProxyMode::DirectFirstAuto, true),
         };
     }
-    build_client(timeout, &ProxyMode::SystemProxy, false)
+    build_client_with_options(timeout, &ProxyMode::SystemProxy, false, None, Some(resolved))
 }
 
 fn build_pool_clients(
@@ -1192,18 +2150,38 @@ fn build_pool_clients(
     detector: &SystemProxyDetector,
     timeout: Duration,
 ) -> Result<PoolClients, BinanceNetError> {
+    let resolved = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+        ResolvedSystemProxy::default()
+    } else {
+        detector.resolve_for_os_mode()
+    };
+    let effective_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+        sys_sig
+    } else {
+        resolved.signature.clone().or(sys_sig)
+    };
+    let pac_only = resolved.is_pac_only();
     let (primary_client, primary_uses_proxy, fallback_proxy_client) = match proxy_mode {
         ProxyMode::DirectFirstAuto => {
             let direct = build_client(timeout, proxy_mode, true)?;
-            let sys_fallback = match sys_sig.as_deref() {
-                Some(_) => build_system_proxy_client(timeout, sys_sig.as_deref(), detector).ok(),
-                None => None,
+            let sys_fallback = match effective_sig.as_deref() {
+                Some(_) if detector.uses_explicit_proxy_url() || resolved.has_static_proxy() => {
+                    build_system_proxy_client(timeout, effective_sig.as_deref(), detector, &resolved)
+                        .ok()
+                }
+                _ => None,
             };
             (direct, false, sys_fallback)
         }
         ProxyMode::SystemProxy => {
-            let client = build_system_proxy_client(timeout, sys_sig.as_deref(), detector)?;
-            (client, sys_sig.is_some(), None)
+            let client =
+                build_system_proxy_client(timeout, effective_sig.as_deref(), detector, &resolved)?;
+            let uses_proxy = if detector.uses_explicit_proxy_url() {
+                effective_sig.is_some()
+            } else {
+                resolved.has_static_proxy()
+            };
+            (client, uses_proxy, None)
         }
         ProxyMode::CustomProxy { .. } => {
             let client = build_client(timeout, proxy_mode, false)?;
@@ -1212,9 +2190,10 @@ fn build_pool_clients(
     };
     Ok(PoolClients {
         proxy_mode: proxy_mode.clone(),
-        system_proxy_sig: sys_sig,
+        system_proxy_sig: effective_sig,
         primary_client,
         primary_uses_proxy,
+        pac_only,
         fallback_proxy_client,
     })
 }
@@ -1290,6 +2269,7 @@ impl EndpointPool {
             system_proxy_sig,
             primary_client: dead_client,
             primary_uses_proxy: true,
+            pac_only: false,
             fallback_proxy_client: None,
         };
         Self::from_clients_with_detector_and_cooldowns(
@@ -1346,7 +2326,9 @@ impl EndpointPool {
         let proxy_check_interval = match &detector {
             SystemProxyDetector::Os => Duration::from_secs(3),
             #[cfg(test)]
-            SystemProxyDetector::StaticFallback(_) | SystemProxyDetector::Mock(_) => Duration::ZERO,
+            SystemProxyDetector::StaticFallback(_)
+            | SystemProxyDetector::Mock(_)
+            | SystemProxyDetector::MockResolved(_) => Duration::ZERO,
         };
         let (prefer_proxy_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
@@ -1391,6 +2373,22 @@ impl EndpointPool {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_with_resolved_proxy_detector_for_test(
+        endpoints: Vec<String>,
+        proxy_mode: ProxyMode,
+        timeout: Duration,
+        detector_fn: Arc<dyn Fn() -> ResolvedSystemProxy + Send + Sync>,
+    ) -> Result<Self, BinanceNetError> {
+        Self::new_with_detector_and_cooldowns(
+            endpoints,
+            proxy_mode,
+            timeout,
+            SystemProxyDetector::MockResolved(detector_fn),
+            EgressCooldownRegistry::new(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_with_fallback_proxy_for_test(
         endpoints: Vec<String>,
         fallback_proxy_url: &str,
@@ -1422,9 +2420,13 @@ impl EndpointPool {
         )
     }
 
-    fn snapshot_proxy_context(&self) -> (ProxyMode, Option<String>) {
+    fn snapshot_proxy_context(&self) -> (ProxyMode, Option<String>, bool) {
         let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
-        (guard.proxy_mode.clone(), guard.system_proxy_sig.clone())
+        (
+            guard.proxy_mode.clone(),
+            guard.system_proxy_sig.clone(),
+            guard.pac_only,
+        )
     }
 
     /// Rebuilds system-proxy-backed `reqwest::Client` instances when the OS/env proxy changes at
@@ -1819,7 +2821,9 @@ impl EndpointPool {
         let fallback_rate_limit_until = fallback_client
             .as_ref()
             .and_then(|_| self.active_rate_limit_until(true));
-        let (active_proxy_mode, active_sys_sig) = self.snapshot_proxy_context();
+        let (active_proxy_mode, active_sys_sig, pac_only) = self.snapshot_proxy_context();
+        let pac_only_sys_proxy =
+            matches!(active_proxy_mode, ProxyMode::SystemProxy) && pac_only;
         let non_win_missing_sys_proxy = cfg!(not(windows))
             && matches!(active_proxy_mode, ProxyMode::SystemProxy)
             && active_sys_sig.is_none();
@@ -2022,7 +3026,12 @@ impl EndpointPool {
                                 }
                             }
                             None => {
-                                let err_msg = if non_win_missing_sys_proxy {
+                                let err_msg = if pac_only_sys_proxy {
+                                    format!(
+                                        "系统仅配置了 PAC 自动代理（当前暂不支持 PAC 脚本解析，已按直连运行；请在系统代理中开启静态端口或改用「固定自定义代理地址」）：{}",
+                                        primary_err
+                                    )
+                                } else if non_win_missing_sys_proxy {
                                     format!(
                                         "未检测到系统代理（HTTP_PROXY/HTTPS_PROXY 或系统网络代理），当前按直连运行：{}",
                                         primary_err
@@ -2959,18 +3968,28 @@ mod cooldown_tests {
 
 #[cfg(test)]
 mod macos_proxy_tests {
-    use super::{parse_macos_scutil_proxy_output, MacosScutilProxy, ProxyHttpClients};
+    use super::{
+        build_client_with_options, is_trusted_github_release_redirect_url,
+        parse_linux_gsettings_proxy_values, parse_macos_scutil_proxy_output,
+        parse_windows_registry_proxy_routes, resolve_system_proxy_with_sources,
+        should_bypass_proxy_url, EndpointPool, MacosScutilProxy, ProxyHttpClients, RedirectMode,
+        WindowsRegistryProxy,
+    };
     use bcm_core::ProxyMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn test_parse_macos_scutil_proxy_output_extracts_enabled_protocols_and_ignores_exceptions() {
+    fn test_parse_macos_scutil_proxy_output_extracts_enabled_protocols_and_exceptions() {
         let sample = r#"
 <dictionary> {
   ExceptionsList : <array> {
     0 : 127.0.0.1
     1 : localhost
     2 : *.local
+    3 : 169.254/16
   }
   FTPPassive : 1
   HTTPEnable : 1
@@ -2993,6 +4012,12 @@ mod macos_proxy_tests {
                 http: Some(("127.0.0.1".into(), 7890)),
                 socks: Some(("127.0.0.1".into(), 7892)),
                 pac_url: None,
+                exceptions: vec![
+                    "127.0.0.1".into(),
+                    "localhost".into(),
+                    "*.local".into(),
+                    "169.254/16".into(),
+                ],
             }
         );
         assert_eq!(
@@ -3002,6 +4027,9 @@ mod macos_proxy_tests {
 
         let disabled = r#"
 <dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+  }
   FTPPassive : 1
   HTTPEnable : 0
   HTTPPort : 7890
@@ -3023,6 +4051,365 @@ mod macos_proxy_tests {
 }
 "#;
         assert!(parse_macos_scutil_proxy_output(bad_host).is_none());
+    }
+
+    #[test]
+    fn test_windows_multiproto_macos_socks_linux_gsettings_and_bypass_normalization() {
+        // 1) Windows multi-protocol ProxyServer + ProxyOverride
+        let (https_p, http_p, all_p) = parse_windows_registry_proxy_routes(
+            "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080",
+        )
+        .expect("win multiproto");
+        assert_eq!(https_p.as_deref(), Some("http://127.0.0.1:7891"));
+        assert_eq!(http_p.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(all_p.as_deref(), Some("socks5h://127.0.0.1:1080"));
+
+        let win_resolved = resolve_system_proxy_with_sources(
+            |_| None,
+            || {
+                Some(WindowsRegistryProxy {
+                    enabled: true,
+                    server: Some("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080".into()),
+                    proxy_override: Some("localhost;127.*;*.local;<local>".into()),
+                    auto_config_url: None,
+                })
+            },
+            || None,
+            || None,
+        );
+        assert!(win_resolved.has_static_proxy());
+        assert!(!win_resolved.is_pac_only());
+        assert!(win_resolved.should_bypass_url("https://localhost/fapi/v1/time"));
+        assert!(win_resolved.should_bypass_url("http://127.0.0.1:8080/ping"));
+        assert!(win_resolved.should_bypass_url("https://dev.local/api"));
+        assert!(win_resolved.should_bypass_url("http://intranet/health"));
+        assert!(!win_resolved.should_bypass_url("https://fapi.binance.com/fapi/v1/time"));
+        let csv = win_resolved.normalized_no_proxy_csv().expect("no_proxy csv");
+        assert!(csv.contains("127.0.0.0/8"));
+        assert!(csv.contains(".local"));
+
+        // 2) macOS SOCKS-only scutil + ExceptionsList
+        let mac_socks = parse_macos_scutil_proxy_output(
+            "<dictionary> {\n  ExceptionsList : <array> {\n    0 : 169.254/16\n    1 : *.local\n  }\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}",
+        );
+        let mac_resolved = resolve_system_proxy_with_sources(
+            |k| (k == "NO_PROXY").then(|| "192.168.1.0/24".to_string()),
+            || None,
+            || mac_socks.clone(),
+            || None,
+        );
+        assert!(mac_resolved.has_static_proxy());
+        assert_eq!(mac_resolved.https_proxy, None);
+        assert_eq!(mac_resolved.http_proxy, None);
+        assert_eq!(mac_resolved.all_proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert!(mac_resolved.should_bypass_url("http://169.254.169.254/latest"));
+        assert!(mac_resolved.should_bypass_url("https://192.168.1.50/test"));
+        assert!(!mac_resolved.should_bypass_url("https://fapi.binance.com/fapi/v1/time"));
+
+        // 3) Linux gsettings manual + auto + none
+        let lin_manual = parse_linux_gsettings_proxy_values(
+            "'manual'",
+            Some("'127.0.0.1'"),
+            Some(7891),
+            Some("'127.0.0.1'"),
+            Some(7890),
+            Some("'127.0.0.1'"),
+            Some(1080),
+            None,
+            Some("['localhost', '127.0.0.0/8', '::1']"),
+        )
+        .expect("linux manual");
+        assert_eq!(lin_manual.socks, Some(("127.0.0.1".into(), 1080)));
+        assert_eq!(lin_manual.ignore_hosts, vec!["localhost", "127.0.0.0/8", "::1"]);
+
+        let lin_pac = parse_linux_gsettings_proxy_values(
+            "'auto'",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("'http://127.0.0.1:7890/pac'"),
+            None,
+        )
+        .expect("linux auto pac");
+        assert_eq!(lin_pac.pac_url.as_deref(), Some("http://127.0.0.1:7890/pac"));
+        assert!(parse_linux_gsettings_proxy_values("'none'", None, None, None, None, None, None, None, None).is_none());
+
+        assert!(!should_bypass_proxy_url("https://notbinance.com/a", &["binance.com".into()]));
+        assert!(should_bypass_proxy_url("https://fapi.binance.com/a", &["*.binance.com".into()]));
+    }
+
+    #[tokio::test]
+    async fn test_macos_socks_only_and_windows_multiproto_reqwest_routing_and_bypass() {
+        // 1) Mock SOCKS5 proxy server verifying reqwest routes via macOS SOCKS5-only SystemProxy
+        let socks_hits = Arc::new(AtomicUsize::new(0));
+        let socks_hits_srv = Arc::clone(&socks_hits);
+        let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind socks5");
+        let socks_addr = socks_listener.local_addr().expect("socks addr");
+        let socks_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = socks_listener.accept().await {
+                socks_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(&[0x05, 0x00]).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let mac_socks = resolve_system_proxy_with_sources(
+            |_| None,
+            || None,
+            || {
+                parse_macos_scutil_proxy_output(&format!(
+                    "<dictionary> {{\n  ExceptionsList : <array> {{\n    0 : 127.0.0.1\n  }}\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : {}\n}}",
+                    socks_addr.port()
+                ))
+            },
+            || None,
+        );
+        let client_socks = build_client_with_options(
+            Duration::from_secs(2),
+            &ProxyMode::SystemProxy,
+            false,
+            None,
+            Some(&mac_socks),
+        )
+        .expect("socks client");
+
+        // Non-bypassed domain must hit SOCKS5 proxy
+        let _ = client_socks.get("http://nonexistent.example.invalid/ping").send().await;
+        assert!(
+            socks_hits.load(Ordering::SeqCst) >= 1,
+            "macOS SOCKS-only SystemProxy must route reqwest through SOCKS5 proxy"
+        );
+
+        // Bypassed loopback target (ExceptionsList: 127.0.0.1) must NOT hit SOCKS5 proxy
+        let before_bypass = socks_hits.load(Ordering::SeqCst);
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let direct_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = direct_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+        let direct_resp = client_socks
+            .get(format!("http://{direct_addr}/ok"))
+            .send()
+            .await
+            .expect("bypassed 127.0.0.1 must connect direct");
+        assert_eq!(direct_resp.status().as_u16(), 200);
+        assert_eq!(
+            socks_hits.load(Ordering::SeqCst),
+            before_bypass,
+            "bypassed host in ExceptionsList must not hit SOCKS5 proxy"
+        );
+
+        // 2) Mock HTTP proxy verifying Windows multi-protocol `http=...;https=...;socks=...` routes HTTP
+        let http_proxy_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_proxy_hits);
+        let http_proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http proxy");
+        let http_proxy_addr = http_proxy_listener.local_addr().expect("http proxy addr");
+        let http_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = http_proxy_listener.accept().await {
+                http_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")
+                    .await;
+            }
+        });
+
+        let win_multi = resolve_system_proxy_with_sources(
+            |_| None,
+            || {
+                Some(WindowsRegistryProxy {
+                    enabled: true,
+                    server: Some(format!(
+                        "http=127.0.0.1:{};https=127.0.0.1:{};socks=127.0.0.1:{}",
+                        http_proxy_addr.port(),
+                        http_proxy_addr.port(),
+                        socks_addr.port()
+                    )),
+                    proxy_override: Some("localhost;<local>".into()),
+                    auto_config_url: None,
+                })
+            },
+            || None,
+            || None,
+        );
+        let client_win = build_client_with_options(
+            Duration::from_secs(2),
+            &ProxyMode::SystemProxy,
+            false,
+            None,
+            Some(&win_multi),
+        )
+        .expect("win client");
+        let resp_win = client_win
+            .get("http://remote-check.example.invalid/ping")
+            .send()
+            .await
+            .expect("win multiproto proxy should succeed");
+        assert_eq!(resp_win.text().await.unwrap(), "proxied");
+        assert_eq!(http_proxy_hits.load(Ordering::SeqCst), 1);
+
+        socks_srv.abort();
+        direct_srv.abort();
+        http_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pac_only_system_proxy_does_not_claim_via_proxy_and_warns_on_probe_failure() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let pac_resolved = resolve_system_proxy_with_sources(
+            |_| None,
+            || None,
+            || {
+                parse_macos_scutil_proxy_output(
+                    "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:7890/pac\n}",
+                )
+            },
+            || None,
+        );
+        assert!(pac_resolved.is_pac_only());
+        assert!(!pac_resolved.has_static_proxy());
+
+        let pool = EndpointPool::new_with_resolved_proxy_detector_for_test(
+            vec![format!("http://{dead_addr}")],
+            ProxyMode::SystemProxy,
+            Duration::from_secs(2),
+            Arc::new(move || pac_resolved.clone()),
+        )
+        .expect("pac-only pool");
+
+        let health = pool.probe_all("/fapi/v1/time").await;
+        assert_eq!(health.len(), 1);
+        assert!(!health[0].healthy);
+        assert!(
+            !health[0].via_proxy,
+            "PAC-only SystemProxy must never falsely report via_proxy=true"
+        );
+        let err = health[0].last_error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("PAC"),
+            "PAC-only probe failure must explain PAC limitation, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_release_manifest_redirect_policy_allows_https_github_and_blocks_untrusted() {
+        assert!(is_trusted_github_release_redirect_url(
+            &"https://github.com/Aw999Lab/bcm-terminal/releases/download/v0.6.0/latest.json"
+                .parse()
+                .unwrap()
+        ));
+        assert!(is_trusted_github_release_redirect_url(
+            &"https://objects.githubusercontent.com/github-production-release-asset/latest.json"
+                .parse()
+                .unwrap()
+        ));
+        assert!(!is_trusted_github_release_redirect_url(
+            &"http://github.com/Aw999Lab/bcm-terminal/releases/download/v0.6.0/latest.json"
+                .parse()
+                .unwrap()
+        ));
+        assert!(!is_trusted_github_release_redirect_url(
+            &"https://notgithub.com/latest.json".parse().unwrap()
+        ));
+        assert!(!is_trusted_github_release_redirect_url(
+            &"https://github.com@evil.com/latest.json".parse().unwrap()
+        ));
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"version":"0.6.2"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redir");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        let redir_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 1) Strict production release manifest client MUST reject non-HTTPS/non-GitHub redirect target
+        let strict_clients = ProxyHttpClients::build_for_release_manifest(
+            &ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+            None,
+        )
+        .expect("strict release clients");
+        let strict_err = strict_clients
+            .get_text_with_fallback(&format!("http://{redir_addr}/latest.json"))
+            .await
+            .expect_err("strict release client must reject redirect to http://127.0.0.1");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "strict release client must never follow redirect to untrusted target: {strict_err}"
+        );
+
+        // 2) Loopback-enabled test redirect policy follows 302 -> 200 cleanly
+        let test_clients = ProxyHttpClients::build_with_resolved(
+            &ProxyMode::DirectFirstAuto,
+            None,
+            None,
+            Duration::from_secs(3),
+            None,
+            false,
+            RedirectMode::TrustedGithubOrLoopbackTest,
+        )
+        .expect("test redirect clients");
+        let body = test_clients
+            .get_text_with_fallback(&format!("http://{redir_addr}/latest.json"))
+            .await
+            .expect("trusted redirect must follow 302 -> 200");
+        assert!(body.contains("0.6.2"));
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+        target_srv.abort();
+        redir_srv.abort();
     }
 
     #[tokio::test]

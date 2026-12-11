@@ -5431,7 +5431,7 @@ enum UpdaterProxyStrategy {
 
 #[cfg(desktop)]
 fn has_effective_system_proxy() -> bool {
-    bcm_binance::current_system_proxy_signature().is_some()
+    bcm_binance::has_usable_static_system_proxy()
 }
 
 #[cfg(test)]
@@ -5707,7 +5707,7 @@ async fn check_readonly_release_manifest(
 ) -> Result<AppUpdateInfo, String> {
     let proxy_owned = proxy_mode.clone();
     let clients = tokio::task::spawn_blocking(move || {
-        ProxyHttpClients::build_for(
+        ProxyHttpClients::build_for_release_manifest(
             &proxy_owned,
             Duration::from_secs(12),
             Some(bcm_binance::CLIENT_USER_AGENT),
@@ -5746,16 +5746,39 @@ fn perform_windows_update_before_exit<R: tauri::Runtime>(
 fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
     app: &AppHandle<R>,
     strategy: &UpdaterProxyStrategy,
+    resolved_system_proxy: Option<&bcm_binance::ResolvedSystemProxy>,
     endpoints_override: Option<Vec<tauri::Url>>,
     on_before_exit: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
     use tauri_plugin_updater::UpdaterExt;
 
     bcm_binance::ensure_rustls_provider();
-    let mut builder = app.updater_builder().configure_client(|client| {
-        client
+    let system_proxy_for_client = if matches!(strategy, UpdaterProxyStrategy::System) {
+        if let Some(resolved) = resolved_system_proxy {
+            if let Some(ref err) = resolved.invalid_error {
+                return Err(format!("系统代理配置无效：{err}"));
+            }
+            resolved.has_static_proxy().then(|| resolved.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut builder = app.updater_builder().configure_client(move |mut client| {
+        client = client
             .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(30));
+        if let Some(ref resolved) = system_proxy_for_client {
+            return bcm_binance::configure_system_proxy_on_reqwest_builder_or_fail_closed(
+                client,
+                resolved,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+            );
+        }
+        client
     });
     if let Some(shutdown) = on_before_exit {
         #[cfg(windows)]
@@ -5791,6 +5814,14 @@ async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
     on_before_exit: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<(Option<tauri_plugin_updater::Update>, UpdaterProxyStrategy), String> {
     const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+    let resolved_sys_proxy = if passes
+        .iter()
+        .any(|p| matches!(p, UpdaterProxyStrategy::System))
+    {
+        Some(bcm_binance::resolve_system_proxy_async().await)
+    } else {
+        None
+    };
     let total_passes = passes.len();
     let mut last_err: Option<String> = None;
 
@@ -5798,6 +5829,7 @@ async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
         let updater = build_desktop_updater_for_strategy(
             app,
             &strategy,
+            resolved_sys_proxy.as_ref(),
             endpoints_override.clone(),
             on_before_exit.clone(),
         )?;
@@ -9138,12 +9170,61 @@ mod tests {
     }
 
     #[cfg(desktop)]
+    #[tokio::test]
+    async fn test_updater_system_strategy_honors_explicit_socks5_and_fails_closed_on_invalid() {
+        let (http_addr, http_hit) = spawn_mock_http_204_server().await;
+        let (socks_addr, socks_hit) = spawn_mock_socks5_relay(http_addr).await;
+
+        let app = build_mock_updater_app();
+        let endpoint: tauri::Url = format!("http://{http_addr}/latest.json")
+            .parse()
+            .expect("endpoint url");
+
+        // 1) macOS SOCKS-only / Windows socks= system proxy must route updater through SOCKS5
+        let resolved_socks = bcm_binance::ResolvedSystemProxy {
+            all_proxy: Some(format!("socks5h://{socks_addr}")),
+            signature: Some(format!("macos=socks={socks_addr}")),
+            ..bcm_binance::ResolvedSystemProxy::default()
+        };
+        let updater = build_desktop_updater_for_strategy(
+            app.handle(),
+            &UpdaterProxyStrategy::System,
+            Some(&resolved_socks),
+            Some(vec![endpoint.clone()]),
+            None,
+        )
+        .expect("build updater with resolved socks5 system proxy");
+        let check_res = updater.check().await.map(|opt| opt.is_some());
+        assert!(
+            check_res.is_ok(),
+            "updater System strategy with SOCKS5 must succeed, got: {check_res:?}"
+        );
+        assert!(socks_hit.load(Ordering::SeqCst));
+        assert!(http_hit.load(Ordering::SeqCst));
+
+        // 2) Invalid system proxy must fail closed before building updater
+        let bad_resolved = bcm_binance::ResolvedSystemProxy {
+            invalid_error: Some("invalid system proxy env HTTPS_PROXY".into()),
+            signature: Some("invalid=1".into()),
+            ..bcm_binance::ResolvedSystemProxy::default()
+        };
+        let bad_res = build_desktop_updater_for_strategy(
+            app.handle(),
+            &UpdaterProxyStrategy::System,
+            Some(&bad_resolved),
+            Some(vec![endpoint]),
+            None,
+        );
+        assert!(bad_res.is_err());
+    }
+
+    #[cfg(desktop)]
     #[test]
     fn test_updater_plan_passes_direct_first_and_proxy_validation() {
         assert_eq!(
             has_effective_system_proxy(),
-            bcm_binance::current_system_proxy_signature().is_some(),
-            "has_effective_system_proxy must reflect actual proxy detection instead of hardcoding macOS=true"
+            bcm_binance::has_usable_static_system_proxy(),
+            "has_effective_system_proxy must reflect actual usable static proxy detection"
         );
         assert_eq!(
             plan_updater_passes(&ProxyMode::DirectFirstAuto, false).unwrap(),
@@ -10907,6 +10988,79 @@ mod tests {
         assert!(!same_info.supported);
         assert!(!same_info.update_available);
         assert_eq!(same_info.latest_version, None);
+    }
+
+    #[tokio::test]
+    async fn test_check_readonly_release_manifest_follows_302_redirect() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_srv = Arc::clone(&target_hit);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hit_srv.store(true, AtomicOrdering::SeqCst);
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "version": "0.6.1",
+                    "notes": "302 重定向版本",
+                    "pub_date": "2026-12-11T00:00:00.000Z",
+                    "platforms": {}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redir");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redir_listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/releases/download/v0.6.1/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{redir_addr}/releases/latest/download/latest.json");
+
+        // 1) Production check_readonly_release_manifest must block redirects to non-HTTPS / non-GitHub hosts
+        let blocked_err = check_readonly_release_manifest("0.5.31", &ProxyMode::DirectFirstAuto, Some(&url))
+            .await
+            .expect_err("production manifest check must reject redirect to non-HTTPS local address");
+        assert!(blocked_err.contains("检查版本更新失败"), "got: {blocked_err}");
+        assert!(
+            !target_hit.load(AtomicOrdering::SeqCst),
+            "untrusted redirect target must never be contacted"
+        );
+
+        // 2) Trusted redirect policy (simulated with loopback allow for local HTTP mock) follows 302 -> 200
+        let clients = ProxyHttpClients::build_for_release_manifest_loopback_test(
+            Duration::from_secs(5),
+        )
+        .expect("build redirect test client");
+        let info = check_readonly_release_manifest_with_clients("0.5.31", &url, &clients)
+            .await
+            .expect("readonly manifest check must follow trusted 302 redirect");
+        assert!(info.update_available);
+        assert_eq!(info.latest_version.as_deref(), Some("0.6.1"));
+        assert!(target_hit.load(AtomicOrdering::SeqCst));
     }
 
     #[tokio::test]

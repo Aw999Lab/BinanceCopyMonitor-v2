@@ -100,7 +100,23 @@ export function pickBestZhVoice(
   return bestScore > -1000 ? best : null;
 }
 
+const CHIME_COALESCE_MS = 450;
+const SPEECH_AFTER_CANCEL_DELAY_MS = 60;
+
 let activeAudioCtx: AudioContext | null = null;
+let activeAudioCtor: typeof AudioContext | null = null;
+let lastChimeAtMs = 0;
+let pendingSpeechTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function isSpeechSynthesisSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    Boolean(window.speechSynthesis) &&
+    typeof window.speechSynthesis.speak === 'function' &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -110,8 +126,9 @@ function getAudioContext(): AudioContext | null {
       .webkitAudioContext;
   if (!Ctor) return null;
   try {
-    if (!activeAudioCtx || activeAudioCtx.state === 'closed') {
+    if (!activeAudioCtx || activeAudioCtx.state === 'closed' || activeAudioCtor !== Ctor) {
       activeAudioCtx = new Ctor();
+      activeAudioCtor = Ctor;
     }
     if (activeAudioCtx.state === 'suspended') {
       void activeAudioCtx.resume();
@@ -123,8 +140,11 @@ function getAudioContext(): AudioContext | null {
 }
 
 export function playFinancialChime(urgent = false): void {
+  const nowMs = Date.now();
+  if (nowMs - lastChimeAtMs < CHIME_COALESCE_MS) return;
   const ctx = getAudioContext();
   if (!ctx) return;
+  lastChimeAtMs = nowMs;
 
   try {
     const now = ctx.currentTime;
@@ -162,6 +182,11 @@ export function playFinancialChime(urgent = false): void {
 }
 
 export function stopAlertAudio(): void {
+  if (pendingSpeechTimer !== null) {
+    clearTimeout(pendingSpeechTimer);
+    pendingSpeechTimer = null;
+  }
+  lastChimeAtMs = 0;
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -184,24 +209,49 @@ export function playAlertAudio(
   }
 
   if (!shouldSpeak) return;
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  if (!isSpeechSynthesisSupported()) {
+    // Android WebView and headless environments lack Web Speech API; guarantee audible chime fallback.
+    if (!shouldPlayTone) {
+      playFinancialChime(true);
+    }
+    return;
+  }
 
   try {
-    window.speechSynthesis.cancel();
+    if (pendingSpeechTimer !== null) {
+      clearTimeout(pendingSpeechTimer);
+      pendingSpeechTimer = null;
+    }
+    const synth = window.speechSynthesis;
     const utter = new SpeechSynthesisUtterance(formatAlertSpokenText(ev));
     utter.lang = 'zh-CN';
     utter.rate = 1.0;
     utter.pitch = 1.02;
     const voices =
-      typeof window.speechSynthesis.getVoices === 'function'
-        ? window.speechSynthesis.getVoices()
-        : [];
+      typeof synth.getVoices === 'function' ? synth.getVoices() : [];
     const bestVoice = pickBestZhVoice(voices);
     if (bestVoice) {
       utter.voice = bestVoice;
     }
-    window.speechSynthesis.speak(utter);
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+      pendingSpeechTimer = setTimeout(() => {
+        pendingSpeechTimer = null;
+        try {
+          if (isSpeechSynthesisSupported()) {
+            window.speechSynthesis.speak(utter);
+          }
+        } catch {
+          // Ignore delayed speech engine failures
+        }
+      }, SPEECH_AFTER_CANCEL_DELAY_MS);
+    } else {
+      synth.speak(utter);
+    }
   } catch {
-    // Ignore environments without speech engine
+    // Fallback to audible chime if Web Speech throws synchronously in voice_only mode
+    if (!shouldPlayTone) {
+      playFinancialChime(true);
+    }
   }
 }

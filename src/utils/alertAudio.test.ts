@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatAlertSpokenText,
+  isSpeechSynthesisSupported,
   normalizeAlertSoundMode,
   pickBestZhVoice,
   playAlertAudio,
+  stopAlertAudio,
 } from './alertAudio';
 
 describe('alertAudio', () => {
   afterEach(() => {
+    stopAlertAudio();
     vi.restoreAllMocks();
   });
 
@@ -77,5 +80,119 @@ describe('alertAudio', () => {
       'chime_only',
     );
     expect(spokenUtterances).toHaveLength(1);
+  });
+
+  it('defers speech after cancel when WebView speechSynthesis is active and coalesces burst chimes', () => {
+    vi.useFakeTimers();
+    const calls: string[] = [];
+    const oscStarts: number[] = [];
+
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      pitch = 1;
+      voice: SpeechSynthesisVoice | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    });
+    vi.stubGlobal('AudioContext', class {
+      currentTime = 0;
+      state = 'running';
+      destination = {};
+      resume = vi.fn();
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: vi.fn() },
+          connect: vi.fn(),
+          start: (t: number) => oscStarts.push(t),
+          stop: vi.fn(),
+        };
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        };
+      }
+    });
+
+    const synth = {
+      speaking: true,
+      pending: false,
+      cancel: () => calls.push('cancel'),
+      getVoices: () => [],
+      speak: (u: SpeechSynthesisUtterance) => calls.push(`speak:${u.text}`),
+    };
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: synth,
+    });
+
+    try {
+      playAlertAudio({ title: 'BTCUSDT 信号1', summary: '首条消息', symbol: 'BTCUSDT' }, 'chime_and_voice');
+      playAlertAudio({ title: 'ETHUSDT 信号2', summary: '最新消息', symbol: 'ETHUSDT' }, 'chime_and_voice');
+
+      // Burst chime must coalesce (only first chime triggers oscillators)
+      expect(oscStarts.length).toBe(2);
+      // Must NOT synchronously call cancel() + speak() in the same tick while speaking=true
+      expect(calls.some((c) => c.startsWith('speak:'))).toBe(false);
+
+      vi.advanceTimersByTime(100);
+      expect(calls.filter((c) => c.startsWith('speak:'))).toHaveLength(1);
+      expect(calls[calls.length - 1]).toContain('以太坊');
+
+      // stopAlertAudio cancels any pending queued speech before timer fires
+      playAlertAudio({ title: 'SOLUSDT 信号3', summary: '待取消', symbol: 'SOLUSDT' }, 'voice_only');
+      stopAlertAudio();
+      vi.advanceTimersByTime(200);
+      expect(calls.filter((c) => c.startsWith('speak:'))).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('falls back to urgent audio chime on Android WebView without speechSynthesis even in voice_only mode', () => {
+    const originalDesc = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    const oscStarts: number[] = [];
+
+    // Simulate Android WebView lacking window.speechSynthesis
+    Reflect.deleteProperty(window, 'speechSynthesis');
+    vi.stubGlobal('AudioContext', class {
+      currentTime = 0;
+      state = 'running';
+      destination = {};
+      resume = vi.fn();
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: vi.fn() },
+          connect: vi.fn(),
+          start: (t: number) => oscStarts.push(t),
+          stop: vi.fn(),
+        };
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        };
+      }
+    });
+
+    try {
+      expect(isSpeechSynthesisSupported()).toBe(false);
+      playAlertAudio(
+        { title: 'BTCUSDT 突破', summary: '无 TTS 环境回退提示音', symbol: 'BTCUSDT' },
+        'voice_only',
+      );
+      expect(oscStarts.length).toBeGreaterThan(0);
+    } finally {
+      if (originalDesc) {
+        Object.defineProperty(window, 'speechSynthesis', originalDesc);
+      }
+    }
   });
 });

@@ -29,6 +29,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "android": {
+      "minSdkVersion": 24
+    },
     "windows": {
       "nsis": {
         "installerHooks": "nsis/installer-hooks.nsh"
