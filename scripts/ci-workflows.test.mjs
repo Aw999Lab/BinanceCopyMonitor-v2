@@ -727,3 +727,90 @@ describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #
     expect(unreferenced).toEqual([]);
   });
 });
+
+describe('Tauri CSP & NSIS installer-hooks security hardening (#543)', () => {
+  it('narrows CSP connect-src to IPC origins and enforces base-uri/form-action/object-src none without direct frontend fetch/WS', () => {
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const csp = String(tauriConf.app?.security?.csp || '');
+    const directives = new Map();
+    for (const part of csp.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const [name, ...values] = trimmed.split(/\s+/);
+      directives.set(name, values);
+    }
+
+    expect([...(directives.get('connect-src') || [])].sort()).toEqual([
+      "'self'",
+      'http://ipc.localhost',
+      'ipc:',
+    ]);
+    expect(directives.get('base-uri')).toEqual(["'none'"]);
+    expect(directives.get('form-action')).toEqual(["'none'"]);
+    expect(directives.get('object-src')).toEqual(["'none'"]);
+
+    const directNetCalls = [];
+    const scanDir = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          scanDir(full);
+        } else if (
+          ent.isFile() &&
+          /\.(ts|tsx|js|jsx|mjs)$/.test(ent.name) &&
+          !/\.(test|spec)\./.test(ent.name)
+        ) {
+          const text = fs.readFileSync(full, 'utf8');
+          if (/\b(?:fetch|WebSocket|XMLHttpRequest|EventSource)\s*\(|navigator\.sendBeacon\s*\(/.test(text)) {
+            directNetCalls.push(path.relative(REPO_ROOT, full));
+          }
+        }
+      }
+    };
+    scanDir(path.join(REPO_ROOT, 'src'));
+    expect(directNetCalls).toEqual([]);
+  });
+
+  it('validates legacy NSIS install paths against allowed install roots and traversal before cleaning (#543)', () => {
+    const nshPath = path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'nsis', 'installer-hooks.nsh');
+    const nsh = fs.readFileSync(nshPath, 'utf8').replace(/\r\n/g, '\n');
+
+    // Balanced NSIS macro and LogicLib blocks
+    const macroStarts = (nsh.match(/^\s*!macro\b/gm) || []).length;
+    const macroEnds = (nsh.match(/^\s*!macroend\b/gm) || []).length;
+    expect(macroStarts).toBeGreaterThan(0);
+    expect(macroStarts).toBe(macroEnds);
+
+    const ifStarts = (nsh.match(/\$\{(?:If|IfNot)\}/g) || []).length;
+    const ifEnds = (nsh.match(/\$\{EndIf\}/g) || []).length;
+    expect(ifStarts).toBeGreaterThan(0);
+    expect(ifStarts).toBe(ifEnds);
+
+    const doStarts = (nsh.match(/\$\{Do\}/g) || []).length;
+    const doEnds = (nsh.match(/\$\{Loop\}/g) || []).length;
+    expect(doStarts).toBe(doEnds);
+
+    expect(nsh).toContain('!macro _ValidateLegacyInstallDir');
+    expect(nsh).toContain('$LOCALAPPDATA');
+    expect(nsh).toContain('$PROGRAMFILES');
+    expect(nsh).toContain('$PROGRAMFILES64');
+    expect(nsh).toContain('$LegacyRootClean\\');
+    expect(nsh).toContain('\\..\\');
+    expect(nsh).toContain('com.bcm.terminal');
+
+    const preinstallBlock = nsh.match(/!macro NSIS_HOOK_PREINSTALL[\s\S]*?!macroend/)?.[0] || '';
+    expect(preinstallBlock).toContain('!insertmacro _ValidateLegacyInstallDir "$LegacyBinanceInstallDir" $LegacyBinanceInstallDir');
+    expect(preinstallBlock).toContain('!insertmacro _ValidateLegacyInstallDir "$LegacyBinanceHklmDir" $LegacyBinanceHklmDir');
+
+    const cleanMacroBlock = nsh.match(/!macro _CleanLegacyBinanceDir[\s\S]*?!macroend/)?.[0] || '';
+    expect(cleanMacroBlock).toContain('!insertmacro _ValidateLegacyInstallDir "${_dir}" $LegacyValidatedDir');
+    expect(cleanMacroBlock).toContain('${If} $LegacyValidatedDir != ""');
+    expect(cleanMacroBlock).toContain('Delete "$LegacyValidatedDir\\${MAINBINARYNAME}.exe"');
+    expect(cleanMacroBlock).toContain('Delete "$LegacyValidatedDir\\uninstall.exe"');
+    expect(cleanMacroBlock).toContain('RMDir "$LegacyValidatedDir"');
+    expect(cleanMacroBlock).not.toContain('Delete "${_dir}');
+    expect(cleanMacroBlock).not.toContain('RMDir "${_dir}');
+  });
+});
