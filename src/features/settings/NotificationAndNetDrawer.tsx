@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
 import {
@@ -7,6 +7,7 @@ import {
   isImeComposing,
   trapFocusKeyDown,
 } from '../../design-system/a11y';
+import { HelpTip } from '../../design-system/HelpTip';
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 import {
   isSpeechSynthesisSupported,
@@ -185,6 +186,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onTriggerDemo,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
+  const feishuToggleId = useId();
+  const wxpusherToggleId = useId();
+  const ntfyToggleId = useId();
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(() => initialSecretStatus);
 
   const [pushplusInput, setPushplusInput] = useState('');
@@ -249,6 +253,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   }, [confirmingInstallOpen]);
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [audioPreviewStatus, setAudioPreviewStatus] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>(() =>
     sortEndpointsStable(initialEndpoints ?? []),
   );
@@ -353,6 +358,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     if (open) return;
     hasLocalProbeRef.current = false;
     setFeedbackMsg(null);
+    setAudioPreviewStatus(null);
     setTestingPersonalApi(false);
     setTestingCoinGlass(false);
     setMobileBusy(false);
@@ -466,10 +472,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     key: SecretKey,
     rawValue: string,
     emptyPrompt: string,
-    formatSuccess: (st: SecretStatus, autoEnabled: boolean) => string,
+    formatSuccess: (
+      st: SecretStatus,
+      autoEnabled: boolean,
+      appliedPatch: Partial<AppSettings> | null,
+    ) => string,
     clearInput: () => void,
     errorPrefix = '保存失败',
-    autoEnablePatch?: () => Partial<AppSettings> | null,
+    autoEnablePatch?: (st: SecretStatus) => Partial<AppSettings> | null,
   ) => {
     if (secretActionPendingRef.current) return;
     const trimmed = rawValue.trim();
@@ -496,13 +506,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       let autoEnabled = false;
-      const patch = autoEnablePatch?.();
+      const patch = autoEnablePatch?.(st) ?? null;
       if (patch && settingsReady) {
         autoEnabled = await applySettingsSafely(patch);
         if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
         if (!autoEnabled) return;
       }
-      setFeedbackMsg(formatSuccess(st, autoEnabled));
+      setFeedbackMsg(formatSuccess(st, autoEnabled, patch));
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
@@ -551,11 +561,30 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'pushplus_token',
       pushplusInput,
       '请输入 PushPlus Token 后再保存',
-      (st, autoEnabled) =>
-        `PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存${autoEnabled ? '，并已自动开启个人微信推送（如需语音直呼请手动开启上方语音开关）' : ''}`,
+      (st, autoEnabled, patch) => {
+        const parts: string[] = [
+          `PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`,
+        ];
+        if (autoEnabled && patch?.wechat_pushplus_enabled) {
+          parts.push('并已自动开启个人微信推送（如需语音直呼请手动开启语音开关）');
+        }
+        if (autoEnabled && patch?.voice_phone_provider === 'PushPlusVoice') {
+          parts.push('已自动将语音通道切换为 PushPlus 语音电话');
+        }
+        return parts.join('，');
+      },
       () => setPushplusInput(''),
       '保存失败',
-      () => (!latestSettingsRef.current.wechat_pushplus_enabled ? { wechat_pushplus_enabled: true } : null),
+      (st) => {
+        const patch: Partial<AppSettings> = {};
+        if (!latestSettingsRef.current.wechat_pushplus_enabled) {
+          patch.wechat_pushplus_enabled = true;
+        }
+        if (!st.has_miaotixing_id && latestSettingsRef.current.voice_phone_provider === 'Miaotixing') {
+          patch.voice_phone_provider = 'PushPlusVoice';
+        }
+        return Object.keys(patch).length > 0 ? patch : null;
+      },
     );
 
   const handleSaveFeishu = () =>
@@ -575,11 +604,37 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'miaotixing_id',
       miaotixingInput,
       '请输入喵提醒码 ID 后再保存',
-      (_st, autoEnabled) =>
-        autoEnabled ? '喵提醒 ID 已加密保存，并已自动开启紧急语音电话呼叫' : '喵提醒 ID 已加密保存',
+      (st, autoEnabled, patch) => {
+        const switchedToMiaotixing = Boolean(autoEnabled && patch?.voice_phone_provider === 'Miaotixing');
+        const enabledVoice = Boolean(autoEnabled && patch?.voice_phone_enabled);
+        if (switchedToMiaotixing && enabledVoice) {
+          return '喵提醒 ID 已加密保存，已自动切换语音通道为喵提醒并开启紧急语音电话呼叫';
+        }
+        if (switchedToMiaotixing) {
+          return '喵提醒 ID 已加密保存，并已自动切换语音通道为喵提醒语音直呼';
+        }
+        if (!settingsReady) {
+          return '喵提醒 ID 已加密保存（配置加载完成后将同步语音通道）';
+        }
+        if (st.has_pushplus_token && latestSettingsRef.current.voice_phone_provider !== 'Miaotixing') {
+          return '喵提醒 ID 已加密保存（当前语音通道仍为 PushPlus，可在下方一键切换为喵提醒）';
+        }
+        return enabledVoice
+          ? '喵提醒 ID 已加密保存，并已自动开启紧急语音电话呼叫'
+          : '喵提醒 ID 已加密保存';
+      },
       () => setMiaotixingInput(''),
       '保存失败',
-      () => (!latestSettingsRef.current.voice_phone_enabled ? { voice_phone_enabled: true } : null),
+      (st) => {
+        const patch: Partial<AppSettings> = {};
+        if (!latestSettingsRef.current.voice_phone_enabled) {
+          patch.voice_phone_enabled = true;
+        }
+        if (!st.has_pushplus_token && latestSettingsRef.current.voice_phone_provider !== 'Miaotixing') {
+          patch.voice_phone_provider = 'Miaotixing';
+        }
+        return Object.keys(patch).length > 0 ? patch : null;
+      },
     );
 
   const handleSaveNtfy = () =>
@@ -1368,19 +1423,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         )}
         {feedbackMsg && (
           <div
+            data-testid="drawer-feedback-banner"
+            className={`bn-drawer-feedback-sticky${/失败|错误|无效|异常/.test(feedbackMsg) ? ' is-error' : ''}`}
             role={/失败|错误|无效|异常/.test(feedbackMsg) ? 'alert' : 'status'}
             aria-live={/失败|错误|无效|异常/.test(feedbackMsg) ? undefined : 'polite'}
-            style={{
-              margin: '12px 18px 0',
-              padding: '8px 12px',
-              borderRadius: 6,
-              background: 'var(--color-CardBg)',
-              border: '1px solid var(--color-PrimaryYellow)',
-              color: 'var(--color-PrimaryYellow)',
-              fontSize: 12,
-            }}
           >
-            {feedbackMsg}
+            <span style={{ flex: 1 }}>{feedbackMsg}</span>
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              aria-label="关闭提示"
+              onClick={() => setFeedbackMsg(null)}
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -1403,6 +1459,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 检测到以下本地加密凭据解密失败（{undecryptableSummary.notifyLabels.join('、')}），可能因跨机迁移或系统密钥变化导致；原密文记录已保留保护，请重新填写并保存，或点击「清除」重置。
               </div>
             )}
+
             <div
               style={{
                 background: 'var(--color-CardBg)',
@@ -1413,7 +1470,301 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 10,
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 13 }}>1. 国内免折腾语音电话直呼 (防骚扰冷却锁)</div>
+              <div style={{ fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>1. 零门槛即时提醒与外观（无需注册，打开即用）</span>
+                <HelpTip
+                  label="零门槛本地提醒"
+                  text="无需注册任何第三方账号：开启声音即可在电脑或手机直接响铃与人声念单；开启桌面信号弹窗会在右下角置顶弹出提醒卡片。"
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span style={{ color: 'var(--color-SecondaryText)' }}>界面外观主题</span>
+                <div className="bn-theme-seg" role="group" aria-label="界面外观主题">
+                  <button
+                    type="button"
+                    className={`bn-theme-seg-btn ${settings.theme === 'Dark' ? 'is-active' : ''}`}
+                    aria-label="外观：深色模式"
+                    aria-pressed={settings.theme === 'Dark'}
+                    disabled={!settingsReady}
+                    onClick={() => {
+                      if (settings.theme !== 'Dark') {
+                        void applySettingsSafely({ theme: 'Dark' }, '已切换为深色主题');
+                      }
+                    }}
+                  >
+                    深色
+                  </button>
+                  <button
+                    type="button"
+                    className={`bn-theme-seg-btn ${settings.theme === 'Light' ? 'is-active' : ''}`}
+                    aria-label="外观：浅色模式"
+                    aria-pressed={settings.theme === 'Light'}
+                    disabled={!settingsReady}
+                    onClick={() => {
+                      if (settings.theme !== 'Light') {
+                        void applySettingsSafely({ theme: 'Light' }, '已切换为浅色主题');
+                      }
+                    }}
+                  >
+                    浅色
+                  </button>
+                </div>
+              </div>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span>开启桌面信号弹窗（默认关闭，仅右下角单处弹出）</span>
+                <input
+                  type="checkbox"
+                  disabled={!settingsReady}
+                  checked={settings.popup_enabled}
+                  onChange={(e) =>
+                    void applySettingsSafely({ popup_enabled: e.target.checked })
+                  }
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                />
+              </label>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span>声音与语音播报（可在下方切换仅提示音或含人声念单）</span>
+                <input
+                  type="checkbox"
+                  aria-label="声音与语音播报"
+                  disabled={!settingsReady}
+                  checked={settings.tts_enabled}
+                  onChange={(e) => {
+                    if (!e.target.checked) {
+                      stopAlertAudio();
+                      setAudioPreviewStatus(null);
+                    }
+                    void applySettingsSafely({ tts_enabled: e.target.checked });
+                  }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                />
+              </label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <select
+                  aria-label="声音提醒模式"
+                  disabled={!settingsReady || !settings.tts_enabled}
+                  value={normalizeAlertSoundMode(settings.alert_sound_mode)}
+                  onChange={(e) =>
+                    void applySettingsSafely({ alert_sound_mode: e.target.value })
+                  }
+                  style={{
+                    flex: '1 1 180px',
+                    height: 34,
+                    borderRadius: 6,
+                    border: '1px solid var(--color-Line)',
+                    background: 'var(--color-Input)',
+                    color: 'var(--color-PrimaryText)',
+                    padding: '0 8px',
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="chime_and_voice">清脆叮咚 + 自然人声（推荐）</option>
+                  <option value="chime_only">仅清脆提示音（最安静）</option>
+                  <option value="urgent_alarm">紧急强响铃 + 自然人声</option>
+                  <option value="voice_only">
+                    {isSpeechSynthesisSupported()
+                      ? '仅自然人声播报'
+                      : '仅自然人声播报（当前系统不支持，将自动回退提示音）'}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!settingsReady || !settings.tts_enabled}
+                  title={!settings.tts_enabled ? '请先开启上方「声音与语音播报」开关' : undefined}
+                  onClick={() => {
+                    const outcome = playAlertAudio(
+                      {
+                        title: 'BTCUSDT 点位预警演示',
+                        summary: '比特币已触发预设价格，请及时确认行情。',
+                        symbol: 'BTCUSDT',
+                      },
+                      settings.alert_sound_mode,
+                    );
+                    if (outcome.audioUnavailable) {
+                      setAudioPreviewStatus('当前设备无法播放音频提示，请检查浏览器或系统音量设置');
+                    } else if (outcome.fallbackToTone) {
+                      setAudioPreviewStatus('当前系统暂不支持人声朗读，已自动回退播放清脆提示音');
+                    } else if (outcome.mode === 'chime_only') {
+                      setAudioPreviewStatus('正在试听：清脆提示音');
+                    } else if (outcome.mode === 'urgent_alarm') {
+                      setAudioPreviewStatus(
+                        outcome.speechAttempted
+                          ? '正在试听：紧急强响铃 + 自然人声'
+                          : '正在试听：紧急强响铃（当前系统暂不支持人声朗读）',
+                      );
+                    } else if (outcome.mode === 'voice_only') {
+                      setAudioPreviewStatus('正在试听：自然人声播报');
+                    } else {
+                      setAudioPreviewStatus(
+                        outcome.speechAttempted
+                          ? '正在试听：清脆叮咚 + 自然人声'
+                          : '正在试听：清脆叮咚（当前系统暂不支持人声朗读）',
+                      );
+                    }
+                  }}
+                >
+                  试听声音
+                </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  onClick={() => {
+                    stopAlertAudio();
+                    setAudioPreviewStatus('已停止试听');
+                  }}
+                >
+                  停止
+                </button>
+              </div>
+              {!settings.tts_enabled && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  前置提示：请先开启上方「声音与语音播报」开关后即可试听声音与选择提示音模式。
+                </div>
+              )}
+              {audioPreviewStatus && (
+                <div
+                  data-testid="audio-preview-status"
+                  role="status"
+                  aria-live="polite"
+                  style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px' }}
+                >
+                  {audioPreviewStatus}
+                </div>
+              )}
+              {onTriggerDemo && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    测试右下角置顶信号卡片与告警日志联动效果
+                  </span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void onTriggerDemo()}
+                  >
+                    模拟信号弹窗
+                  </button>
+                </div>
+              )}
+              {!isSpeechSynthesisSupported() && (
+                <div
+                  data-testid="speech-synthesis-unsupported-hint"
+                  style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}
+                >
+                  当前设备暂不支持人声朗读，选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。
+                </div>
+              )}
+              {mobileStatus?.supported && (
+                <div
+                  data-testid="android-keepalive-card"
+                  style={{
+                    background: 'var(--color-BasicBg)',
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 6,
+                    padding: 10,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontWeight: 700, fontSize: 12 }}>
+                      安卓通知权限与后台持续监控（Android {mobileStatus.sdkInt >= 33 ? '13+' : '系统'}）
+                    </span>
+                    <span
+                      className="micro-badge"
+                      style={{
+                        color: mobileStatus.postNotificationsGranted ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        borderColor: mobileStatus.postNotificationsGranted ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {mobileStatus.postNotificationsGranted ? '通知已授权' : '通知未授权'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {!mobileStatus.postNotificationsGranted && bridge.requestMobileNotificationPermission && (
+                      <button
+                        type="button"
+                        className="bn-btn-yellow"
+                        disabled={mobileBusy}
+                        onClick={() =>
+                          void runMobileAction(
+                            () => bridge.requestMobileNotificationPermission!(),
+                            (st) =>
+                              st.postNotificationsGranted
+                                ? '已授予 Android 系统通知权限'
+                                : '未获得系统通知权限，可点击「系统通知设置」手动开启',
+                          )
+                        }
+                      >
+                        开启系统通知权限
+                      </button>
+                    )}
+                    {bridge.openMobileNotificationSettings && (
+                      <button
+                        type="button"
+                        className="bn-btn-gray"
+                        disabled={mobileBusy}
+                        onClick={() =>
+                          void runMobileAction(() => bridge.openMobileNotificationSettings!())
+                        }
+                      >
+                        系统通知设置
+                      </button>
+                    )}
+                    {bridge.openMobileBatteryOptimizationSettings && (
+                      <button
+                        type="button"
+                        className="bn-btn-gray"
+                        disabled={mobileBusy}
+                        onClick={() =>
+                          void runMobileAction(() => bridge.openMobileBatteryOptimizationSettings!())
+                        }
+                      >
+                        {mobileStatus.ignoringBatteryOptimizations ? '已豁免电池优化' : '设置电池无限制'}
+                      </button>
+                    )}
+                  </div>
+                  <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                    <span>
+                      开启后台保活前台服务（常驻通知防杀后台）
+                      <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                        状态：{mobileStatus.foregroundServiceActive ? '运行中（已开启防休眠与后台持续同步）' : '未开启（切后台/锁屏可能被系统暂停）'}
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      aria-label="开启安卓后台保活前台服务"
+                      disabled={!settingsReady || mobileBusy || !bridge.setMobileBackgroundService}
+                      checked={Boolean(settings.android_bg_keepalive_enabled || mobileStatus.foregroundServiceActive)}
+                      onChange={(e) => {
+                        const nextEnabled = e.target.checked;
+                        void runMobileAction(
+                          () => bridge.setMobileBackgroundService!(nextEnabled),
+                          (st) =>
+                            st.foregroundServiceActive
+                              ? '已启动安卓后台持续监控服务'
+                              : '已停止安卓后台持续监控服务',
+                        );
+                      }}
+                      style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 13 }}>2. 紧急语音电话直呼（国内免翻墙，防骚扰冷却锁）</div>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>启用紧急语音电话呼叫</span>
                 <input
@@ -1502,8 +1853,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               </div>
 
               <div style={{ marginTop: 4 }}>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  PushPlus Token（微信推送 + 语音电话共用 · 当前：{formatSecretStatusLabel(secretStatus?.pushplus_token_masked)}）
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>
+                    PushPlus 个人密钥（微信推送 + 语音电话共用 · 当前：{formatSecretStatusLabel(secretStatus?.pushplus_token_masked)}）
+                  </span>
+                  <HelpTip
+                    label="PushPlus 密钥"
+                    text="PushPlus Token 是公众号提供的专属发送密钥（就像收信编号）。微信关注「PushPlus 推送加」公众号，进入「发送消息 → 个人Token」复制粘贴即可，微信推送和语音电话共用这一串密钥。"
+                  />
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
@@ -1545,13 +1902,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   )}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', marginTop: 4 }}>
-                  获取方式：微信关注“PushPlus 推送加”或官网复制个人 Token（微信推送与语音电话共用）。
+                  获取方式：微信关注“PushPlus 推送加”或官网复制个人发送密钥（微信推送与语音电话共用）。
                 </div>
               </div>
 
               <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  喵提醒双保险 ID（与 PushPlus 语音电话二选一 · 当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>
+                    喵提醒双保险 ID（与 PushPlus 语音电话二选一 · 当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
+                  </span>
+                  <HelpTip
+                    label="喵提醒码"
+                    text="喵提醒码是你新建提醒规则后生成的专属编码（不是手机号）。微信关注「喵提醒」公众号新建提醒并绑定语音电话后，复制提醒码粘贴到下方即可。"
+                  />
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
@@ -1589,6 +1952,47 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   获取方式：微信“喵提醒”公众号新建提醒后获取提醒码（非手机号，仅作语音直呼凭据）。
                 </div>
               </div>
+
+              {miaotixingConfigured && settings.voice_phone_provider !== 'Miaotixing' && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>已保存喵提醒 ID，当前语音通道仍为 PushPlus 语音电话。</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() =>
+                      void applySettingsSafely(
+                        { voice_phone_provider: 'Miaotixing' },
+                        '已将语音电话通道切换为喵提醒语音直呼',
+                      )
+                    }
+                  >
+                    切换为喵提醒通道
+                  </button>
+                </div>
+              )}
+              {pushplusConfigured && settings.voice_phone_provider === 'Miaotixing' && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    {miaotixingConfigured
+                      ? '当前语音通道为喵提醒直呼（同时已保存 PushPlus 密钥）。'
+                      : '当前语音通道为喵提醒直呼，但尚未保存喵提醒 ID；可一键切回 PushPlus 通道。'}
+                  </span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() =>
+                      void applySettingsSafely(
+                        { voice_phone_provider: 'PushPlusVoice' },
+                        '已将语音电话通道切换为 PushPlus 语音电话',
+                      )
+                    }
+                  >
+                    切换为 PushPlus 通道
+                  </button>
+                </div>
+              )}
 
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                 <button
@@ -1630,6 +2034,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   )}
                 </div>
               )}
+              {settings.voice_phone_provider === 'Miaotixing' && !pushplusConfigured && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  微信测试前置提示：若需使用「发送微信测试」，请先在上方保存 PushPlus 个人密钥。
+                </div>
+              )}
               {pushplusConfigured && !settings.wechat_pushplus_enabled && (
                 <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <span>PushPlus Token 已保存，但下方「个人微信推送」开关未开启，实盘暂不推送微信消息。</span>
@@ -1655,208 +2064,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 10,
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 13 }}>2. 飞书卡片 / WxPusher / 置顶语音念单</div>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>开启桌面信号弹窗（默认关闭，仅右下角单处弹出）</span>
-                <input
-                  type="checkbox"
-                  disabled={!settingsReady}
-                  checked={settings.popup_enabled}
-                  onChange={(e) =>
-                    void applySettingsSafely({ popup_enabled: e.target.checked })
-                  }
-                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
-                />
-              </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>声音与语音播报（可在下方切换仅提示音或含人声念单）</span>
-                <input
-                  type="checkbox"
-                  aria-label="声音与语音播报"
-                  disabled={!settingsReady}
-                  checked={settings.tts_enabled}
-                  onChange={(e) => {
-                    if (!e.target.checked) stopAlertAudio();
-                    void applySettingsSafely({ tts_enabled: e.target.checked });
-                  }}
-                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
-                />
-              </label>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <select
-                  aria-label="声音提醒模式"
-                  disabled={!settingsReady || !settings.tts_enabled}
-                  value={normalizeAlertSoundMode(settings.alert_sound_mode)}
-                  onChange={(e) =>
-                    void applySettingsSafely({ alert_sound_mode: e.target.value })
-                  }
-                  style={{
-                    flex: '1 1 180px',
-                    height: 34,
-                    borderRadius: 6,
-                    border: '1px solid var(--color-Line)',
-                    background: 'var(--color-Input)',
-                    color: 'var(--color-PrimaryText)',
-                    padding: '0 8px',
-                    fontSize: 12,
-                  }}
-                >
-                  <option value="chime_and_voice">清脆叮咚 + 自然人声（推荐）</option>
-                  <option value="chime_only">仅清脆提示音（最安静）</option>
-                  <option value="urgent_alarm">紧急强响铃 + 自然人声</option>
-                  <option value="voice_only">
-                    {isSpeechSynthesisSupported()
-                      ? '仅自然人声播报'
-                      : '仅自然人声播报（当前系统不支持，将自动回退提示音）'}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  className="bn-btn-gray"
-                  disabled={!settingsReady || !settings.tts_enabled}
-                  title={!settings.tts_enabled ? '请先开启上方「声音与语音播报」开关' : undefined}
-                  onClick={() =>
-                    playAlertAudio(
-                      {
-                        title: 'BTCUSDT 点位预警演示',
-                        summary: '比特币已触发预设价格，请及时确认行情。',
-                        symbol: 'BTCUSDT',
-                      },
-                      settings.alert_sound_mode,
-                    )
-                  }
-                >
-                  试听声音
-                </button>
-                <button type="button" className="bn-btn-gray" onClick={() => stopAlertAudio()}>
-                  停止
-                </button>
-              </div>
-              {onTriggerDemo && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                    测试右下角置顶信号卡片与告警日志联动效果
-                  </span>
-                  <button
-                    type="button"
-                    className="bn-tiny-btn"
-                    onClick={() => void onTriggerDemo()}
-                  >
-                    模拟信号弹窗
-                  </button>
-                </div>
-              )}
-              {!isSpeechSynthesisSupported() && (
-                <div
-                  data-testid="speech-synthesis-unsupported-hint"
-                  style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}
-                >
-                  当前运行环境（如 Android WebView）不支持网页人声 TTS，选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。
-                </div>
-              )}
-              {mobileStatus?.supported && (
-                <div
-                  data-testid="android-keepalive-card"
-                  style={{
-                    background: 'var(--color-BasicBg)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 6,
-                    padding: 10,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontWeight: 700, fontSize: 12 }}>
-                      安卓通知权限与后台持续监控（Android {mobileStatus.sdkInt >= 33 ? '13+' : '系统'}）
-                    </span>
-                    <span
-                      className="micro-badge"
-                      style={{
-                        color: mobileStatus.postNotificationsGranted ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                        borderColor: mobileStatus.postNotificationsGranted ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                      }}
-                    >
-                      {mobileStatus.postNotificationsGranted ? '通知已授权' : '通知未授权'}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {!mobileStatus.postNotificationsGranted && bridge.requestMobileNotificationPermission && (
-                      <button
-                        type="button"
-                        className="bn-btn-yellow"
-                        disabled={mobileBusy}
-                        onClick={() =>
-                          void runMobileAction(
-                            () => bridge.requestMobileNotificationPermission!(),
-                            (st) =>
-                              st.postNotificationsGranted
-                                ? '已授予 Android 系统通知权限'
-                                : '未获得系统通知权限，可点击「系统通知设置」手动开启',
-                          )
-                        }
-                      >
-                        开启系统通知权限
-                      </button>
-                    )}
-                    {bridge.openMobileNotificationSettings && (
-                      <button
-                        type="button"
-                        className="bn-btn-gray"
-                        disabled={mobileBusy}
-                        onClick={() =>
-                          void runMobileAction(() => bridge.openMobileNotificationSettings!())
-                        }
-                      >
-                        系统通知设置
-                      </button>
-                    )}
-                    {bridge.openMobileBatteryOptimizationSettings && (
-                      <button
-                        type="button"
-                        className="bn-btn-gray"
-                        disabled={mobileBusy}
-                        onClick={() =>
-                          void runMobileAction(() => bridge.openMobileBatteryOptimizationSettings!())
-                        }
-                      >
-                        {mobileStatus.ignoringBatteryOptimizations ? '已豁免电池优化' : '设置电池无限制'}
-                      </button>
-                    )}
-                  </div>
-                  <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                    <span>
-                      开启后台保活前台服务（常驻通知防杀后台）
-                      <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                        状态：{mobileStatus.foregroundServiceActive ? '运行中（已锁定 WakeLock 与数据同步服务）' : '未开启（切后台/锁屏可能被系统挂起）'}
-                      </span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      aria-label="开启安卓后台保活前台服务"
-                      disabled={!settingsReady || mobileBusy || !bridge.setMobileBackgroundService}
-                      checked={Boolean(settings.android_bg_keepalive_enabled || mobileStatus.foregroundServiceActive)}
-                      onChange={(e) => {
-                        const nextEnabled = e.target.checked;
-                        void runMobileAction(
-                          () => bridge.setMobileBackgroundService!(nextEnabled),
-                          (st) =>
-                            st.foregroundServiceActive
-                              ? '已启动安卓后台持续监控服务'
-                              : '已停止安卓后台持续监控服务',
-                        );
-                      }}
-                      style={{ accentColor: '#FCD535', flexShrink: 0 }}
-                    />
-                  </label>
-                </div>
-              )}
+              <div style={{ fontWeight: 700, fontSize: 13 }}>3. 微信 / 飞书 / 安卓免费强提醒推送（可选扩展）</div>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>
                   个人微信推送 (PushPlus)
                   <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                    与上方第 1 节共用同一 PushPlus Token（{pushplusConfigured ? '已配置' : '请先在上方第 1 节填写 Token'}）
+                    与上方语音电话区共用同一 PushPlus 密钥（{pushplusConfigured ? '已配置' : '请先在上方填写并保存密钥'}）
                   </span>
                 </span>
                 <input
@@ -1870,9 +2083,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>飞书机器人富文本卡片（当前：{formatSecretStatusLabel(secretStatus?.feishu_webhook_masked)}）</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <label htmlFor={feishuToggleId}>
+                    飞书机器人富文本卡片（当前：{formatSecretStatusLabel(secretStatus?.feishu_webhook_masked)}）
+                  </label>
+                  <HelpTip
+                    label="飞书群机器人地址"
+                    text="Webhook 是飞书群用来接收提醒消息的专属网址。打开飞书群设置 → 群机器人 → 添加自定义机器人，复制生成的 https://open.feishu.cn/... 网址粘贴到下方即可。"
+                  />
+                </span>
                 <input
+                  id={feishuToggleId}
                   type="checkbox"
                   disabled={!settingsReady}
                   checked={settings.feishu_enabled}
@@ -1881,7 +2103,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   }
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
-              </label>
+              </div>
 
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
@@ -1921,9 +2143,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   发送飞书测试
                 </button>
               </div>
+              {!feishuConfigured && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  前置提示：请先保存飞书群机器人地址后即可发送测试卡片。
+                </div>
+              )}
               {feishuConfigured && !settings.feishu_enabled && (
                 <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <span>飞书 Webhook 已保存，但上方飞书开关未开启，实盘信号不会自动发送卡片。</span>
+                  <span>飞书群机器人地址已保存，但上方飞书开关未开启，实盘信号不会自动发送卡片。</span>
                   <button
                     type="button"
                     className="bn-tiny-btn"
@@ -1935,14 +2162,21 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
-                获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 地址。
+                获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 机器人地址。
               </div>
 
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>
-                  WxPusher 微信通道（Token：{formatSecretStatusLabel(secretStatus?.wxpusher_app_token_masked)} · UID：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <label htmlFor={wxpusherToggleId}>
+                    WxPusher 微信通道（应用令牌：{formatSecretStatusLabel(secretStatus?.wxpusher_app_token_masked)} · 个人编号：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）
+                  </label>
+                  <HelpTip
+                    label="WxPusher 应用令牌与 UID"
+                    text="AppToken 是你在 WxPusher 后台创建应用获得的发送令牌；UID 是你的微信关注公众号后拿到的个人接收编号（类似微信号 ID），两项都保存后即可发微信推送。"
+                  />
                 </span>
                 <input
+                  id={wxpusherToggleId}
                   type="checkbox"
                   disabled={!settingsReady}
                   checked={settings.wxpusher_enabled}
@@ -1951,7 +2185,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   }
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
-              </label>
+              </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div className="bn-wxpusher-inputs">
                   <div className="bn-field" style={{ height: 34 }}>
@@ -2003,6 +2237,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 </div>
               </div>
+              {!wxpusherConfigured && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  前置提示：请先保存 WxPusher 应用令牌与个人 UID 后即可发送测试消息。
+                </div>
+              )}
               {wxpusherConfigured && !settings.wxpusher_enabled && (
                 <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <span>WxPusher 配置已保存，但上方开关未开启，实盘信号暂不推送。</span>
@@ -2017,17 +2256,26 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
-                获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
+                获取方式：登录 WxPusher 后台创建应用获得应用令牌（AppToken），微信扫码关注对应公众号后复制个人编号（UID）。
               </div>
 
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 4 }}>
-                <span>
-                  安卓 0 元免费强叫醒 · ntfy（替代付费语音电话 · 当前：{formatSecretStatusLabel(secretStatus?.ntfy_topic_url_masked)}）
-                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                    紧急点位按最高优先级（urgent）推送，安卓端可直接触发长响铃与震动
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 4 }}>
+                <div>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <label htmlFor={ntfyToggleId}>
+                      安卓 0 元免费强叫醒 · ntfy（替代付费语音电话 · 当前：{formatSecretStatusLabel(secretStatus?.ntfy_topic_url_masked)}）
+                    </label>
+                    <HelpTip
+                      label="ntfy 强提醒频道"
+                      text="ntfy 是免费开源的手机强推送工具，不用注册账号或花钱买语音包。安卓安装 ntfy App 后自己起一个别人猜不到的长名字（如 bcm-8f3k9），两边填同一个名字即可按最高紧急度响铃叫醒。"
+                    />
                   </span>
-                </span>
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    紧急点位按最高优先级推送，安卓端可直接触发长响铃与震动
+                  </span>
+                </div>
                 <input
+                  id={ntfyToggleId}
                   type="checkbox"
                   aria-label="开启安卓 ntfy 免费强提醒"
                   disabled={!settingsReady}
@@ -2037,7 +2285,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   }
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
-              </label>
+              </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                   <input
@@ -2076,6 +2324,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   发送安卓强提醒测试
                 </button>
               </div>
+              {!ntfyConfigured && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  前置提示：请先保存 ntfy 私密频道名或地址后即可发送强提醒测试。
+                </div>
+              )}
               {ntfyConfigured && !settings.ntfy_enabled && (
                 <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <span>ntfy 频道已保存，但上方开关未开启，实盘强提醒暂不触发。</span>
@@ -2104,9 +2357,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 8,
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 13 }}>3. 衍生品爆仓数据源增强（可选）</div>
-              <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
-                可选 CoinGlass Open API Key（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
+              <div style={{ fontWeight: 700, fontSize: 13 }}>4. 衍生品爆仓数据源增强（可选）</div>
+              <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>
+                  可选 CoinGlass 开放接口密钥（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
+                </span>
+                <HelpTip
+                  label="CoinGlass 开放接口密钥"
+                  text="CoinGlass 开放接口密钥（Open API Key）仅用于补充全网 1 小时历史爆仓统计图。不填写也完全不影响本机实时爆仓监听、行情异动与提醒功能。"
+                />
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                 <div className="bn-field" style={{ flex: '1 1 180px', minWidth: 0, height: 32 }}>
@@ -2144,8 +2403,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 )}
               </div>
+              {!coinglassConfigured && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  前置提示：请先保存 CoinGlass 开放接口密钥后即可测试连通性。
+                </div>
+              )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
-                获取方式：登录 CoinGlass 开放平台注册并申请 API Key（选填）；不填也能正常监控本地实时爆仓与异动，填写后可补充全网 1 小时历史爆仓统计。
+                获取方式：登录 CoinGlass 开放平台注册并申请开放接口密钥（选填）；不填也能正常监控本地实时爆仓与异动，填写后可补充全网 1 小时历史爆仓统计。
               </div>
             </div>
           </div>
@@ -2454,8 +2718,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 10,
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 13 }}>
-                可选个人只读 Binance API 持仓对照（默认关闭）
+              <div style={{ fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>可选个人只读 Binance API 持仓对照（默认关闭）</span>
+                <HelpTip
+                  label="币安只读 API 密钥"
+                  text="API Key 和 Secret 是只看不管的观摩钥匙。创建时只保留「允许读取」，切勿勾选交易或提现权限，程序仅用于读取你的合约持仓并与带单员做比例对照。"
+                />
               </div>
               <div
                 style={{

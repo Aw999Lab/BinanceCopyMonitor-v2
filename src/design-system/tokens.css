@@ -995,6 +995,63 @@ html.bn-drawer-open body {
   overscroll-behavior: contain;
 }
 
+.bn-drawer-feedback-sticky {
+  position: sticky;
+  top: 8px;
+  z-index: 12;
+  margin: 12px 18px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--color-CardBg);
+  border: 1px solid var(--color-PrimaryYellow);
+  color: var(--color-PrimaryYellow);
+  font-size: 12px;
+  line-height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+}
+
+.bn-drawer-feedback-sticky.is-error {
+  border-color: var(--color-Sell);
+  color: var(--color-Sell);
+}
+
+.bn-theme-seg {
+  display: inline-flex;
+  align-items: center;
+  background: var(--color-Input);
+  border: 1px solid var(--color-Line);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.bn-theme-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--color-SecondaryText);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.bn-theme-seg-btn.is-active {
+  background: var(--color-BtnBg);
+  color: var(--color-TextOnYellow);
+  font-weight: 600;
+}
+
+.bn-theme-seg-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
 .bn-drawer-body::-webkit-scrollbar {
   width: 6px;
 }

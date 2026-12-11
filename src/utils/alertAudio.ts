@@ -303,12 +303,19 @@ export function __resetAlertAudioForTests(): void {
   }
 }
 
-export function playFinancialChime(urgent = false): void {
+export interface PlayAlertAudioOutcome {
+  mode: AlertSoundMode;
+  tonePlayed: boolean;
+  speechAttempted: boolean;
+  fallbackToTone: boolean;
+  audioUnavailable: boolean;
+}
+
+export function playFinancialChime(urgent = false): boolean {
   const nowMs = Date.now();
-  if (nowMs - lastChimeAtMs < CHIME_COALESCE_MS) return;
+  if (nowMs - lastChimeAtMs < CHIME_COALESCE_MS) return true;
   const ctx = getAudioContext();
-  if (!ctx) return;
-  lastChimeAtMs = nowMs;
+  if (!ctx) return false;
 
   stopScheduledChimes();
 
@@ -359,8 +366,11 @@ export function playFinancialChime(urgent = false): void {
       osc.start(now + n.start);
       osc.stop(now + n.start + n.dur + 0.02);
     }
+    lastChimeAtMs = nowMs;
+    return true;
   } catch {
     // Ignore audio context errors in restricted environments
+    return false;
   }
 }
 
@@ -384,17 +394,26 @@ export function stopAlertAudio(): void {
 export function playAlertAudio(
   ev: Pick<AlertEvent, 'title' | 'summary' | 'symbol'>,
   modeRaw?: string | null,
-): void {
+): PlayAlertAudioOutcome {
   const mode = normalizeAlertSoundMode(modeRaw);
   const shouldPlayTone = mode !== 'voice_only';
   const shouldSpeak = mode !== 'chime_only';
   const currentEpoch = ++playbackEpoch;
 
+  let tonePlayed = false;
   if (shouldPlayTone) {
-    playFinancialChime(mode === 'urgent_alarm');
+    tonePlayed = playFinancialChime(mode === 'urgent_alarm');
   }
 
-  if (!shouldSpeak) return;
+  if (!shouldSpeak) {
+    return {
+      mode,
+      tonePlayed,
+      speechAttempted: false,
+      fallbackToTone: false,
+      audioUnavailable: !tonePlayed,
+    };
+  }
 
   let fallbackTriggered = false;
   const triggerVoiceFallbackChime = () => {
@@ -402,12 +421,18 @@ export function playAlertAudio(
       return;
     }
     fallbackTriggered = true;
-    playFinancialChime(false);
+    tonePlayed = playFinancialChime(false) || tonePlayed;
   };
 
   if (!isSpeechSynthesisSupported()) {
     triggerVoiceFallbackChime();
-    return;
+    return {
+      mode,
+      tonePlayed,
+      speechAttempted: false,
+      fallbackToTone: fallbackTriggered,
+      audioUnavailable: !tonePlayed,
+    };
   }
 
   ensureSpeechVoicesListener();
@@ -432,6 +457,7 @@ export function playAlertAudio(
         triggerVoiceFallbackChime();
       };
     }
+    let speechAttempted = true;
     if (synth.speaking || synth.pending) {
       synth.cancel();
       pendingSpeechTimer = setTimeout(() => {
@@ -447,16 +473,28 @@ export function playAlertAudio(
       }, SPEECH_AFTER_CANCEL_DELAY_MS);
     } else {
       synth.speak(utter);
-      if (
-        mode === 'voice_only' &&
-        voices.length === 0 &&
-        !synth.speaking &&
-        !synth.pending
-      ) {
-        triggerVoiceFallbackChime();
+      if (voices.length === 0 && !synth.speaking && !synth.pending) {
+        speechAttempted = false;
+        if (mode === 'voice_only') {
+          triggerVoiceFallbackChime();
+        }
       }
     }
+    return {
+      mode,
+      tonePlayed,
+      speechAttempted,
+      fallbackToTone: fallbackTriggered,
+      audioUnavailable: !tonePlayed && !speechAttempted,
+    };
   } catch {
     triggerVoiceFallbackChime();
+    return {
+      mode,
+      tonePlayed,
+      speechAttempted: false,
+      fallbackToTone: fallbackTriggered,
+      audioUnavailable: !tonePlayed,
+    };
   }
 }
