@@ -143,6 +143,16 @@ const rawDefaultBridge: BcmBridge = {
     localSettings = { ...settings };
   },
 
+  async resetCorruptSettingsAndUnlock() {
+    if (isTauriRuntime()) {
+      const next = await invoke<AppSettings>('reset_corrupt_settings_and_unlock');
+      localSettings = { ...next };
+      return next;
+    }
+    localSettings = { ...FALLBACK_SETTINGS };
+    return { ...FALLBACK_SETTINGS };
+  },
+
   async onSettingsUpdated(cb: (settings: AppSettings) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<AppSettings>('settings-updated', (ev) => {
@@ -469,6 +479,26 @@ const rawDefaultBridge: BcmBridge = {
     return config;
   },
 
+  async resetCorruptAnomalyConfigAndUnlock() {
+    if (isTauriRuntime()) {
+      return invoke<AnomalyRuleConfig>('reset_corrupt_anomaly_config_and_unlock');
+    }
+    return {
+      rapid_move_1m_pct: 2.2,
+      rapid_move_5m_pct: 4.0,
+      volume_surge_mult: 3.5,
+      whale_trade_usdt: 500_000,
+      single_liq_usdt: 100_000,
+      cascade_liq_60s_usdt: 500_000,
+      extreme_funding_pct: 0.1,
+      oi_surge_5m_pct: 3.0,
+      symbol_cooldown_secs: 300,
+      phone_on_rapid_move: true,
+      phone_on_liquidation_cascade: true,
+      phone_on_oi_funding: false,
+    };
+  },
+
   async listPriceAlertRules() {
     if (isTauriRuntime()) {
       return invoke<PriceAlertRule[]>('list_price_alert_rules');
@@ -632,6 +662,21 @@ const rawDefaultBridge: BcmBridge = {
       const unlisten = await listen<FuturesMarketSnapshot>('futures-market-backfill', (ev) => {
         cb(ev.payload);
       });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesMarketBackfillError(
+    cb: (err: import('./types').FuturesMarketBackfillError) => void,
+  ) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').FuturesMarketBackfillError>(
+        'futures-market-backfill-error',
+        (ev) => {
+          cb(ev.payload);
+        },
+      );
       return unlisten;
     }
     return () => {};

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 #[cfg(feature = "ts-export")]
@@ -96,12 +96,45 @@ pub struct WatchedSquareCreatorRecord {
 pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub struct Storage {
+    checkpoint_gate: StdRwLock<()>,
     conn: Mutex<Connection>,
     cipher: Arc<dyn SecretCipher>,
     db_read_ops: AtomicU64,
     db_write_ops: AtomicU64,
     newer_schema_version: Option<i64>,
     recovered_from_corrupt_db: bool,
+}
+
+struct StorageConnGuard<'a> {
+    _gate: std::sync::RwLockReadGuard<'a, ()>,
+    conn: std::sync::MutexGuard<'a, Connection>,
+}
+
+impl std::ops::Deref for StorageConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for StorageConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+fn try_enable_incremental_auto_vacuum(conn: &Connection) {
+    let av_mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if av_mode != 2 {
+        if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+            eprintln!(
+                "[bcm-storage] warning: failed to enable incremental auto_vacuum via VACUUM ({e}); continuing with existing database"
+            );
+        }
+    }
 }
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
@@ -420,12 +453,42 @@ impl Storage {
             Err(e) => return classify_sqlite_error(e),
         }
 
+        let pre_user_version: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(e) => return classify_sqlite_error(e),
+        };
+        if pre_user_version > CURRENT_SCHEMA_VERSION {
+            eprintln!(
+                "[bcm-storage] warning: database user_version ({pre_user_version}) is newer than current client schema ({CURRENT_SCHEMA_VERSION})"
+            );
+            return OpenOutcome::Ok(Self {
+                checkpoint_gate: StdRwLock::new(()),
+                conn: Mutex::new(conn),
+                cipher,
+                db_read_ops: AtomicU64::new(0),
+                db_write_ops: AtomicU64::new(0),
+                newer_schema_version: Some(pre_user_version),
+                recovered_from_corrupt_db: false,
+            });
+        }
+
         let map_sqlite_box = |e: rusqlite::Error| Box::new(classify_sqlite_error(e));
         let mut newer_schema_version: Option<i64> = None;
         let migration_res: Result<(), Box<OpenOutcome>> = (|| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sqlite_box)?;
+            let user_version: i64 = tx
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(map_sqlite_box)?;
+            if user_version > CURRENT_SCHEMA_VERSION {
+                eprintln!(
+                    "[bcm-storage] warning: database user_version ({user_version}) is newer than current client schema ({CURRENT_SCHEMA_VERSION})"
+                );
+                newer_schema_version = Some(user_version);
+                tx.commit().map_err(map_sqlite_box)?;
+                return Ok(());
+            }
             tx.execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS kv_settings (
@@ -647,17 +710,11 @@ impl Storage {
         }
 
         if newer_schema_version.is_none() {
-            let av_mode: i64 = conn
-                .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
-                .unwrap_or(0);
-            if av_mode != 2 {
-                if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
-                    return classify_sqlite_error(e);
-                }
-            }
+            try_enable_incremental_auto_vacuum(&conn);
         }
 
         OpenOutcome::Ok(Self {
+            checkpoint_gate: StdRwLock::new(()),
             conn: Mutex::new(conn),
             cipher,
             db_read_ops: AtomicU64::new(0),
@@ -684,6 +741,19 @@ impl Storage {
         Ok(exists.is_some())
     }
 
+    pub fn has_secret(&self, key: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM secrets WHERE key = ?1 LIMIT 1",
+                params![key.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(exists.is_some())
+    }
+
     fn ensure_writable_schema(&self) -> Result<(), StorageError> {
         if let Some(ver) = self.newer_schema_version {
             return Err(StorageError::NewerSchemaReadOnly(ver));
@@ -699,7 +769,7 @@ impl Storage {
         self.db_write_ops.load(Ordering::Relaxed)
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
+    fn lock_conn_mutex(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
         match self.conn.lock() {
             Ok(guard) => Ok(guard),
             Err(poisoned) => {
@@ -712,6 +782,15 @@ impl Storage {
                 Ok(guard)
             }
         }
+    }
+
+    fn lock_conn(&self) -> Result<StorageConnGuard<'_>, StorageError> {
+        let gate = self
+            .checkpoint_gate
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let conn = self.lock_conn_mutex()?;
+        Ok(StorageConnGuard { _gate: gate, conn })
     }
 
     pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
@@ -1364,11 +1443,15 @@ impl Storage {
         if self.newer_schema_version.is_some() {
             return Ok(());
         }
+        let _checkpoint_gate = self
+            .checkpoint_gate
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         let attempts = max_attempts.max(1);
         let mut attempt = 0;
         loop {
             let outcome = {
-                let conn = self.lock_conn()?;
+                let conn = self.lock_conn_mutex()?;
                 let _ = conn.busy_timeout(per_attempt_busy_timeout);
                 let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
                     Ok((
@@ -4117,5 +4200,82 @@ mod tests {
                 platform_cipher_for_db_with_status(&db_path).expect("recreate key");
             assert!(missing_status.created_new_key);
         }
+    }
+
+    #[test]
+    fn test_newer_schema_version_skips_ddl_recreation_and_vacuum_failure_is_nonfatal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("future_schema_dropped_table.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        {
+            let store = Storage::open(&db_path, cipher.clone()).expect("init db");
+            drop(store);
+        }
+        {
+            let raw = Connection::open(&db_path).expect("raw sqlite");
+            raw.execute_batch(
+                "
+                DROP TABLE copy_lobby_cache;
+                PRAGMA user_version = 99;
+                ",
+            )
+            .expect("drop copy_lobby_cache in future schema");
+        }
+        let newer = Storage::open(&db_path, cipher).expect("open future schema");
+        assert_eq!(newer.newer_schema_version(), Some(99));
+        drop(newer);
+        {
+            let raw = Connection::open(&db_path).expect("raw sqlite verify");
+            let recreated: Option<String> = raw
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'copy_lobby_cache'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("query sqlite_master");
+            assert!(
+                recreated.is_none(),
+                "opening newer schema DB must NOT recreate dropped tables via CREATE TABLE IF NOT EXISTS"
+            );
+        }
+
+        // Verify incremental auto_vacuum VACUUM failure is non-fatal and preserves DB usability
+        let vac_conn = Connection::open_in_memory().expect("in-memory conn");
+        vac_conn
+            .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1); BEGIN IMMEDIATE;")
+            .expect("begin tx to force VACUUM failure");
+        try_enable_incremental_auto_vacuum(&vac_conn);
+        vac_conn.execute_batch("COMMIT;").expect("commit tx");
+        let count: i64 = vac_conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .expect("table still readable after VACUUM failure");
+        assert_eq!(count, 1);
+
+        // Verify PriceAlertRule with unknown future PriceCondition variant still loads & updates
+        let rule_db_path = dir.path().join("future_price_cond.sqlite3");
+        let rule_cipher = platform_cipher_for_db(&rule_db_path).expect("cipher");
+        {
+            let store = Storage::open(&rule_db_path, rule_cipher.clone()).expect("open");
+            drop(store);
+            let raw = Connection::open(&rule_db_path).expect("raw sqlite");
+            raw.execute(
+                "INSERT INTO price_alert_rules (id, created_at_ms, rule_json) VALUES (?1, ?2, ?3)",
+                params![
+                    "future-cond-1",
+                    1000i64,
+                    r#"{"id":"future-cond-1","symbol":"BTCUSDT","condition":"FutureTouchBand","target_price":90000.0,"note":"future","phone_call_enabled":false,"one_shot":true,"enabled":true,"triggered_at_ms":null,"created_at_ms":1000}"#,
+                ],
+            )
+            .expect("seed future condition rule");
+        }
+        let store = Storage::open(&rule_db_path, rule_cipher).expect("reopen");
+        let rules = store.list_price_alert_rules().expect("list rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "future-cond-1");
+        let updated = store
+            .mark_price_alert_rules_triggered_batch(&[("future-cond-1".into(), true, 2000)])
+            .expect("update triggered");
+        assert_eq!(updated, vec!["future-cond-1".to_string()]);
     }
 }

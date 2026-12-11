@@ -232,12 +232,19 @@ export interface SecretBatchEntry {
   value: string;
 }
 
+export interface FuturesMarketBackfillError {
+  symbol: string;
+  interval: string;
+  message: string;
+}
+
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   getOverlayTheme?(): Promise<ThemeMode>;
   getOverlayPendingAlerts?(): Promise<AlertEvent[]>;
   onAlertOverlaySync?(cb: (alerts: AlertEvent[]) => void): Promise<() => void>;
   saveSettings(settings: AppSettings): Promise<void>;
+  resetCorruptSettingsAndUnlock?(): Promise<AppSettings>;
   onSettingsUpdated?(cb: (settings: AppSettings) => void): Promise<() => void>;
   saveSecret(key: SecretKey, value: string): Promise<void>;
   saveSecretsBatch?(entries: SecretBatchEntry[]): Promise<void>;
@@ -269,6 +276,7 @@ export interface BcmBridge {
   getAnomalyRuleConfig(): Promise<AnomalyRuleConfig>;
   getAnomalyWsStatus?(): Promise<AnomalyWsStatus>;
   saveAnomalyRuleConfig(config: AnomalyRuleConfig): Promise<AnomalyRuleConfig>;
+  resetCorruptAnomalyConfigAndUnlock?(): Promise<AnomalyRuleConfig>;
   listPriceAlertRules(): Promise<PriceAlertRule[]>;
   upsertPriceAlertRule(rule: PriceAlertRule): Promise<PriceAlertRule[]>;
   deletePriceAlertRule(id: string): Promise<PriceAlertRule[]>;
@@ -287,6 +295,7 @@ export interface BcmBridge {
   onFuturesMarkPriceUpdate(cb: (upd: FuturesMarkPriceUpdate) => void): Promise<() => void>;
   onFuturesWsStatus?(cb: (status: FuturesWsStatus) => void): Promise<() => void>;
   onFuturesMarketBackfill?(cb: (snap: FuturesMarketSnapshot) => void): Promise<() => void>;
+  onFuturesMarketBackfillError?(cb: (err: FuturesMarketBackfillError) => void): Promise<() => void>;
 
   querySquareFeed(query: SquareFeedQuery, force?: boolean): Promise<SquareFeedPage>;
   getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;
