@@ -40,7 +40,7 @@
 | **合约看盘 & 仓位对照** | 官方网页卡顿冗余、跟单仓位靠手算、实盘易跟偏 | 1:1 币安深/浅原皮、多周期实盘 K 线、同屏叠加带单员均价/强平线与 8 档清算磁吸带、一键等比算仓与个人只读 API 仓位对照 |
 | **隐藏带单仓位穿透** | 带单员隐藏持仓看不清真实风险 | 基于公开历史成交与平仓锚点回放还原净持仓、展示**标称/静态名义/实时有效**三口径杠杆与 `15s` 拆单时间线 |
 | **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
-| **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 6 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
+| **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 6 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动/裸K结构）：历史回测、本地模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
 | **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS 安装包）与 macOS（`.app`）支持端内签名自动更新（Linux、Android 移动端与 Windows 便携版提供只读版本提醒） |
 
@@ -78,7 +78,7 @@
 
 ### 3. 量化策略引擎（历史回测 · 模拟盘 · Testnet 托管 · 链上金狗雷达）
 
-支持 6 套确定性策略预设（含自适应状态切换、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地模拟盘与 `testnet.binancefuture.com` 自动托管、硬风控卫士底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、**链上 P 小将 · 枯坐抓金狗**多链纯模拟雷达与一键全平。
+支持 6 套确定性策略预设（含自适应状态切换、趋势突破、均值回归、浮盈滚仓、熬鹰事件驱动与裸K结构）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地模拟盘与 `testnet.binancefuture.com` 自动托管、硬风控卫士底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、**链上 P 小将 · 枯坐抓金狗**多链纯模拟雷达与一键全平。
 
 <p align="center">
   <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比、模拟盘托管与链上金狗雷达">
@@ -147,13 +147,14 @@ flowchart TB
     IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)<br/>后台轮询 · 端内签名在线更新"]
     CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓 · 个人只读 API 仓位对照"]
     ANOM["bcm-anomaly<br/>短线精灵 10 类异动 · 8档清算磁吸带 · 价格预警"]
-    STRAT["bcm-strategy<br/>5套量化回测 · 模拟盘 · Testnet · 「链上 P 小将 · 枯坐抓金狗」"]
+    STRAT["bcm-strategy<br/>6套量化回测 · 模拟盘 · Testnet · 「链上 P 小将 · 枯坐抓金狗」"]
     NET["bcm-binance<br/>多镜像连接池 · 418退避 · WebSocket实时流"]
     NOTIFY["bcm-notify<br/>多通道通知（含 ntfy）· 5分钟冷却防轰炸锁"]
     DB["bcm-storage<br/>SQLite WAL · Win32 DPAPI / ChaCha20-Poly1305"]
+    ANDROID["tauri-plugin-bcm-android<br/>Android 13+ 通知权限与前台保活服务"]
 
     UI <--> IPC
-    IPC --> CORE & ANOM & STRAT & NET & NOTIFY & DB
+    IPC --> CORE & ANOM & STRAT & NET & NOTIFY & DB & ANDROID
 ```
 
 - 详细子系统与数据表设计见 [docs/subsystems/README.md](./docs/subsystems/README.md)
@@ -164,7 +165,7 @@ flowchart TB
 ## 本地开发与构建
 
 ```powershell
-# 1. 安装前端依赖（需 Node.js >= 20 与 Rust stable）
+# 1. 安装前端依赖（需 Node.js >= 22.12 与 Rust stable）
 npm install
 
 # 2. 启动桌面开发热更新
@@ -174,9 +175,10 @@ npm run tauri:dev
 pwsh -NoProfile -File ./scripts/check.ps1 -Fast
 pwsh -NoProfile -File ./scripts/check.ps1
 
-# 4. 打包当前平台正式版（Linux 需先安装 libwebkit2gtk-4.1-dev / libgtk-3-dev / libayatana-appindicator3-dev / librsvg2-dev / patchelf / build-essential / pkg-config）
-# 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，PowerShell 下也可通过 ConvertTo-Json 构造参数：
-# $cfg = @{ version = "<x.y.z>" } | ConvertTo-Json -Compress; npm run tauri:build -- -c $cfg
+# 4. 打包当前平台正式版（Linux 需先安装 libwebkit2gtk-4.1-dev / libgtk-3-dev / libayatana-appindicator3-dev / librsvg2-dev / patchelf / build-essential / pkg-config / file）
+# 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号：
+# PowerShell: $cfg = @{ version = "<x.y.z>" } | ConvertTo-Json -Compress; npm run tauri:build -- -c $cfg
+# macOS / Linux (bash / zsh): CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "<x.y.z>"); npm run tauri:build -- -c "$CFG_JSON"
 npm run tauri:build
 ```
 

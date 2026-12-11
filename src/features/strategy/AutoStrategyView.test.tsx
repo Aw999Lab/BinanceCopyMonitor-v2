@@ -542,7 +542,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     }
 
     // Section cards follow taste/binance 16px card radius and yellow CTA buttons follow 8px button radius
-    const section1 = screen.getByText(/1\. 五套策略历史回测横向对比/).closest('section') as HTMLElement;
+    const section1 = screen.getByText(/1\. 六套策略历史回测横向对比/).closest('section') as HTMLElement;
     expect(section1.style.borderRadius).toBe('16px');
     const yellowBtns = Array.from(container.querySelectorAll('button.bn-btn-yellow')) as HTMLButtonElement[];
     expect(yellowBtns.length).toBeGreaterThan(0);

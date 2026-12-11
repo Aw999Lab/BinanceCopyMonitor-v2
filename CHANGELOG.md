@@ -4,6 +4,11 @@
 
 ## 最近版本
 
+### [v0.5.34](https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.34)（2026-12-11）
+- 前置 `BCM_PROFILE` 沙盒与 `WEBVIEW2_USER_DATA_FOLDER` 隔离，加固后台引擎 panic 监督重启、SQLite 高频批写与互斥锁中毒自愈
+- 统一 `bcm-core` / 前端外链白名单与广场时间戳/`f64` 非有限值边界防护，修复 Web Audio 提示音解锁与即时停震
+- 修复移动端清算磁吸墙与顶部行情条横向溢出、非调试模式隐藏顶栏测试按钮，并同步完善构建缓存与发版流水线
+
 ### [v0.5.33](https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.33)（2026-12-11）
 - 修复跨端系统代理识别与在线更新 `302` 重定向跳转问题
 - 加固弱网下单容错、本地存储自愈与策略持仓对账精度

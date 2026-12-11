@@ -1,3 +1,5 @@
+> **历史归档提示**：本文档为 2026-12-04 里程碑 M2 实施计划（早期仅覆盖 Windows + Android 双端），当前已演进为 Windows / macOS / Linux / Android 四端架构与 6 套量化策略预设；最新代码结构与不变量请以 [`README.md`](../../../README.md) 与 [`docs/subsystems/README.md`](../../subsystems/README.md) 为准。
+
 # M2: Copy-Trading Lobby, 1:1 Lead Trader Detail, Hidden-Position Penetration, Three-Tier Leverage & Visual Operation Timeline Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

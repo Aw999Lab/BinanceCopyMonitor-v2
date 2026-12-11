@@ -8,6 +8,11 @@ import codeStandardsMd from '../docs/code-standards.md?raw';
 import dogfoodMd from '../docs/dogfood.md?raw';
 import lessonsMd from '../LESSONS.md?raw';
 import uiTokensMd from '../docs/ui-spec/binance-extracted-tokens.md?raw';
+import superpowerSpecMd from '../docs/superpowers/specs/2026-12-03-binance-fusion-terminal-design.md?raw';
+import superpowerM1Md from '../docs/superpowers/plans/2026-12-04-m1-foundation-network-notify.md?raw';
+import superpowerM2Md from '../docs/superpowers/plans/2026-12-04-m2-copy-trading-penetration-timeline.md?raw';
+import superpowerM3Md from '../docs/superpowers/plans/2026-12-04-m3-short-term-elf-coinglass-phone-alerts.md?raw';
+import visualPrototypeHtml from '../docs/prototypes/visual-terminal-prototype.html?raw';
 import bugReportYml from '../.github/ISSUE_TEMPLATE/bug_report.yml?raw';
 import prTemplateMd from '../.github/pull_request_template.md?raw';
 import tasteIndexHtml from '../taste/binance/index.html?raw';
@@ -67,6 +72,7 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(downloadSection).not.toContain('ci.yml');
     expect(downloadSection).not.toContain('cargo check');
     expect(readmeMd).toContain('./CHANGELOG.md');
+    expect(changelogMd).toContain('v0.5.34');
     expect(changelogMd).toContain('v0.5.33');
     expect(readmeMd).toContain('*-linux-amd64.deb');
     expect(readmeMd).toContain('`*-linux-amd64`');
@@ -77,21 +83,26 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toContain('~/Library/Application Support/com.bcm.terminal');
     expect(readmeMd).toContain('~/.local/share/com.bcm.terminal');
 
-    // CI coverage wording & updater/SmartScreen/build command accuracy (#467)
+    // CI coverage wording & updater/SmartScreen/build command accuracy (#467, #586)
     expect(readmeMd).not.toContain('每次发版均通过 Windows / macOS / Linux / Android 四端 CI 质量门禁');
     expect(readmeMd).not.toMatch(/Windows（[^）]*MSI[^）]*）/i);
     expect(readmeMd).toMatch(/Linux.*Android.*Windows\s*便携版.*只读版本提醒/);
     expect(readmeMd).toContain('SmartScreen');
     expect(readmeMd).toContain('更多信息');
     expect(readmeMd).toContain('仍要运行');
+    expect(readmeMd).toContain('Node.js >= 22.12');
+    expect(readmeMd).not.toContain('Node.js >= 20');
     expect(readmeMd).toContain('libwebkit2gtk-4.1-dev');
     expect(readmeMd).not.toMatch(/(?<!lib)webkit2gtk-4\.1(?!-dev)/);
+    expect(readmeMd).toContain('pkg-config / file');
     expect(readmeMd).not.toMatch(/npm run tauri:build -- -c '\{"version"/);
     expect(readmeMd).toContain('ConvertTo-Json -Compress');
-    expect(readmeMd).toMatch(/STRAT\["bcm-strategy<br\/>[^"]*「链上 P 小将 · 枯坐抓金狗」"\]/);
+    expect(readmeMd).toContain('CFG_JSON=$(node -e');
+    expect(readmeMd).toContain('tauri-plugin-bcm-android');
+    expect(readmeMd).toMatch(/STRAT\["bcm-strategy<br\/>6套量化回测[^"]*「链上 P 小将 · 枯坐抓金狗」"\]/);
   });
 
-  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467, #537)', () => {
+  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467, #537, #586)', () => {
     expect(contributorsMd).toContain('简体中文');
     expect(dogfoodMd).toMatch(/Hard-Blocked Outbound Channels[\s\S]*ntfy/);
     expect(dogfoodMd).toMatch(/macOS[\s\S]*Linux/);
@@ -99,13 +110,17 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(dogfoodMd).toMatch(/WKWebView|WebKitGTK/);
     expect(dogfoodMd).toContain('BinanceCopyMonitor-v2-darwin-');
     expect(dogfoodMd).toContain('BinanceCopyMonitor-v2-linux-');
+    expect(dogfoodMd).not.toContain('sha1(scenario + assertion + version)');
+    expect(dogfoodMd).toContain('${scenario}:${assertion}');
     expect(codeStandardsMd).toMatch(
       /attach the `layoutScore`[^.\n]*in the PR description or fast-lane commit \/ Issue verification comment/,
     );
+    expect(codeStandardsMd).toContain('npm run build:vite');
+    expect(codeStandardsMd).not.toMatch(/\bnpm run build\b(?!:)/);
     expect(lessonsMd).not.toMatch(/branched from `origin\/main`, open a PR, and merge via `gh pr merge/);
   });
 
-  it('keeps docs/subsystems/README.md, UI tokens spec, GitHub templates, and taste canvas synchronized', () => {
+  it('keeps docs/subsystems/README.md, UI tokens spec, archived docs, GitHub templates, and taste canvas synchronized', () => {
     expect(subsystemsReadmeMd).toContain('10 anomaly types');
     expect(subsystemsReadmeMd).toContain('6 quant presets');
     expect(subsystemsReadmeMd).toContain('6-tab');
@@ -113,6 +128,17 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
 
     expect(uiTokensMd).toContain('6-Tab');
     expect(uiTokensMd).not.toContain('5-Tab');
+    expect(uiTokensMd).toMatch(/--color-SecondaryText[^#\n]*#b7bdc6/i);
+
+    for (const archivedDoc of [
+      superpowerSpecMd,
+      superpowerM1Md,
+      superpowerM2Md,
+      superpowerM3Md,
+      visualPrototypeHtml,
+    ]) {
+      expect(archivedDoc.slice(0, 600)).toContain('历史归档');
+    }
 
     expect(bugReportYml).toContain('链上金狗雷达');
     expect(bugReportYml).not.toContain('v0.5.15');

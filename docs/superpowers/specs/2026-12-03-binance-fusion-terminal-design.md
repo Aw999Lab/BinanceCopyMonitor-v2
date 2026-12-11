@@ -1,3 +1,5 @@
+> **历史归档提示**：本文档为 2026-12-03 立项阶段设计规格（当时仅规划 Windows + Android 双端），当前项目已演进为 Windows / macOS / Linux / Android 四端原生架构与 6 套量化策略预设；最新架构、端内功能与子系统边界请以 [`README.md`](../../../README.md) 与 [`docs/subsystems/README.md`](../../subsystems/README.md) 为准。
+
 # 魔改增强版币安桌面终端（BinanceCopyMonitor v2）设计规格书
 
 - **日期**：2026-12-03

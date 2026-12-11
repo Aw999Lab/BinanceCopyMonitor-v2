@@ -13,7 +13,7 @@
   - `--color-InputLine` / `--color-TagBg`（虚线下划线、次级边框）：`#434C5A`
 - **文字与语义色**：
   - `--color-PrimaryText`：`#EAECEF`
-  - `--color-SecondaryText`：`#929AA5`
+  - `--color-SecondaryText`：`#b7bdc6`（已自早期 `#929AA5` 在 `src/design-system/base-tokens.css` 对齐暗色可读性）
   - `--color-TertiaryText` / `--color-IconNormal`：`#707A8A`
   - `--color-BtnBg`（主按钮黄）：`#FCD535`（按钮文字 `#202630`）
   - `--color-PrimaryYellow`：`#F0B90B`

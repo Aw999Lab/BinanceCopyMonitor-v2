@@ -26,7 +26,7 @@ Launching the packaged binary (`binance-copy-monitor.exe` on Windows, `BCM Termi
 - [`scripts/dogfood/ensure-sandbox.ps1`](../scripts/dogfood/ensure-sandbox.ps1): Ensures the latest portable binary is downloaded and running in sandbox mode, outputting `{ port, pid, tag, sandbox }` (or `{ status: "cdp-unsupported", platform, ... }` on macOS/Linux when native WebView does not expose CDP).
 - [`scripts/dogfood/drive.mjs`](../scripts/dogfood/drive.mjs): Single-action CDP CLI (`elements`, `click-index`, `click-text`, `type`, `press`, `scroll`, `text`, `shot`, `viewport`, `perf`) for the AI User loop.
 - [`scripts/dogfood/run.ps1`](../scripts/dogfood/run.ps1): Runs Portable + Sandbox by default; on macOS/Linux without CDP, records `status = "cdp-unsupported"` and exits `0` after launch-smoke passes without filing false issues; on Windows, checks for the `试用分身` badge (exiting `0` with `sandbox-unsupported` on older releases), executes `scenarios/*.mjs`, asserts sandbox PID survival, and invokes `file-issues.mjs`.
-- [`scripts/dogfood/file-issues.mjs`](../scripts/dogfood/file-issues.mjs): Deduplicates failures by `sha1(scenario + assertion + version).slice(0, 12)` and scrubs local paths/usernames via `lib/redact.mjs`.
+- [`scripts/dogfood/file-issues.mjs`](../scripts/dogfood/file-issues.mjs): Deduplicates failures across versions by ``sha1(`${scenario}:${assertion}`).slice(0, 12)`` and scrubs local paths/usernames via `lib/redact.mjs`.
 - [`scripts/dogfood/register-task.ps1`](../scripts/dogfood/register-task.ps1): Registers the 15-minute `BCM Dogfood` Windows Scheduled Task using system `pwsh` (exits `2` with `BLOCKED` and manual `pwsh -NoProfile -File scripts/dogfood/run.ps1` guidance on macOS/Linux).
 
 ## How to Run Manually

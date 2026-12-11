@@ -2630,7 +2630,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
     expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
 
-    // 1) Run 5-preset backtest comparison
+    // 1) Run 6-preset backtest comparison
     await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
     expect(bridge.compareStrategyPresets).toHaveBeenCalledWith(
       'BTCUSDT',
