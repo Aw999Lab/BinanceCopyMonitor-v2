@@ -47,12 +47,26 @@ impl<'de> Deserialize<'de> for AnomalyKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum PriceCondition {
     CrossAbove,
     CrossBelow,
+}
+
+impl<'de> Deserialize<'de> for PriceCondition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("CrossAbove", Self::CrossAbove),
+                ("CrossBelow", Self::CrossBelow),
+            ],
+            Self::CrossAbove,
+            "PriceCondition",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3211,5 +3225,13 @@ mod tests {
             serde_json::from_str(r#""FutureOrderbookSpoof""#).expect("unknown AnomalyKind");
         assert_eq!(parsed, AnomalyKind::RapidPump);
         assert!(serde_json::from_str::<AnomalyKind>("123").is_err());
+    }
+
+    #[test]
+    fn test_price_condition_unknown_variant_falls_back_cleanly() {
+        let parsed: PriceCondition =
+            serde_json::from_str(r#""TouchBand""#).expect("unknown PriceCondition");
+        assert_eq!(parsed, PriceCondition::CrossAbove);
+        assert!(serde_json::from_str::<PriceCondition>("123").is_err());
     }
 }

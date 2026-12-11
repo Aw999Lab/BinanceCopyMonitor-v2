@@ -25,7 +25,8 @@ pub use endpoints::{
 pub use ws_ticker::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, parse_anomaly_ws_frame,
     parse_futures_market_ws_frame, parse_mini_ticker_frame, reset_ws_prefer_fallback_proxy,
-    sanitize_ws_endpoint_label, sanitize_ws_error, spawn_anomaly_ws_stream,
+    sanitize_ws_endpoint_label, sanitize_ws_error, sanitize_ws_error_with_context,
+    spawn_anomaly_ws_stream,
     spawn_anomaly_ws_stream_with_idle_timeout, spawn_anomaly_ws_stream_with_idle_timeout_and_status,
     spawn_anomaly_ws_stream_with_status, spawn_futures_market_ws_stream,
     spawn_futures_market_ws_stream_with_idle_and_status, spawn_futures_market_ws_stream_with_status,

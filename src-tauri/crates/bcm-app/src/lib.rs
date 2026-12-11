@@ -741,10 +741,16 @@ where
 }
 
 #[cfg(desktop)]
-fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) -> bool {
+pub(crate) fn ensure_desktop_tray<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> bool {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+    if app.tray_by_id("main-tray").is_some() {
+        return true;
+    }
     let Ok(show_item) = MenuItem::with_id(app, "show_main", "显示主界面", true, None::<&str>) else {
         return false;
     };
@@ -755,7 +761,7 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
         return false;
     };
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .tooltip("BCM Terminal")
         .on_tray_icon_event(|tray, event| {
@@ -789,6 +795,11 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
             false
         }
     }
+}
+
+#[cfg(desktop)]
+fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) -> bool {
+    ensure_desktop_tray(app.handle(), shutdown)
 }
 
 #[cfg(desktop)]
@@ -1288,6 +1299,8 @@ pub fn run() {
             commands::install_app_update,
             commands::get_runtime_profile,
             commands::retry_open_persistent_db,
+            commands::reset_corrupt_settings_and_unlock,
+            commands::reset_corrupt_anomaly_config_and_unlock,
             commands::get_strategy_state,
             commands::save_strategy_config,
             commands::run_strategy_backtest,
@@ -1342,13 +1355,15 @@ pub fn run() {
         }
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
-                if let Err(err) = shutdown_and_checkpoint_storage_bounded(
-                    &state.shutdown,
-                    state.active_storage(),
-                    Duration::from_millis(60),
-                    Duration::from_millis(800),
-                ) {
-                    eprintln!("[bcm-app] exit WAL checkpoint warning: {err}");
+                if !state.exit_checkpoint_completed.swap(true, Ordering::SeqCst) {
+                    if let Err(err) = shutdown_and_checkpoint_storage_bounded(
+                        &state.shutdown,
+                        state.active_storage(),
+                        Duration::from_millis(60),
+                        Duration::from_millis(800),
+                    ) {
+                        eprintln!("[bcm-app] exit WAL checkpoint warning: {err}");
+                    }
                 }
             }
         }

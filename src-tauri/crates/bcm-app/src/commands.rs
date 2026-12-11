@@ -830,11 +830,13 @@ pub struct AppCoreState {
     pub futures_sub_seq: AtomicU64,
     pub futures_stream_gen: Arc<AtomicU64>,
     pub futures_ws_status_tx: watch::Sender<FuturesWsStatus>,
+    pub futures_status_emit_lock: Arc<Mutex<()>>,
     pub futures_stream_lock: tokio::sync::Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_stream_gen: Arc<AtomicU64>,
+    pub anomaly_status_emit_lock: Arc<Mutex<()>>,
     pub ws_stream_lock: tokio::sync::Mutex<()>,
     pub network_epoch: AtomicU64,
     pub network_epoch_notify: Arc<Notify>,
@@ -844,6 +846,7 @@ pub struct AppCoreState {
     pub last_popup_at_ms: Mutex<i64>,
     pub(crate) android_notif_dedup: Mutex<AndroidNotificationDedup>,
     pub shutdown: CancellationToken,
+    pub exit_checkpoint_completed: AtomicBool,
     pub update_install_in_flight: AtomicBool,
     pub prefer_system_updater: AtomicBool,
     pub sandbox: AtomicBool,
@@ -868,10 +871,13 @@ pub struct AppCoreState {
     pub meme_cycle_lock: tokio::sync::Mutex<()>,
     pub meme_op_lock: tokio::sync::Mutex<()>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
+    pub db_reconnect_lock: tokio::sync::Mutex<()>,
     pub square_bookmark_lock: Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
     pub price_alert_rules_cache: StdRwLock<Arc<Vec<PriceAlertRule>>>,
+    pub price_alert_rules_op_lock: Mutex<()>,
+    pub pending_price_rule_updates: Mutex<HashMap<String, (bool, i64)>>,
     pub alert_dispatch_queue_sem: Arc<tokio::sync::Semaphore>,
     pub alert_dispatch_sem: Arc<tokio::sync::Semaphore>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
@@ -996,11 +1002,48 @@ where
     }
 }
 
+#[cfg(test)]
 fn spawn_anomaly_status_forwarder(
+    local_status_rx: watch::Receiver<AnomalyWsStatus>,
+    global_status_tx: watch::Sender<AnomalyWsStatus>,
+    gen_arc: Arc<AtomicU64>,
+    stream_gen: u64,
+    cancel: CancellationToken,
+) {
+    let emit_lock = Arc::new(Mutex::new(()));
+    spawn_anomaly_status_forwarder_with_lock(
+        local_status_rx,
+        global_status_tx,
+        gen_arc,
+        stream_gen,
+        emit_lock,
+        cancel,
+    );
+}
+
+fn try_publish_futures_ws_status_with_lock<F: FnOnce(&FuturesWsStatus)>(
+    emit_lock: &Mutex<()>,
+    gen_arc: &AtomicU64,
+    stream_gen: u64,
+    global_status_tx: &watch::Sender<FuturesWsStatus>,
+    status: FuturesWsStatus,
+    on_publish: F,
+) -> bool {
+    let _emit_guard = emit_lock.lock().unwrap_or_else(|p| p.into_inner());
+    if gen_arc.load(Ordering::SeqCst) != stream_gen {
+        return false;
+    }
+    global_status_tx.send_replace(status.clone());
+    on_publish(&status);
+    true
+}
+
+fn spawn_anomaly_status_forwarder_with_lock(
     mut local_status_rx: watch::Receiver<AnomalyWsStatus>,
     global_status_tx: watch::Sender<AnomalyWsStatus>,
     gen_arc: Arc<AtomicU64>,
     stream_gen: u64,
+    emit_lock: Arc<Mutex<()>>,
     cancel: CancellationToken,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -1009,10 +1052,11 @@ fn spawn_anomaly_status_forwarder(
                 biased;
                 _ = cancel.cancelled() => break,
                 res = local_status_rx.changed() => {
-                    if res.is_err() || gen_arc.load(Ordering::SeqCst) != stream_gen {
+                    if res.is_err() {
                         break;
                     }
                     let st = local_status_rx.borrow_and_update().clone();
+                    let _emit_guard = emit_lock.lock().unwrap_or_else(|p| p.into_inner());
                     if gen_arc.load(Ordering::SeqCst) != stream_gen {
                         break;
                     }
@@ -1496,28 +1540,60 @@ impl AppCoreState {
             Err(err) => {
                 settings_persistence_locked = true;
                 let mut backed_up_note = false;
+                let mut raw_opt: Option<String> = None;
                 if matches!(err, bcm_storage::StorageError::Json(_)) {
                     match storage.load_raw_settings_json() {
-                        Ok(Some(raw)) => match storage.save_corrupt_backup("kv_settings", &raw) {
-                            Ok(()) => backed_up_note = true,
-                            Err(be) => {
-                                eprintln!("[bcm-app] failed to backup corrupt kv_settings: {be}");
+                        Ok(Some(raw)) => {
+                            if storage.save_corrupt_backup("kv_settings", &raw).is_ok() {
+                                backed_up_note = true;
+                            } else {
+                                eprintln!("[bcm-app] failed to backup corrupt kv_settings");
                             }
-                        },
+                            raw_opt = Some(raw);
+                        }
                         Ok(None) => {}
                         Err(re) => {
                             eprintln!("[bcm-app] failed to read raw kv_settings for backup: {re}");
                         }
                     }
                 }
-                let msg = if backed_up_note {
-                    format!("启动读取基础配置失败（已备份原配置并锁定磁盘写回，回退内存默认值）: {err}")
+                let has_custom_proxy_secret =
+                    storage.has_secret("custom_proxy_url").unwrap_or(false);
+                let inferred_proxy_mode = if has_custom_proxy_secret
+                    || raw_opt.as_deref().is_some_and(|r| {
+                        r.contains("\"custom_proxy\"") || r.contains("CustomProxy")
+                    }) {
+                    custom_proxy_secret_locked = true;
+                    ProxyMode::CustomProxy {
+                        url: String::new(),
+                    }
+                } else if raw_opt.as_deref().is_some_and(|r| {
+                    r.contains("\"system_proxy\"") || r.contains("SystemProxy")
+                }) {
+                    ProxyMode::SystemProxy
                 } else {
-                    format!("启动读取基础配置失败（已回退内存默认值并锁定磁盘写回以保护原数据）: {err}")
+                    ProxyMode::DirectFirstAuto
+                };
+                let proxy_note = match &inferred_proxy_mode {
+                    ProxyMode::CustomProxy { .. } => "；已保留强制自定义代理 Fail-Closed 隔离保护，请确认重置基础配置后恢复",
+                    ProxyMode::SystemProxy => "；已保留跟随系统代理隔离保护，请核对后确认重置解锁",
+                    ProxyMode::DirectFirstAuto => "；若您此前启用过强制代理隔离，当前已暂退回默认模式，请核对「免梯网络」后确认重置解锁",
+                };
+                let msg = if backed_up_note {
+                    format!(
+                        "启动读取基础配置失败（已备份原配置并锁定磁盘写回，回退内存默认值{proxy_note}）: {err}"
+                    )
+                } else {
+                    format!(
+                        "启动读取基础配置失败（已回退内存默认值并锁定磁盘写回以保护原数据{proxy_note}）: {err}"
+                    )
                 };
                 eprintln!("[bcm-app] {msg}");
                 warnings.push(msg);
-                AppSettings::default()
+                AppSettings {
+                    proxy_mode: inferred_proxy_mode,
+                    ..AppSettings::default()
+                }
             }
         };
 
@@ -1731,11 +1807,13 @@ impl AppCoreState {
             futures_sub_seq: AtomicU64::new(0),
             futures_stream_gen: Arc::new(AtomicU64::new(0)),
             futures_ws_status_tx,
+            futures_status_emit_lock: Arc::new(Mutex::new(())),
             futures_stream_lock: tokio::sync::Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             anomaly_ws_cancel: Mutex::new(None),
             anomaly_stream_gen: Arc::new(AtomicU64::new(0)),
+            anomaly_status_emit_lock: Arc::new(Mutex::new(())),
             ws_stream_lock: tokio::sync::Mutex::new(()),
             network_epoch: AtomicU64::new(0),
             network_epoch_notify: Arc::new(Notify::new()),
@@ -1745,6 +1823,7 @@ impl AppCoreState {
             last_popup_at_ms: Mutex::new(0),
             android_notif_dedup: Mutex::new(AndroidNotificationDedup::default()),
             shutdown: CancellationToken::new(),
+            exit_checkpoint_completed: AtomicBool::new(false),
             update_install_in_flight: AtomicBool::new(false),
             prefer_system_updater: AtomicBool::new(false),
             sandbox: AtomicBool::new(false),
@@ -1769,10 +1848,13 @@ impl AppCoreState {
             meme_cycle_lock: tokio::sync::Mutex::new(()),
             meme_op_lock: tokio::sync::Mutex::new(()),
             save_settings_lock: tokio::sync::Mutex::new(()),
+            db_reconnect_lock: tokio::sync::Mutex::new(()),
             square_bookmark_lock: Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
             price_alert_rules_cache: StdRwLock::new(Arc::new(initial_price_rules)),
+            price_alert_rules_op_lock: Mutex::new(()),
+            pending_price_rule_updates: Mutex::new(HashMap::new()),
             alert_dispatch_queue_sem: Arc::new(tokio::sync::Semaphore::new(64)),
             alert_dispatch_sem: Arc::new(tokio::sync::Semaphore::new(8)),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
@@ -1850,6 +1932,10 @@ impl AppCoreState {
         &self,
         app_version: &str,
     ) -> Result<RuntimeProfileInfo, String> {
+        let _reconnect_guard = self.db_reconnect_lock.lock().await;
+        if !self.db_degraded.load(Ordering::SeqCst) {
+            return Ok(self.get_runtime_profile_info_with_version(app_version));
+        }
         let Some(target_path) = self
             .db_path
             .read()
@@ -1953,8 +2039,15 @@ impl AppCoreState {
             *ac = anomaly_cfg;
         }
         {
+            let _rules_op = self
+                .price_alert_rules_op_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut pr = self.price_alert_rules_cache.write().unwrap_or_else(|p| p.into_inner());
             *pr = Arc::new(price_rules);
+            if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+                pending.clear();
+            }
         }
         {
             let mut wt = self.watched_traders_cache.write().unwrap_or_else(|p| p.into_inner());
@@ -3087,8 +3180,8 @@ impl AppCoreState {
             *guard = Some(child_cancel.clone());
         }
 
-        let stream_gen = self.futures_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let stream_gen_arc = self.futures_stream_gen.clone();
+        let status_emit_lock = self.futures_status_emit_lock.clone();
         let initial_ws_status = FuturesWsStatus {
             symbol: symbol.clone(),
             interval: interval.clone(),
@@ -3096,8 +3189,14 @@ impl AppCoreState {
             reconnecting: true,
             ..Default::default()
         };
-        self.futures_ws_status_tx
-            .send_replace(initial_ws_status.clone());
+        let stream_gen = {
+            let _emit_guard = status_emit_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let next_gen = self.futures_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            self.futures_ws_status_tx
+                .send_replace(initial_ws_status.clone());
+            let _ = app.emit("futures-ws-status", &initial_ws_status);
+            next_gen
+        };
         let (local_status_tx, mut local_status_rx) = watch::channel(initial_ws_status.clone());
         let (public_status_tx, mut public_status_rx) = watch::channel(initial_ws_status);
 
@@ -3151,9 +3250,6 @@ impl AppCoreState {
                 if !changed {
                     break;
                 }
-                if status_gen_arc.load(Ordering::SeqCst) != stream_gen {
-                    break;
-                }
                 let market_st = local_status_rx.borrow_and_update().clone();
                 let pub_st = public_status_rx.borrow_and_update().clone();
                 let mut st = market_st.clone();
@@ -3168,8 +3264,18 @@ impl AppCoreState {
                 if st.last_error.is_none() && !pub_st.connected {
                     st.last_error = pub_st.last_error.clone();
                 }
-                global_status_tx.send_replace(st.clone());
-                let _ = status_app.emit("futures-ws-status", &st);
+                if !try_publish_futures_ws_status_with_lock(
+                    &status_emit_lock,
+                    &status_gen_arc,
+                    stream_gen,
+                    &global_status_tx,
+                    st,
+                    |published| {
+                        let _ = status_app.emit("futures-ws-status", published);
+                    },
+                ) {
+                    break;
+                }
 
                 let market_needs_backfill = should_trigger_futures_backfill(
                     market_st.connected,
@@ -3228,6 +3334,18 @@ impl AppCoreState {
                                 let _ = app_bf.emit("futures-depth-update", &snap.depth);
                             }
                             let _ = app_bf.emit("futures-market-backfill", &snap);
+                        } else if !cancel_bf.is_cancelled()
+                            && gen_bf.load(Ordering::SeqCst) == stream_gen
+                            && seq_guard.load(Ordering::SeqCst) == my_bf_seq
+                        {
+                            let _ = app_bf.emit(
+                                "futures-market-backfill-error",
+                                serde_json::json!({
+                                    "symbol": sym_bf,
+                                    "interval": int_bf,
+                                    "message": "重连补帧多次重试失败，当前 K 线或盘口可能存在短时缺口，请手动刷新",
+                                }),
+                            );
                         }
                     });
                 }
@@ -3494,7 +3612,22 @@ impl AppCoreState {
             }
             *guard = Some(child_cancel.clone());
         }
-        let stream_gen = self.anomaly_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (stream_gen, initial_status) = {
+            let _emit_guard = self
+                .anomaly_status_emit_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let next_gen = self.anomaly_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let initial_status = AnomalyWsStatus {
+                connected: false,
+                using_proxy: false,
+                connected_at_ms: None,
+                last_error: None,
+                ..self.anomaly_ws_status_tx.borrow().clone()
+            };
+            self.anomaly_ws_status_tx.send_replace(initial_status.clone());
+            (next_gen, initial_status)
+        };
         let gen_arc = self.anomaly_stream_gen.clone();
         let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
             .iter()
@@ -3504,20 +3637,13 @@ impl AppCoreState {
             let cfg = self.get_anomaly_config_cached();
             (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
         };
-        let initial_status = AnomalyWsStatus {
-            connected: false,
-            using_proxy: false,
-            connected_at_ms: None,
-            last_error: None,
-            ..self.anomaly_ws_status_tx.borrow().clone()
-        };
-        self.anomaly_ws_status_tx.send_replace(initial_status.clone());
         let (local_status_tx, local_status_rx) = watch::channel(initial_status);
-        spawn_anomaly_status_forwarder(
+        spawn_anomaly_status_forwarder_with_lock(
             local_status_rx,
             self.anomaly_ws_status_tx.clone(),
             gen_arc,
             stream_gen,
+            self.anomaly_status_emit_lock.clone(),
             child_cancel.clone(),
         );
         std::mem::drop(spawn_anomaly_ws_stream_with_status(
@@ -3699,19 +3825,27 @@ impl AppCoreState {
         clean.symbol = sym.to_ascii_uppercase();
         clean.note = rule.note.trim().to_string();
 
-        let cache = self
-            .price_alert_rules_cache
-            .read()
+        let _op_guard = self
+            .price_alert_rules_op_lock
+            .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let is_existing = cache.iter().any(|r| r.id == clean.id);
-        if !is_existing && cache.len() >= MAX_PRICE_ALERT_RULES {
-            return Err(format!("最多可配置 {MAX_PRICE_ALERT_RULES} 条价格预警规则"));
+        {
+            let cache = self
+                .price_alert_rules_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let is_existing = cache.iter().any(|r| r.id == clean.id);
+            if !is_existing && cache.len() >= MAX_PRICE_ALERT_RULES {
+                return Err(format!("最多可配置 {MAX_PRICE_ALERT_RULES} 条价格预警规则"));
+            }
         }
-        drop(cache);
 
         self.active_storage()
             .upsert_price_alert_rule(&clean)
             .map_err(|e| e.to_string())?;
+        if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+            pending.remove(&clean.id);
+        }
 
         let mut cache = self
             .price_alert_rules_cache
@@ -3816,10 +3950,17 @@ impl AppCoreState {
 
     pub fn delete_price_alert_rule_sync(&self, id: &str) -> Result<Vec<PriceAlertRule>, String> {
         self.ensure_db_writable()?;
+        let _op_guard = self
+            .price_alert_rules_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.active_storage()
             .delete_price_alert_rule(id)
             .map_err(|e| e.to_string())?;
         let trimmed = id.trim();
+        if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+            pending.remove(trimmed);
+        }
         let mut cache = self
             .price_alert_rules_cache
             .write()
@@ -3856,29 +3997,89 @@ impl AppCoreState {
         &self,
         updates: &[(String, bool, i64)],
     ) -> Result<(), String> {
-        if updates.is_empty() {
+        let _op_guard = self
+            .price_alert_rules_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.persist_price_alert_rules_triggered_to_storage_locked(updates)
+    }
+
+    fn persist_price_alert_rules_triggered_to_storage_locked(
+        &self,
+        updates: &[(String, bool, i64)],
+    ) -> Result<(), String> {
+        let mut merged_map: HashMap<String, (bool, i64)> = self
+            .pending_price_rule_updates
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for (id, disable, ts) in updates {
+            let trimmed = id.trim().to_string();
+            merged_map
+                .entry(trimmed)
+                .and_modify(|(d, prev_ts)| {
+                    *d |= *disable;
+                    *prev_ts = (*prev_ts).max(*ts);
+                })
+                .or_insert((*disable, *ts));
+        }
+        if merged_map.is_empty() {
             return Ok(());
         }
-        self.active_storage()
-            .mark_price_alert_rules_triggered_batch(updates)
-            .map(|_| ())
-            .map_err(|err| {
+        let merged_vec: Vec<(String, bool, i64)> = merged_map
+            .iter()
+            .map(|(k, (d, ts))| (k.clone(), *d, *ts))
+            .collect();
+        match self
+            .active_storage()
+            .mark_price_alert_rules_triggered_batch(&merged_vec)
+        {
+            Ok(_) => {
+                if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+                    for k in merged_map.keys() {
+                        pending.remove(k);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(mut pending) = self.pending_price_rule_updates.lock() {
+                    for (k, v) in merged_map {
+                        pending
+                            .entry(k)
+                            .and_modify(|(d, prev_ts)| {
+                                *d |= v.0;
+                                *prev_ts = (*prev_ts).max(v.1);
+                            })
+                            .or_insert(v);
+                    }
+                }
                 eprintln!("[bcm-app] failed to persist triggered price alert rules: {err}");
-                format!("部分价格预警触发状态落盘失败: {err}")
-            })
+                Err(format!("部分价格预警触发状态落盘失败: {err}"))
+            }
+        }
     }
 
     pub fn mark_price_alert_rules_triggered_sync(
         &self,
         updates: &[(String, bool, i64)],
     ) -> Result<(), String> {
-        if updates.is_empty() {
+        let _op_guard = self
+            .price_alert_rules_op_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let has_pending = self
+            .pending_price_rule_updates
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if updates.is_empty() && !has_pending {
             return Ok(());
         }
         // Update in-memory cache under a brief write lock and release it BEFORE disk I/O
         // so tick readers are never blocked across SQLite transactions.
         self.mark_price_alert_rules_triggered_in_memory(updates);
-        self.persist_price_alert_rules_triggered_to_storage(updates)
+        self.persist_price_alert_rules_triggered_to_storage_locked(updates)
     }
 
     pub fn list_watched_traders_cached(&self) -> Vec<WatchedTraderRecord> {
@@ -4138,19 +4339,7 @@ impl AppCoreState {
         let _save_guard = self.save_settings_lock.lock().await;
         let (popup_enabled, settings_for_emit, maybe_probe) =
             self.apply_and_save_settings_locked(settings).await?;
-        if let Some((new_fapi, new_bapi, probe_cancel)) = maybe_probe {
-            tauri::async_runtime::spawn(async move {
-                tokio::select! {
-                    _ = probe_cancel.cancelled() => {}
-                    _ = async {
-                        let _ = tokio::join!(
-                            new_fapi.probe_all(FAPI_HEALTH_PATH),
-                            new_bapi.probe_all(BAPI_HEALTH_PATH)
-                        );
-                    } => {}
-                }
-            });
-        }
+        spawn_settings_probe_task(maybe_probe);
         let _ = app.emit("settings-updated", &settings_for_emit);
         if !popup_enabled {
             let _ = self.clear_overlay_alerts_and_bump();
@@ -4174,16 +4363,37 @@ impl AppCoreState {
         ),
         String,
     > {
+        self.apply_and_save_settings_locked_inner(settings, false)
+            .await
+    }
+
+    async fn apply_and_save_settings_locked_inner(
+        &self,
+        settings: AppSettings,
+        force_unlock_corrupt: bool,
+    ) -> Result<
+        (
+            bool,
+            AppSettings,
+            Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>,
+        ),
+        String,
+    > {
         self.ensure_db_writable()?;
         if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
             return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
         }
-        if self.settings_persistence_locked.load(Ordering::SeqCst) {
+        if !force_unlock_corrupt && self.settings_persistence_locked.load(Ordering::SeqCst) {
             return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
         }
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
-        let settings = Self::preserve_redacted_custom_proxy(settings, prev_proxy.as_ref());
-        if self.custom_proxy_secret_locked.load(Ordering::SeqCst)
+        let settings = if force_unlock_corrupt {
+            settings
+        } else {
+            Self::preserve_redacted_custom_proxy(settings, prev_proxy.as_ref())
+        };
+        if !force_unlock_corrupt
+            && self.custom_proxy_secret_locked.load(Ordering::SeqCst)
             && matches!(
                 settings.proxy_mode,
                 ProxyMode::CustomProxy { ref url } if bcm_core::url_has_redacted_userinfo(url)
@@ -4234,8 +4444,15 @@ impl AppCoreState {
             *cache = settings.clone();
         }
         self.custom_proxy_secret_locked.store(false, Ordering::SeqCst);
+        if force_unlock_corrupt {
+            self.settings_persistence_locked
+                .store(false, Ordering::SeqCst);
+        }
         if let Ok(mut w) = self.startup_warnings.write() {
-            w.retain(|msg| !Self::is_custom_proxy_startup_warning(msg));
+            w.retain(|msg| {
+                !Self::is_custom_proxy_startup_warning(msg)
+                    && !(force_unlock_corrupt && msg.contains("启动读取基础配置失败"))
+            });
         }
 
         if let Some((new_pool, new_bapi, (cg_sig, cg_client))) = prepared {
@@ -5129,6 +5346,78 @@ pub async fn get_runtime_profile(
     Ok(state.get_runtime_profile_info_with_version(app_version))
 }
 
+fn spawn_settings_probe_task(
+    maybe_probe: Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>,
+) {
+    if let Some((new_fapi, new_bapi, probe_cancel)) = maybe_probe {
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = probe_cancel.cancelled() => {}
+                _ = async {
+                    let _ = tokio::join!(
+                        new_fapi.probe_all(FAPI_HEALTH_PATH),
+                        new_bapi.probe_all(BAPI_HEALTH_PATH)
+                    );
+                } => {}
+            }
+        });
+    }
+}
+
+impl AppCoreState {
+    pub async fn reset_corrupt_settings_and_unlock_sync(&self) -> Result<AppSettings, String> {
+        let (settings_for_emit, _probe) = self.reset_corrupt_settings_and_unlock_with_probe().await?;
+        Ok(settings_for_emit)
+    }
+
+    pub async fn reset_corrupt_settings_and_unlock_with_probe(
+        &self,
+    ) -> Result<
+        (
+            AppSettings,
+            Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>,
+        ),
+        String,
+    > {
+        let _save_guard = self.save_settings_lock.lock().await;
+        let defaults = AppSettings::default();
+        let (_popup, settings_for_emit, maybe_probe) = self
+            .apply_and_save_settings_locked_inner(defaults, true)
+            .await?;
+        Ok((settings_for_emit, maybe_probe))
+    }
+
+    pub async fn reset_corrupt_anomaly_config_and_unlock_sync(
+        &self,
+    ) -> Result<AnomalyRuleConfig, String> {
+        let _save_guard = self.save_settings_lock.lock().await;
+        self.ensure_db_writable()?;
+        let defaults = AnomalyRuleConfig::default();
+        let storage = self.active_storage();
+        let for_io = defaults;
+        tokio::task::spawn_blocking(move || {
+            storage
+                .save_anomaly_config(&for_io)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("重置异动规则任务异常: {e}"))??;
+        {
+            let mut cache = self
+                .anomaly_config_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *cache = defaults;
+        }
+        self.anomaly_cfg_persistence_locked
+            .store(false, Ordering::SeqCst);
+        if let Ok(mut w) = self.startup_warnings.write() {
+            w.retain(|msg| !msg.contains("启动读取异动规则配置失败"));
+        }
+        Ok(defaults)
+    }
+}
+
 #[tauri::command]
 pub async fn retry_open_persistent_db(
     app: AppHandle,
@@ -5136,6 +5425,25 @@ pub async fn retry_open_persistent_db(
 ) -> Result<RuntimeProfileInfo, String> {
     let app_version = app.package_info().version.to_string();
     sanitize_ui_result(state.retry_open_persistent_db_with_version(&app_version).await)
+}
+
+#[tauri::command]
+pub async fn reset_corrupt_settings_and_unlock(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AppSettings, String> {
+    let (settings_for_emit, maybe_probe) =
+        sanitize_ui_result(state.reset_corrupt_settings_and_unlock_with_probe().await)?;
+    spawn_settings_probe_task(maybe_probe);
+    let _ = app.emit("settings-updated", &settings_for_emit);
+    Ok(settings_for_emit)
+}
+
+#[tauri::command]
+pub async fn reset_corrupt_anomaly_config_and_unlock(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AnomalyRuleConfig, String> {
+    sanitize_ui_result(state.reset_corrupt_anomaly_config_and_unlock_sync().await)
 }
 
 #[tauri::command]
@@ -6036,8 +6344,30 @@ pub async fn compare_personal_with_trader(
 
 #[cfg(desktop)]
 fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> String {
+    format_updater_error_zh_with_phase(action, err, false)
+}
+
+#[cfg(desktop)]
+fn format_updater_error_zh_with_phase(
+    action: &str,
+    err: &tauri_plugin_updater::Error,
+    finished_download: bool,
+) -> String {
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
+    if lower.contains("signature") || lower.contains("verify") || lower.contains("signed") {
+        return format!("{action}：更新包签名或版本校验未通过，为保障安全已中止安装，请稍后重试");
+    }
+    if finished_download {
+        if lower.contains("cancel") || lower.contains("authorization") || lower.contains("osascript") {
+            return format!("{action}：系统管理员授权已取消或未完成，更新包已下载但未替换安装");
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return format!("{action}：本机授权或安装阶段超时，请检查系统授权弹窗后重试");
+        }
+        let sanitized = bcm_core::sanitize_error_for_ui(&raw);
+        return format!("{action}：本机安装阶段失败（{sanitized}）");
+    }
     if lower.contains("timed out") || lower.contains("timeout") {
         format!("{action}：连接更新服务器超时，可在「免梯网络」配置代理后重试")
     } else if lower.contains("error sending request")
@@ -6051,8 +6381,6 @@ fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> S
         || lower.contains("scheme")
     {
         format!("{action}：无法连接到 GitHub 更新服务器，可在「免梯网络」配置代理或前往 Releases 页面下载")
-    } else if lower.contains("signature") || lower.contains("verify") || lower.contains("signed") {
-        format!("{action}：更新包签名或版本校验未通过，为保障安全已中止安装，请稍后重试")
     } else if lower.contains("release json") || lower.contains("deserialize") {
         format!("{action}：未能获取到有效的版本更新清单，请稍后重试")
     } else {
@@ -6365,10 +6693,10 @@ fn perform_windows_update_before_exit<R: tauri::Runtime>(
     app_handle: &AppHandle<R>,
     _shutdown: &tokio_util::sync::CancellationToken,
 ) {
-    // Only run an idempotent WAL checkpoint before ShellExecuteW spawns the installer.
-    // Never cancel `shutdown` or call `cleanup_before_exit()` here: if the user cancels UAC
-    // or AV blocks ShellExecuteW, `download_and_install` returns Err without exiting, and
-    // destroying tray/single-instance/workers beforehand would turn the surviving app into a zombie.
+    // Remove only the tray icon right before ShellExecuteW spawns the installer (so Explorer does
+    // not keep a ghost icon after std::process::exit(0)), while keeping `shutdown` and
+    // `resources_table` intact in case UAC is cancelled and install_app_update restores the tray.
+    let _ = app_handle.remove_tray_by_id("main-tray");
     if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
         let storage = state.active_storage();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -6603,6 +6931,92 @@ pub async fn check_app_update(
 const OVERALL_UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+struct UpdateProgressThrottle {
+    last_emitted_pct: i64,
+    last_emitted_bytes: u64,
+    last_emitted_at: Option<Instant>,
+}
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+impl UpdateProgressThrottle {
+    const UNKNOWN_TOTAL_MIN_BYTES_DELTA: u64 = 64 * 1024;
+    const UNKNOWN_TOTAL_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self {
+            last_emitted_pct: -1,
+            last_emitted_bytes: 0,
+            last_emitted_at: None,
+        }
+    }
+
+    fn should_emit(&mut self, done: u64, pct: Option<u8>, now: Instant) -> bool {
+        let pct_i64 = pct.map(i64::from).unwrap_or(-2);
+        let emit = if pct_i64 >= 0 {
+            self.last_emitted_pct != pct_i64
+        } else {
+            self.last_emitted_at.is_none_or(|prev| {
+                done.saturating_sub(self.last_emitted_bytes) >= Self::UNKNOWN_TOTAL_MIN_BYTES_DELTA
+                    || now.saturating_duration_since(prev) >= Self::UNKNOWN_TOTAL_MIN_INTERVAL
+            })
+        };
+        if emit {
+            self.last_emitted_pct = pct_i64;
+            self.last_emitted_bytes = done;
+            self.last_emitted_at = Some(now);
+        }
+        emit
+    }
+}
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+async fn await_download_with_phase_timeout<F>(
+    timeout_dur: Duration,
+    download_finished: &std::sync::atomic::AtomicBool,
+    finished_rx: Option<watch::Receiver<bool>>,
+    fut: F,
+) -> Result<(), (tauri_plugin_updater::Error, bool)>
+where
+    F: std::future::Future<Output = Result<(), tauri_plugin_updater::Error>>,
+{
+    tokio::pin!(fut);
+    let sleep = tokio::time::sleep(timeout_dur);
+    tokio::pin!(sleep);
+    let mut rx = finished_rx;
+    if !download_finished.load(Ordering::SeqCst) {
+        tokio::select! {
+            biased;
+            res = &mut fut => {
+                let done = download_finished.load(Ordering::SeqCst);
+                return res.map_err(|e| (e, done));
+            }
+            _ = async {
+                match rx.as_mut() {
+                    Some(r) => {
+                        if r.wait_for(|&d| d).await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = &mut sleep => {
+                if !download_finished.load(Ordering::SeqCst) {
+                    return Err((
+                        tauri_plugin_updater::Error::Network("download update timed out".to_string()),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    match fut.await {
+        Ok(()) => Ok(()),
+        Err(err) => Err((err, true)),
+    }
+}
+
+#[cfg(test)]
 async fn await_download_with_overall_timeout<F>(
     timeout_dur: Duration,
     download_finished: &std::sync::atomic::AtomicBool,
@@ -6611,16 +7025,7 @@ async fn await_download_with_overall_timeout<F>(
 where
     F: std::future::Future<Output = Result<(), tauri_plugin_updater::Error>>,
 {
-    match tokio::time::timeout(timeout_dur, fut).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err((err, download_finished.load(Ordering::SeqCst))),
-        Err(_) => Err((
-            tauri_plugin_updater::Error::Network(
-                "download and install update timed out".to_string(),
-            ),
-            download_finished.load(Ordering::SeqCst),
-        )),
-    }
+    await_download_with_phase_timeout(timeout_dur, download_finished, None, fut).await
 }
 
 #[cfg(all(desktop, not(target_os = "linux")))]
@@ -6629,22 +7034,34 @@ async fn run_desktop_download_and_install(
     app: &AppHandle,
 ) -> Result<(), (tauri_plugin_updater::Error, bool)> {
     let downloaded = Arc::new(AtomicU64::new(0));
-    let last_emitted_pct = Arc::new(AtomicI64::new(-1));
+    let total_known = Arc::new(Mutex::new(None::<u64>));
+    let throttle = Arc::new(Mutex::new(UpdateProgressThrottle::new()));
     let download_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (finished_tx, finished_rx) = watch::channel(false);
     let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+    let downloaded_for_finish = Arc::clone(&downloaded);
+    let total_for_progress = Arc::clone(&total_known);
+    let total_for_finish = Arc::clone(&total_known);
     let download_finished_cb = Arc::clone(&download_finished);
 
     let fut = update.download_and_install(
         move |chunk_len, content_len| {
             let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
                 + chunk_len as u64;
+            if let Some(total) = content_len {
+                if let Ok(mut g) = total_for_progress.lock() {
+                    *g = Some(total);
+                }
+            }
             let pct = content_len
                 .filter(|&total| total > 0)
                 .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
-            let pct_i64 = pct.map(i64::from).unwrap_or(-2);
-            let prev = last_emitted_pct.load(Ordering::Relaxed);
-            if prev != pct_i64 || pct_i64 < 0 {
-                last_emitted_pct.store(pct_i64, Ordering::Relaxed);
+            let should_emit = throttle
+                .lock()
+                .map(|mut t| t.should_emit(done, pct, Instant::now()))
+                .unwrap_or(false);
+            if should_emit {
                 let _ = app_for_progress.emit(
                     "app-update-progress",
                     AppUpdateProgress {
@@ -6657,14 +7074,37 @@ async fn run_desktop_download_and_install(
         },
         move || {
             download_finished_cb.store(true, Ordering::SeqCst);
+            let _ = finished_tx.send(true);
+            let done = downloaded_for_finish.load(Ordering::Relaxed);
+            let total = total_for_finish.lock().ok().and_then(|g| *g);
+            let _ = app_for_finish.emit(
+                "app-update-progress",
+                AppUpdateProgress {
+                    downloaded_bytes: done,
+                    total_bytes: total,
+                    percent: Some(100),
+                },
+            );
         },
     );
-    await_download_with_overall_timeout(
+    await_download_with_phase_timeout(
         OVERALL_UPDATE_DOWNLOAD_TIMEOUT,
         download_finished.as_ref(),
+        Some(finished_rx),
         fut,
     )
     .await
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn can_auto_restart_from_current_binary<T, E: std::fmt::Display>(
+    current_bin_res: Result<T, E>,
+) -> Result<(), String> {
+    current_bin_res.map(|_| ()).map_err(|err| {
+        eprintln!("[bcm-app] macOS auto-restart unavailable ({err})");
+        "新版本已安装完成，但检测到当前经由符号链接路径启动，无法自动重启；请手动退出并重新打开 BCM Terminal 完成切换"
+            .to_string()
+    })
 }
 
 #[tauri::command]
@@ -6734,13 +7174,18 @@ pub async fn install_app_update(
         if let Err((err, finished_download)) =
             run_desktop_download_and_install(update, &app).await
         {
+            #[cfg(target_os = "windows")]
+            if state.is_tray_available() && app.tray_by_id("main-tray").is_none() {
+                let _ = crate::ensure_desktop_tray(&app, state.shutdown.clone());
+            }
             let can_fallback = used_strategy == UpdaterProxyStrategy::Direct
                 && has_sys_proxy
                 && is_retryable_download_error(&err, finished_download);
             if !can_fallback {
-                return Err(sanitize_error_for_ui(&format_updater_error_zh(
+                return Err(sanitize_error_for_ui(&format_updater_error_zh_with_phase(
                     "下载并安装更新失败",
                     &err,
+                    finished_download,
                 )));
             }
             let _ = app.emit(
@@ -6763,18 +7208,26 @@ pub async fn install_app_update(
             else {
                 return Ok(false);
             };
-            run_desktop_download_and_install(fallback_update, &app).await.map_err(
-                |(e, _)| {
-                    sanitize_error_for_ui(&format_updater_error_zh(
+            run_desktop_download_and_install(fallback_update, &app)
+                .await
+                .map_err(|(e, done)| {
+                    #[cfg(target_os = "windows")]
+                    if state.is_tray_available() && app.tray_by_id("main-tray").is_none() {
+                        let _ = crate::ensure_desktop_tray(&app, state.shutdown.clone());
+                    }
+                    sanitize_error_for_ui(&format_updater_error_zh_with_phase(
                         "下载并安装更新失败",
                         &e,
+                        done,
                     ))
-                },
-            )?;
+                })?;
         }
 
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(target_os = "macos")]
+            can_auto_restart_from_current_binary(tauri::process::current_binary(&app.env()))?;
+
             let storage = state.active_storage();
             let shutdown = state.shutdown.clone();
             shutdown.cancel();
@@ -6790,7 +7243,11 @@ pub async fn install_app_update(
             )
             .await;
             match checkpoint_res {
-                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Ok(()))) => {
+                    state
+                        .exit_checkpoint_completed
+                        .store(true, Ordering::SeqCst);
+                }
                 Ok(Ok(Err(err))) => {
                     eprintln!("[bcm-app] pre-restart WAL checkpoint failed: {err}");
                 }
@@ -6849,6 +7306,7 @@ impl AppCoreState {
     }
 
     pub async fn persist_strategy_state(&self) -> Result<(), String> {
+        let _op_guard = self.strategy_op_lock.lock().await;
         self.ensure_db_writable()?;
         if self.strategy_persistence_locked.load(Ordering::SeqCst) {
             return Err("策略启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置模拟盘".into());
@@ -7393,6 +7851,7 @@ impl AppCoreState {
                             {
                                 Ok(actions) => {
                                     if !pending_closes.is_empty() {
+                                        let _op_guard = self.strategy_op_lock.lock().await;
                                         let mut paper = self.paper_portfolio.write().await;
                                         paper.remove_pending_testnet_closes(&pending_closes);
                                     }
@@ -7418,6 +7877,7 @@ impl AppCoreState {
             if let Some(ref err) = testnet_close_err {
                 let safe_err = sanitize_error_for_ui(err);
                 {
+                    let _op_guard = self.strategy_op_lock.lock().await;
                     let mut paper = self.paper_portfolio.write().await;
                     paper.trigger_persistent_circuit_breaker(format!(
                         "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {safe_err}"
@@ -13566,6 +14026,174 @@ mod tests {
         assert!(err.0.to_string().contains("timed out"));
     }
 
+    #[tokio::test]
+    async fn test_issue_580_download_finish_disengages_240s_network_timeout_during_local_auth() {
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let res = await_download_with_overall_timeout(
+            Duration::from_millis(40),
+            finished.as_ref(),
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                finished_bg.store(true, Ordering::SeqCst);
+                // Simulate macOS interactive admin password prompt waiting longer than download timeout
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "post-download local authorization must NOT be aborted by download timeout: {res:?}"
+        );
+
+        // Post-download phase error must distinguish local install/auth from remote GitHub network
+        let local_err = format_updater_error_zh_with_phase(
+            "下载并安装更新失败",
+            &tauri_plugin_updater::Error::Network("authorization canceled by user".to_string()),
+            true,
+        );
+        assert!(
+            !local_err.contains("GitHub") && !local_err.contains("免梯网络"),
+            "post-download error must not blame GitHub/proxy: {local_err}"
+        );
+
+        // macOS symlink binary check gives explicit restart warning instead of silent exit
+        let symlink_err = can_auto_restart_from_current_binary::<std::path::PathBuf, _>(Err(
+            "cannot resolve symlinked current_binary",
+        ))
+        .expect_err("symlink check must surface explicit notice");
+        assert!(symlink_err.contains("符号链接"));
+
+        // Progress throttle suppresses burst events when Content-Length is missing, while emitting >=64KB or >=100ms
+        let mut throttle = UpdateProgressThrottle::new();
+        let t0 = Instant::now();
+        assert!(throttle.should_emit(1024, None, t0));
+        assert!(!throttle.should_emit(2048, None, t0 + Duration::from_millis(10)));
+        assert!(throttle.should_emit(1024 + 64 * 1024, None, t0 + Duration::from_millis(10)));
+        assert!(!throttle.should_emit(1024 + 65 * 1024, None, t0 + Duration::from_millis(20)));
+        assert!(throttle.should_emit(1024 + 65 * 1024, None, t0 + Duration::from_millis(150)));
+    }
+
+    #[tokio::test]
+    async fn test_issue_581_corrupt_kv_settings_preserves_custom_proxy_fail_closed_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("corrupt_custom_proxy.sqlite3");
+        {
+            let store = Storage::open(
+                &db_path,
+                platform_cipher_for_db(&db_path).expect("cipher"),
+            )
+            .expect("open storage");
+            store
+                .save_settings(&AppSettings {
+                    proxy_mode: ProxyMode::CustomProxy {
+                        url: "socks5h://alice:s3cr3t@127.0.0.1:1080".into(),
+                    },
+                    ..AppSettings::default()
+                })
+                .expect("seed custom proxy");
+            drop(store);
+
+            // Corrupt kv_settings JSON while CustomProxy + secret existed
+            let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            raw_conn
+                .execute(
+                    "UPDATE kv_settings SET json = '{\"theme\":\"Dark\",\"proxy_mode\":{\"kind\":\"custom_proxy\",\"url\":\"socks5h://***@127.0.0.1:1080\"},BROKEN' WHERE id = 1",
+                    [],
+                )
+                .expect("corrupt kv_settings");
+            raw_conn
+                .execute(
+                    "INSERT INTO kv_anomaly_config (id, json) VALUES (1, '{corrupt-anomaly-json')",
+                    [],
+                )
+                .expect("corrupt kv_anomaly_config");
+        }
+
+        let state = AppCoreState::open_at(&db_path).expect("reopen must survive");
+        assert!(state.settings_persistence_locked.load(Ordering::SeqCst));
+        assert!(state.anomaly_cfg_persistence_locked.load(Ordering::SeqCst));
+        let pool = state.endpoint_pool.read().await.clone();
+        assert!(
+            matches!(pool.proxy_mode(), ProxyMode::CustomProxy { .. }),
+            "corrupt kv_settings that used CustomProxy must stay fail-closed CustomProxy, got {:?}",
+            pool.proxy_mode()
+        );
+
+        // Explicit unlock/reset commands persist defaults and clear the persistence locks & warnings
+        let unlocked_settings = state
+            .reset_corrupt_settings_and_unlock_sync()
+            .await
+            .expect("explicit unlock settings must succeed");
+        assert_eq!(unlocked_settings.proxy_mode, ProxyMode::DirectFirstAuto);
+        assert!(!state.settings_persistence_locked.load(Ordering::SeqCst));
+        assert!(!state.custom_proxy_secret_locked.load(Ordering::SeqCst));
+
+        let unlocked_anom = state
+            .reset_corrupt_anomaly_config_and_unlock_sync()
+            .await
+            .expect("explicit unlock anomaly config must succeed");
+        assert_eq!(unlocked_anom, AnomalyRuleConfig::default());
+        assert!(!state.anomaly_cfg_persistence_locked.load(Ordering::SeqCst));
+
+        // Subsequent normal saves succeed and survive reopen
+        state
+            .save_anomaly_config_sync(&unlocked_anom)
+            .expect("normal anomaly save works after unlock");
+        drop(state);
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen after unlock");
+        assert!(!reopened.settings_persistence_locked.load(Ordering::SeqCst));
+        assert!(!reopened.anomaly_cfg_persistence_locked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_issue_581_price_rules_concurrency_and_retry_open_db_serialization() {
+        use bcm_anomaly::{PriceAlertRule, PriceCondition};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rules_race.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open"));
+
+        // Concurrent upserts must never exceed MAX_PRICE_ALERT_RULES
+        let mut handles = Vec::new();
+        for i in 0..(MAX_PRICE_ALERT_RULES + 10) {
+            let st = Arc::clone(&state);
+            handles.push(tokio::task::spawn_blocking(move || {
+                st.upsert_price_alert_rule_sync(&PriceAlertRule {
+                    id: format!("race-rule-{i}"),
+                    symbol: "BTCUSDT".into(),
+                    condition: PriceCondition::CrossAbove,
+                    target_price: 90_000.0 + i as f64,
+                    note: "并发".into(),
+                    phone_call_enabled: false,
+                    one_shot: true,
+                    enabled: true,
+                    triggered_at_ms: None,
+                    created_at_ms: 1000 + i as i64,
+                })
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        let count = state.list_price_alert_rules_cached().len();
+        assert!(
+            count <= MAX_PRICE_ALERT_RULES,
+            "concurrent upserts must never exceed MAX_PRICE_ALERT_RULES ({MAX_PRICE_ALERT_RULES}), got {count}"
+        );
+
+        // Concurrent retry_open_persistent_db_with_version serializes cleanly
+        let state_degraded = Arc::new(AppCoreState::new_in_memory().expect("mem"));
+        state_degraded.mark_db_degraded(&db_path, "database is locked");
+        let (r1, r2) = tokio::join!(
+            state_degraded.retry_open_persistent_db_with_version("0.6.0"),
+            state_degraded.retry_open_persistent_db_with_version("0.6.0"),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+        assert!(!state_degraded.db_degraded.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn secret_status_and_runtime_profile_omit_none_ts_optional_fields() {
         let secret = SecretStatus {
@@ -14695,5 +15323,50 @@ mod tests {
             .await;
         assert!(!state.latest_ticks.read().await.contains_key("STALEAUTOUSDT"));
         assert!(state.latest_ticks.read().await.contains_key("ETHUSDT"));
+    }
+
+    #[test]
+    fn test_issue_574_futures_status_emit_lock_prevents_stale_gen_overwrite() {
+        let emit_lock = Mutex::new(());
+        let gen_arc = AtomicU64::new(1);
+        let (global_tx, _rx) = watch::channel(FuturesWsStatus::default());
+
+        // Switching symbol/interval atomically bumps generation and replaces initial status under emit_lock
+        let new_initial = FuturesWsStatus {
+            symbol: "ETHUSDT".to_string(),
+            interval: "15m".to_string(),
+            connected: false,
+            reconnecting: true,
+            ..Default::default()
+        };
+        {
+            let _guard = emit_lock.lock().expect("lock");
+            gen_arc.store(2, Ordering::SeqCst);
+            global_tx.send_replace(new_initial);
+        }
+
+        // Stale gen 1 status trying to publish after gen bump must be rejected
+        let stale_status = FuturesWsStatus {
+            symbol: "BTCUSDT".to_string(),
+            interval: "1m".to_string(),
+            connected: true,
+            reconnecting: false,
+            last_error: Some("stale error".to_string()),
+            ..Default::default()
+        };
+        assert!(!try_publish_futures_ws_status_with_lock(
+            &emit_lock,
+            &gen_arc,
+            1,
+            &global_tx,
+            stale_status,
+            |_| unreachable!("stale generation must not invoke emit callback"),
+        ));
+
+        let current = global_tx.borrow().clone();
+        assert_eq!(current.symbol, "ETHUSDT");
+        assert_eq!(current.interval, "15m");
+        assert!(current.reconnecting);
+        assert!(current.last_error.is_none());
     }
 }

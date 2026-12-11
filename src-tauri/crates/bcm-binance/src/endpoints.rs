@@ -84,6 +84,7 @@ struct ClientTarget<'a> {
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
 const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
+const DEFAULT_ENDPOINT_DEMOTION_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
@@ -405,6 +406,7 @@ struct PoolClients {
     primary_client: reqwest::Client,
     primary_uses_proxy: bool,
     pac_only: bool,
+    proxy_fault_reason: Option<String>,
     fallback_proxy_client: Option<reqwest::Client>,
 }
 
@@ -419,6 +421,8 @@ pub struct EndpointPool {
     #[cfg(test)]
     skip_loopback_fallback: bool,
     state: RwLock<Vec<EndpointHealth>>,
+    demoted_at: StdRwLock<HashMap<String, Instant>>,
+    demotion_ttl: Duration,
     cooldowns: Arc<EgressCooldownRegistry>,
     outcome_seq: AtomicU64,
     last_outcome_seqs: StdRwLock<HashMap<String, u64>>,
@@ -1907,7 +1911,7 @@ impl ProxyHttpClients {
             Ok(resp) => {
                 if matches!(policy, FallbackPolicy::AnyTransportError)
                     && is_idempotent
-                    && matches!(resp.status().as_u16(), 451 | 403)
+                    && matches!(resp.status().as_u16(), 451 | 403 | 502 | 503 | 504)
                 {
                     if let Some(second) = second_client {
                         return build_req(second).send().await;
@@ -1962,19 +1966,22 @@ impl ProxyHttpClients {
     /// Fetches plain text (e.g. GitHub release manifest JSON) with optional `DirectFirstAuto`
     /// fallback on transport error or non-success HTTP status, never bypassing `CustomProxy`.
     pub async fn get_text_with_fallback(&self, url: &str) -> Result<String, BinanceNetError> {
-        #[cfg(test)]
-        let skip_loopback = self.skip_loopback_fallback;
-        #[cfg(not(test))]
-        let skip_loopback = true;
-        let fallback_client = self
-            .fallback
-            .as_ref()
-            .filter(|_| !skip_loopback || !is_loopback_url(url));
+        let fb_opt = self.active_fallback_client(url);
+        let (first_client, second_client, next_prefer) =
+            if self.prefer_fallback.load(Ordering::Acquire) {
+                if let Some(fb) = fb_opt {
+                    (fb, Some(&self.primary), false)
+                } else {
+                    (&self.primary, None, true)
+                }
+            } else {
+                (&self.primary, fb_opt, true)
+            };
 
-        let primary_resp = match self.primary.get(url).send().await {
+        let first_resp = match first_client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => Some(resp),
             Ok(resp) => {
-                if fallback_client.is_some() {
+                if second_client.is_some() {
                     None
                 } else {
                     return Err(BinanceNetError::Transport(format!(
@@ -1984,7 +1991,7 @@ impl ProxyHttpClients {
                 }
             }
             Err(err) => {
-                if fallback_client.is_some() {
+                if second_client.is_some() {
                     None
                 } else {
                     return Err(BinanceNetError::Transport(summarize_reqwest_error(err)));
@@ -1992,13 +1999,13 @@ impl ProxyHttpClients {
             }
         };
 
-        let resp = match primary_resp {
+        let resp = match first_resp {
             Some(r) => r,
             None => {
-                let Some(fb) = fallback_client else {
+                let Some(second) = second_client else {
                     return Err(BinanceNetError::Transport("系统代理回退客户端不可用".into()));
                 };
-                let r = fb
+                let r = second
                     .get(url)
                     .send()
                     .await
@@ -2009,6 +2016,7 @@ impl ProxyHttpClients {
                         r.status().as_u16()
                     )));
                 }
+                self.prefer_fallback.store(next_prefer, Ordering::Release);
                 r
             }
         };
@@ -2021,15 +2029,29 @@ impl ProxyHttpClients {
 
 /// Thread-safe cached `ProxyHttpClients` slot that reuses HTTP connection pools across calls
 /// and rebuilds only when `ProxyMode`, OS/env system proxy signature, or timeout changes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedProxyHttpClient {
     slot: StdRwLock<Option<(u64, ProxyHttpClients)>>,
+    last_sys_sig_probe: std::sync::Mutex<Option<(Instant, Option<String>)>>,
+    proxy_check_interval: Duration,
+    #[cfg(test)]
+    os_probe_count: AtomicU64,
+}
+
+impl Default for SharedProxyHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SharedProxyHttpClient {
     pub const fn new() -> Self {
         Self {
             slot: StdRwLock::new(None),
+            last_sys_sig_probe: std::sync::Mutex::new(None),
+            proxy_check_interval: Duration::from_secs(3),
+            #[cfg(test)]
+            os_probe_count: AtomicU64::new(0),
         }
     }
 
@@ -2053,12 +2075,46 @@ impl SharedProxyHttpClient {
         timeout: Duration,
         user_agent: Option<&str>,
     ) -> Result<ProxyHttpClients, BinanceNetError> {
+        let timeout_ms = timeout.as_millis() as u64;
         let current_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
             None
         } else {
-            current_system_proxy_signature_async().await
+            let cached_fresh = if !self.proxy_check_interval.is_zero() {
+                let probe_guard = self
+                    .last_sys_sig_probe
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let has_slot = self
+                    .slot
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|(ms, c)| *ms == timeout_ms && c.proxy_mode() == proxy_mode);
+                if has_slot {
+                    probe_guard.as_ref().and_then(|(at, sig)| {
+                        (at.elapsed() < self.proxy_check_interval).then(|| sig.clone())
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match cached_fresh {
+                Some(sig) => sig,
+                None => {
+                    #[cfg(test)]
+                    self.os_probe_count.fetch_add(1, Ordering::SeqCst);
+                    let sig = current_system_proxy_signature_async().await;
+                    let mut probe_guard = self
+                        .last_sys_sig_probe
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *probe_guard = Some((Instant::now(), sig.clone()));
+                    sig
+                }
+            }
         };
-        let timeout_ms = timeout.as_millis() as u64;
         {
             let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
             if let Some((cached_ms, ref clients)) = *guard {
@@ -2269,7 +2325,33 @@ fn build_pool_clients(
         primary_client,
         primary_uses_proxy,
         pac_only,
+        proxy_fault_reason: None,
         fallback_proxy_client,
+    })
+}
+
+fn build_fail_closed_pool_clients(
+    proxy_mode: ProxyMode,
+    system_proxy_sig: Option<String>,
+    timeout: Duration,
+    fault_reason: Option<String>,
+) -> Result<PoolClients, BinanceNetError> {
+    let fail_closed_proxy = reqwest::Proxy::all("http://127.0.0.1:0")
+        .map_err(|e| BinanceNetError::Transport(format!("初始化隔离代理失败：{e}")))?;
+    let dead_client = build_client_with_proxy(
+        timeout,
+        &ProxyMode::DirectFirstAuto,
+        false,
+        Some(fail_closed_proxy),
+    )?;
+    Ok(PoolClients {
+        proxy_mode,
+        system_proxy_sig,
+        primary_client: dead_client,
+        primary_uses_proxy: true,
+        pac_only: false,
+        proxy_fault_reason: fault_reason,
+        fallback_proxy_client: None,
     })
 }
 
@@ -2331,22 +2413,7 @@ impl EndpointPool {
         timeout: Duration,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
-        let fail_closed_proxy = reqwest::Proxy::all("http://127.0.0.1:0")
-            .map_err(|e| BinanceNetError::Transport(format!("初始化隔离代理失败：{e}")))?;
-        let dead_client = build_client_with_proxy(
-            timeout,
-            &ProxyMode::DirectFirstAuto,
-            false,
-            Some(fail_closed_proxy),
-        )?;
-        let clients = PoolClients {
-            proxy_mode,
-            system_proxy_sig,
-            primary_client: dead_client,
-            primary_uses_proxy: true,
-            pac_only: false,
-            fallback_proxy_client: None,
-        };
+        let clients = build_fail_closed_pool_clients(proxy_mode, system_proxy_sig, timeout, None)?;
         Self::from_clients_with_detector_and_cooldowns(
             endpoints,
             clients,
@@ -2416,11 +2483,18 @@ impl EndpointPool {
             #[cfg(test)]
             skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
+            demoted_at: StdRwLock::new(HashMap::new()),
+            demotion_ttl: DEFAULT_ENDPOINT_DEMOTION_TTL,
             cooldowns,
             outcome_seq: AtomicU64::new(0),
             last_outcome_seqs: StdRwLock::new(HashMap::new()),
             rate_limit_until: StdRwLock::new((None, None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_demotion_ttl_for_test(&mut self, ttl: Duration) {
+        self.demotion_ttl = ttl;
     }
 
     pub fn proxy_mode(&self) -> ProxyMode {
@@ -2486,12 +2560,15 @@ impl EndpointPool {
         self.skip_loopback_fallback = false;
     }
 
-    fn snapshot_clients(&self) -> (reqwest::Client, bool, Option<reqwest::Client>) {
+    fn snapshot_clients(
+        &self,
+    ) -> (reqwest::Client, bool, Option<reqwest::Client>, Option<String>) {
         let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
         (
             guard.primary_client.clone(),
             guard.primary_uses_proxy,
             guard.fallback_proxy_client.clone(),
+            guard.proxy_fault_reason.clone(),
         )
     }
 
@@ -2520,13 +2597,25 @@ impl EndpointPool {
             return false;
         }
 
-        let Ok(next_clients) = build_pool_clients(
+        let next_clients = match build_pool_clients(
             &proxy_mode,
             latest_sig.clone(),
             &self.system_proxy_detector,
             self.request_timeout,
-        ) else {
-            return false;
+        ) {
+            Ok(clients) => clients,
+            Err(err) if matches!(proxy_mode, ProxyMode::SystemProxy) => {
+                match build_fail_closed_pool_clients(
+                    ProxyMode::SystemProxy,
+                    latest_sig.clone(),
+                    self.request_timeout,
+                    Some(err.to_string()),
+                ) {
+                    Ok(fc) => fc,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
         };
 
         self.apply_refreshed_system_proxy(&latest_sig, next_clients)
@@ -2546,11 +2635,15 @@ impl EndpointPool {
             }
             *guard = next_clients;
         }
-        // Clear proxy-scoped 418 cooldowns and 429 gate when system proxy changes (e.g. proxy A -> B).
+        // Clear proxy-scoped 418 cooldowns, 429 gate, and demotion timestamps when system proxy changes.
         self.cooldowns.clear_proxy_entries();
         {
             let mut rl = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
             rl.1 = None;
+        }
+        {
+            let mut dem = self.demoted_at.write().unwrap_or_else(|p| p.into_inner());
+            dem.clear();
         }
         self.set_prefer_fallback_proxy(false);
         true
@@ -2581,8 +2674,24 @@ impl EndpointPool {
             if current_sig == latest_sig {
                 return None;
             }
-            let next_clients =
-                build_pool_clients(&proxy_mode, latest_sig.clone(), &detector, timeout).ok()?;
+            let next_clients = match build_pool_clients(
+                &proxy_mode,
+                latest_sig.clone(),
+                &detector,
+                timeout,
+            ) {
+                Ok(clients) => clients,
+                Err(err) if matches!(proxy_mode, ProxyMode::SystemProxy) => {
+                    build_fail_closed_pool_clients(
+                        ProxyMode::SystemProxy,
+                        latest_sig.clone(),
+                        timeout,
+                        Some(err.to_string()),
+                    )
+                    .ok()?
+                }
+                Err(_) => return None,
+            };
             Some((latest_sig, next_clients))
         })
         .await
@@ -2886,7 +2995,18 @@ impl EndpointPool {
 
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
         self.refresh_system_proxy_if_changed_async(Duration::ZERO).await;
-        let (primary_client, primary_proxy, fallback_client) = self.snapshot_clients();
+        let (primary_client, primary_proxy, fallback_client, proxy_fault_reason) =
+            self.snapshot_clients();
+        if let Some(reason) = proxy_fault_reason {
+            let mut guard = self.state.write().await;
+            for entry in guard.iter_mut() {
+                entry.healthy = false;
+                entry.latency_ms = None;
+                entry.via_proxy = true;
+                entry.last_error = Some(reason.clone());
+            }
+            return guard.clone();
+        }
         let probe_start_seq = self.outcome_seq.load(Ordering::SeqCst);
         let primary_cooldown_until = self.active_cooldown_until(primary_proxy);
         let fallback_cooldown_until = fallback_client
@@ -3005,7 +3125,7 @@ impl EndpointPool {
 
                 let mut cooldown_updates = Vec::new();
                 let mut rate_limit_updates: Vec<(bool, Duration)> = Vec::new();
-                let mut proxy_non_transport = false;
+                let mut proxy_transient_throttle = fallback_rate_limit_until.is_some();
                 let record_rl = |via_proxy: bool,
                                  err: &BinanceNetError,
                                  hint: Option<Duration>,
@@ -3027,8 +3147,12 @@ impl EndpointPool {
                             match fb {
                                 Ok(_) => cooldown_updates.push((true, None)),
                                 Err((fb_err, fb_hint)) => {
-                                    if !matches!(fb_err, BinanceNetError::Transport(_)) {
-                                        proxy_non_transport = true;
+                                    if matches!(
+                                        fb_err,
+                                        BinanceNetError::RateLimited(_)
+                                            | BinanceNetError::BusinessBusy(_)
+                                    ) {
+                                        proxy_transient_throttle = true;
                                     }
                                     record_rl(
                                         true,
@@ -3072,8 +3196,12 @@ impl EndpointPool {
                                 }
                             }
                             Some(Err((fb_err, fb_hint))) => {
-                                if !matches!(fb_err, BinanceNetError::Transport(_)) {
-                                    proxy_non_transport = true;
+                                if matches!(
+                                    fb_err,
+                                    BinanceNetError::RateLimited(_)
+                                        | BinanceNetError::BusinessBusy(_)
+                                ) {
+                                    proxy_transient_throttle = true;
                                 }
                                 if fallback_cooldown_until.is_none() {
                                     cooldown_updates.push((true, Some(fb_err.clone())));
@@ -3125,16 +3253,21 @@ impl EndpointPool {
                         }
                     }
                 };
-                (health, cooldown_updates, rate_limit_updates, proxy_non_transport)
+                (
+                    health,
+                    cooldown_updates,
+                    rate_limit_updates,
+                    proxy_transient_throttle,
+                )
             }
         });
 
         let probed = join_all(futures).await;
         let mut results = Vec::with_capacity(probed.len());
-        let mut any_proxy_non_transport = false;
-        for (health, cooldown_updates, rate_limit_updates, proxy_non_transport) in probed {
-            if proxy_non_transport {
-                any_proxy_non_transport = true;
+        let mut any_proxy_transient_throttle = false;
+        for (health, cooldown_updates, rate_limit_updates, proxy_transient_throttle) in probed {
+            if proxy_transient_throttle {
+                any_proxy_transient_throttle = true;
             }
             for (via_proxy, err_opt) in cooldown_updates {
                 match err_opt {
@@ -3176,12 +3309,24 @@ impl EndpointPool {
             false
         } else if any_proxy_healthy {
             true
-        } else if any_proxy_non_transport {
+        } else if any_proxy_transient_throttle {
             self.prefer_fallback_proxy()
         } else {
             false
         };
         self.set_prefer_fallback_proxy(next_prefer_proxy);
+
+        {
+            let mut dem = self.demoted_at.write().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            for res in &results {
+                if res.healthy {
+                    dem.remove(&res.base_url);
+                } else {
+                    dem.insert(res.base_url.clone(), now);
+                }
+            }
+        }
 
         *guard = results.clone();
         results
@@ -3499,21 +3644,55 @@ impl EndpointPool {
         }
     }
 
+    async fn snapshot_urls_with_demotion_recovery(&self) -> Vec<String> {
+        let guard = self.state.read().await;
+        let now = Instant::now();
+        let has_demoted = guard.iter().any(|e| !e.healthy);
+        if !has_demoted {
+            return guard.iter().map(|e| e.base_url.clone()).collect();
+        }
+        let mut dem = self.demoted_at.write().unwrap_or_else(|p| p.into_inner());
+        let mut due_recovery = Vec::new();
+        let mut rest = Vec::with_capacity(guard.len());
+        for entry in guard.iter() {
+            if !entry.healthy {
+                let expired = dem
+                    .get(&entry.base_url)
+                    .is_none_or(|ts| now.saturating_duration_since(*ts) >= self.demotion_ttl);
+                if expired {
+                    // Claim single-flight half-open recovery probe by bumping timestamp now.
+                    dem.insert(entry.base_url.clone(), now);
+                    due_recovery.push(entry.base_url.clone());
+                    continue;
+                }
+            }
+            rest.push(entry.base_url.clone());
+        }
+        due_recovery.extend(rest);
+        due_recovery
+    }
+
     async fn request_json_with_spec(
         &self,
         req: RequestSpec<'_>,
     ) -> Result<serde_json::Value, BinanceNetError> {
         self.refresh_system_proxy_if_changed_async(self.proxy_check_interval)
             .await;
-        let (primary_client, primary_uses_proxy, fallback_proxy_client) = self.snapshot_clients();
+        let (primary_client, primary_uses_proxy, fallback_proxy_client, proxy_fault_reason) =
+            self.snapshot_clients();
+        if let Some(reason) = proxy_fault_reason {
+            return Err(BinanceNetError::AllEndpointsFailed(reason));
+        }
 
-        let urls: Vec<String> = {
-            let guard = self.state.read().await;
-            guard.iter().map(|e| e.base_url.clone()).collect()
-        };
+        let urls = self.snapshot_urls_with_demotion_recovery().await;
 
         let mut tried_fallback_proxy = false;
-        let mut preferred_proxy_transport_errors: Option<Vec<String>> = None;
+        // (errors, any_non_transport, any_throttle)
+        let mut preferred_proxy_failure: Option<(Vec<String>, bool, bool)> = None;
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
 
         if self.prefer_fallback_proxy() {
             if let Some(sys_client) = &fallback_proxy_client {
@@ -3521,7 +3700,7 @@ impl EndpointPool {
                 let proxy_target = ClientTarget {
                     client: sys_client,
                     via_proxy: true,
-                    skip_loopback: true,
+                    skip_loopback,
                     record_failures: true,
                     abort_if_proxy_preferred: false,
                 };
@@ -3534,14 +3713,13 @@ impl EndpointPool {
                     Err(ClientPassFailure::Endpoints {
                         errors,
                         any_non_transport,
+                        any_throttle,
                         ..
                     }) => {
-                        // Proxy reached the upstream server (e.g. HTTP 200 code 11012005 / 429 / 451);
-                        // keep proxy preference and surface the real upstream error instead of masking it with direct GFW resets.
-                        if any_non_transport {
-                            return Err(BinanceNetError::AllEndpointsFailed(errors.join("; ")));
-                        }
-                        preferred_proxy_transport_errors = Some(errors);
+                        // Do not deadlock in proxy branch on 451/403/418/InvalidPayload or transient errors:
+                        // fall back to direct `primary_client` (.info mirrors) while preserving real proxy
+                        // upstream errors if direct also fails.
+                        preferred_proxy_failure = Some((errors, any_non_transport, any_throttle));
                     }
                 }
             }
@@ -3551,23 +3729,27 @@ impl EndpointPool {
             client: &primary_client,
             via_proxy: primary_uses_proxy,
             skip_loopback: false,
-            record_failures: preferred_proxy_transport_errors.is_none(),
+            record_failures: preferred_proxy_failure.is_none(),
             abort_if_proxy_preferred: !tried_fallback_proxy
                 && !primary_uses_proxy
                 && fallback_proxy_client.is_some(),
         };
-        let primary_errors = match self
+        let (primary_errors, primary_any_non_transport) = match self
             .try_client_with_throttle_retries(&primary_target, &urls, &req)
             .await
         {
             Ok(json) => {
-                if preferred_proxy_transport_errors.is_some() {
+                if preferred_proxy_failure.is_some() {
                     self.set_prefer_fallback_proxy(false);
                 }
                 return Ok(json);
             }
             Err(ClientPassFailure::NonRetriable(e)) => return Err(e),
-            Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
+            Err(ClientPassFailure::Endpoints {
+                errors,
+                any_non_transport,
+                ..
+            }) => (errors, any_non_transport),
         };
 
         let mut fallback_transport_errors: Option<Vec<String>> = None;
@@ -3576,7 +3758,7 @@ impl EndpointPool {
                 let proxy_target = ClientTarget {
                     client: sys_client,
                     via_proxy: true,
-                    skip_loopback: true,
+                    skip_loopback,
                     record_failures: true,
                     abort_if_proxy_preferred: false,
                 };
@@ -3606,10 +3788,15 @@ impl EndpointPool {
             }
         }
 
-        if let Some(proxy_errors) = preferred_proxy_transport_errors {
-            return Err(BinanceNetError::AllEndpointsFailed(
-                proxy_errors.join("; "),
-            ));
+        if let Some((proxy_errors, proxy_non_transport, proxy_throttle)) = preferred_proxy_failure {
+            if proxy_non_transport && !proxy_throttle {
+                self.set_prefer_fallback_proxy(false);
+            }
+            let mut combined = proxy_errors;
+            if primary_any_non_transport {
+                combined.extend(primary_errors);
+            }
+            return Err(BinanceNetError::AllEndpointsFailed(combined.join("; ")));
         }
 
         let mut all_errors = primary_errors;
@@ -3634,6 +3821,14 @@ impl EndpointPool {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             seq_guard.insert(base_url.to_string(), seq);
+        }
+        {
+            let mut dem = self.demoted_at.write().unwrap_or_else(|p| p.into_inner());
+            if healthy {
+                dem.remove(base_url);
+            } else {
+                dem.insert(base_url.to_string(), Instant::now());
+            }
         }
         let mut guard = self.state.write().await;
         if let Some(entry) = guard.iter_mut().find(|e| e.base_url == base_url) {
@@ -4145,13 +4340,14 @@ mod macos_proxy_tests {
         parse_linux_gsettings_proxy_values, parse_macos_scutil_proxy_output,
         parse_windows_registry_proxy_routes, resolve_system_proxy_with_sources,
         should_bypass_proxy_url, EndpointPool, MacosScutilProxy, ProxyHttpClients, RedirectMode,
-        WindowsRegistryProxy,
+        ResolvedSystemProxy, WindowsRegistryProxy,
     };
     use bcm_core::ProxyMode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn test_parse_macos_scutil_proxy_output_extracts_enabled_protocols_and_exceptions() {
@@ -4597,5 +4793,339 @@ mod macos_proxy_tests {
         )
         .expect("SystemProxy clients");
         assert!(clients.fallback.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue_573_direct_first_auto_falls_back_to_direct_when_preferred_proxy_returns_451_418_or_html() {
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = direct_hits.clone();
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                let h = d_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"serverTime":1700000000000}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_mode_code = Arc::new(AtomicUsize::new(451));
+        let mode_c = proxy_mode_code.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let code = mode_c.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let resp = match code {
+                        451 => "HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        418 => "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                        _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<html>portal</html>".to_string(),
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![format!("http://{direct_addr}")],
+            &format!("http://{proxy_addr}"),
+            true,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+        pool.allow_loopback_fallback_for_test();
+
+        // 1) Proxy returns 451 -> must fall back to direct and reset prefer_fallback_proxy
+        let ok1 = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("must fall back to direct when proxy returns 451");
+        assert_eq!(ok1["serverTime"], 1700000000000i64);
+        assert!(!pool.prefers_fallback_proxy());
+
+        // 2) Proxy returns HTML portal (InvalidPayload) -> must fall back to direct and reset
+        pool.set_prefer_fallback_proxy_for_test(true);
+        proxy_mode_code.store(200, Ordering::SeqCst);
+        let ok2 = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("must fall back to direct when proxy returns portal HTML");
+        assert_eq!(ok2["serverTime"], 1700000000000i64);
+        assert!(!pool.prefers_fallback_proxy());
+
+        // 3) Proxy returns 418 (and triggers 418 cooldown) -> must fall back to direct both on 418 and cooldown skip
+        pool.set_prefer_fallback_proxy_for_test(true);
+        proxy_mode_code.store(418, Ordering::SeqCst);
+        let ok3 = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("must fall back to direct on proxy 418");
+        assert_eq!(ok3["serverTime"], 1700000000000i64);
+        assert!(!pool.prefers_fallback_proxy());
+
+        pool.set_prefer_fallback_proxy_for_test(true);
+        let ok4 = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("must fall back to direct during proxy 418 cooldown");
+        assert_eq!(ok4["serverTime"], 1700000000000i64);
+        assert!(!pool.prefers_fallback_proxy());
+
+        direct_srv.abort();
+        proxy_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_573_refresh_system_proxy_invalid_os_config_enters_fail_closed() {
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = direct_hits.clone();
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                d_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let invalid_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inv_flag = invalid_state.clone();
+        let pool = EndpointPool::new_with_resolved_proxy_detector_for_test(
+            vec![format!("http://{direct_addr}")],
+            ProxyMode::SystemProxy,
+            Duration::from_secs(2),
+            Arc::new(move || {
+                if inv_flag.load(Ordering::SeqCst) {
+                    ResolvedSystemProxy {
+                        invalid_error: Some("无效系统代理端口".into()),
+                        signature: Some("invalid=bad_port".into()),
+                        ..ResolvedSystemProxy::default()
+                    }
+                } else {
+                    ResolvedSystemProxy::default()
+                }
+            }),
+        )
+        .expect("initial SystemProxy pool");
+
+        // Initially no OS proxy configured -> works
+        pool.get_json("/fapi/v1/time").await.expect("initial ok");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+
+        // OS proxy changes to invalid configuration -> refresh must return true AND fail-closed
+        invalid_state.store(true, Ordering::SeqCst);
+        assert!(
+            pool.refresh_system_proxy_if_changed(),
+            "transition to invalid OS proxy must refresh pool into fail-closed state"
+        );
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("invalid OS proxy in SystemProxy mode must fail closed");
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            1,
+            "fail-closed SystemProxy must never hit direct endpoint, err={err}"
+        );
+
+        // Fix OS proxy -> recovers cleanly
+        invalid_state.store(false, Ordering::SeqCst);
+        assert!(pool.refresh_system_proxy_if_changed());
+        pool.get_json("/fapi/v1/time")
+            .await
+            .expect("recovered OS proxy must succeed");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+
+        direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_573_proxy_http_clients_get_text_sticky_and_502_503_504_fallback() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind primary");
+        let primary_addr = primary_listener.local_addr().expect("primary addr");
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let primary_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = primary_listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let fb_hits = proxy_hits.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                fb_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"version":"0.9.9"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(2),
+            None,
+            true,
+        )
+        .expect("clients");
+
+        // 1) send_request_with_fallback falls back on GET 503
+        let url = format!("http://{primary_addr}/latest.json");
+        let resp = clients
+            .send_request_with_fallback(&url, |c| c.get(&url))
+            .await
+            .expect("GET 503 must fall back to proxy");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 2) get_text_with_fallback falls back AND flips prefer_fallback sticky so 2nd call skips primary
+        let text1 = clients
+            .get_text_with_fallback(&url)
+            .await
+            .expect("get_text_with_fallback must fall back");
+        assert!(text1.contains("0.9.9"));
+        assert!(
+            clients.prefer_fallback_active(),
+            "get_text_with_fallback fallback success must activate prefer_fallback"
+        );
+        let p_before = primary_hits.load(Ordering::SeqCst);
+        let text2 = clients
+            .get_text_with_fallback(&url)
+            .await
+            .expect("second get_text_with_fallback must use sticky proxy");
+        assert!(text2.contains("0.9.9"));
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            p_before,
+            "second get_text_with_fallback must skip failing primary when prefer_fallback is active"
+        );
+
+        primary_srv.abort();
+        proxy_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_573_demoted_endpoint_recovers_after_ttl_and_shared_client_throttles_probe() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind primary");
+        let primary_addr = primary_listener.local_addr().expect("primary addr");
+        let primary_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let p_fail = primary_fail.clone();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let primary_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = primary_listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                if p_fail.load(Ordering::SeqCst) {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let body = r#"{"serverTime":1}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backup");
+        let backup_addr = backup_listener.local_addr().expect("backup addr");
+        let backup_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = backup_hits.clone();
+        let backup_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = backup_listener.accept().await {
+                b_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"serverTime":2}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut pool = EndpointPool::new(
+            vec![format!("http://{primary_addr}"), format!("http://{backup_addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+        pool.set_demotion_ttl_for_test(Duration::from_millis(60));
+
+        // 1) Primary fails once -> falls back to backup and demotes primary
+        let res1 = pool.get_json("/fapi/v1/time").await.expect("backup succeeds");
+        assert_eq!(res1["serverTime"], 2);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+
+        // 2) Immediate second call uses healthy backup without hitting demoted primary
+        let res2 = pool.get_json("/fapi/v1/time").await.expect("backup used");
+        assert_eq!(res2["serverTime"], 2);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
+
+        // 3) Primary recovers & TTL expires -> next request probes primary and promotes it back healthy
+        primary_fail.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let res3 = pool.get_json("/fapi/v1/time").await.expect("primary recovers");
+        assert_eq!(res3["serverTime"], 1);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        let health = pool.snapshot_health().await;
+        assert!(health.iter().all(|h| h.healthy));
+
+        // 4) SharedProxyHttpClient::get_or_build_async throttles OS proxy probes within interval
+        let shared = super::SharedProxyHttpClient::new();
+        let _ = shared
+            .get_or_build_async(&ProxyMode::DirectFirstAuto, Duration::from_secs(2), None)
+            .await
+            .expect("first build");
+        let _ = shared
+            .get_or_build_async(&ProxyMode::DirectFirstAuto, Duration::from_secs(2), None)
+            .await
+            .expect("second build");
+        assert_eq!(
+            shared.os_probe_count.load(Ordering::SeqCst),
+            1,
+            "SharedProxyHttpClient::get_or_build_async must throttle repeated OS proxy probes"
+        );
+
+        primary_srv.abort();
+        backup_srv.abort();
     }
 }

@@ -454,6 +454,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [partialLoadWarnings, setPartialLoadWarnings] = useState<string[]>([]);
   const [retryingDb, setRetryingDb] = useState(false);
+  const [resettingCorruptSettings, setResettingCorruptSettings] = useState(false);
+  const [resettingCorruptAnomalyCfg, setResettingCorruptAnomalyCfg] = useState(false);
   const [dismissedStartupBanner, setDismissedStartupBanner] = useState(false);
   const [themePersistWarning, setThemePersistWarning] = useState<string | null>(null);
   const [actionPersistWarning, setActionPersistWarning] = useState<string | null>(null);
@@ -501,6 +503,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const coreLoadWarningsRef = useRef<string[]>([]);
   const coldLoadWarningsRef = useRef<string[]>([]);
   const dbReconnectWarningsRef = useRef<string[]>([]);
+  const settingsUnlockWarningsRef = useRef<string[]>([]);
+  const anomalyUnlockWarningsRef = useRef<string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -668,19 +672,28 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, []);
 
   const applyPartialLoadWarnings = useCallback(
-    (source: 'core' | 'cold' | 'dbReconnect', labels: string[]) => {
+    (
+      source: 'core' | 'cold' | 'dbReconnect' | 'settingsUnlock' | 'anomalyUnlock',
+      labels: string[],
+    ) => {
       if (source === 'core') {
         coreLoadWarningsRef.current = labels;
       } else if (source === 'cold') {
         coldLoadWarningsRef.current = labels;
-      } else {
+      } else if (source === 'dbReconnect') {
         dbReconnectWarningsRef.current = labels;
+      } else if (source === 'settingsUnlock') {
+        settingsUnlockWarningsRef.current = labels;
+      } else {
+        anomalyUnlockWarningsRef.current = labels;
       }
       const next = Array.from(
         new Set([
           ...coreLoadWarningsRef.current,
           ...coldLoadWarningsRef.current,
           ...dbReconnectWarningsRef.current,
+          ...settingsUnlockWarningsRef.current,
+          ...anomalyUnlockWarningsRef.current,
         ]),
       );
       setPartialLoadWarnings((prev) =>
@@ -1957,6 +1970,85 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     setProxyCacheEpoch((n) => n + 1);
   }, [invalidateCrossTabCaches]);
 
+  const handleResetCorruptSettingsAndUnlock = useCallback(async () => {
+    if (!bridge.resetCorruptSettingsAndUnlock || resettingCorruptSettings) return;
+    setResettingCorruptSettings(true);
+    try {
+      const next = await bridge.resetCorruptSettingsAndUnlock();
+      if (!isMountedRef.current) return;
+      const prevProxyMode = lastPersistedSettingsRef.current.proxy_mode;
+      const seq = ++settingsSaveSeqRef.current;
+      hasPersistedUserSaveRef.current = true;
+      settingsDirtyRef.current = false;
+      lastPersistedSeqRef.current = seq;
+      lastPersistedSettingsRef.current = next;
+      settingsRef.current = next;
+      settingsTempUnlockedRef.current = false;
+      setSettingsTempUnlocked(false);
+      settingsHydratedRef.current = true;
+      setSettingsReady(true);
+      setSettingsLoadError(null);
+      setSettings(next);
+      applyThemeAttribute(next.theme);
+      pendingThemeOverrideRef.current = null;
+      setThemePersistWarning(null);
+      setActionPersistWarning(null);
+      applyPartialLoadWarnings('settingsUnlock', []);
+      setRuntimeProfile((prev) => {
+        if (!prev.startup_warnings?.length) return prev;
+        const filtered = prev.startup_warnings.filter(
+          (w) =>
+            !w.includes('启动读取基础配置失败') &&
+            !w.startsWith('自定义代理凭据') &&
+            !w.startsWith('自定义代理配置加载失败'),
+        );
+        return filtered.length === prev.startup_warnings.length
+          ? prev
+          : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
+      });
+      if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
+        handleProxyReapplied();
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const errLabel = `基础配置持久化解锁(${formatUserErrorZh(err)})`;
+      applyPartialLoadWarnings('settingsUnlock', [errLabel]);
+    } finally {
+      if (isMountedRef.current) {
+        setResettingCorruptSettings(false);
+      }
+    }
+  }, [applyPartialLoadWarnings, bridge, handleProxyReapplied, resettingCorruptSettings]);
+
+  const handleResetCorruptAnomalyConfigAndUnlock = useCallback(async () => {
+    if (!bridge.resetCorruptAnomalyConfigAndUnlock || resettingCorruptAnomalyCfg) return;
+    setResettingCorruptAnomalyCfg(true);
+    try {
+      const nextCfg = await bridge.resetCorruptAnomalyConfigAndUnlock();
+      if (!isMountedRef.current) return;
+      anomalyConfigSeqRef.current += 1;
+      setAnomalyConfig(nextCfg);
+      applyPartialLoadWarnings('anomalyUnlock', []);
+      setRuntimeProfile((prev) => {
+        if (!prev.startup_warnings?.length) return prev;
+        const filtered = prev.startup_warnings.filter(
+          (w) => !w.includes('启动读取异动规则配置失败'),
+        );
+        return filtered.length === prev.startup_warnings.length
+          ? prev
+          : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
+      });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const errLabel = `异动规则持久化解锁(${formatUserErrorZh(err)})`;
+      applyPartialLoadWarnings('anomalyUnlock', [errLabel]);
+    } finally {
+      if (isMountedRef.current) {
+        setResettingCorruptAnomalyCfg(false);
+      }
+    }
+  }, [applyPartialLoadWarnings, bridge, resettingCorruptAnomalyCfg]);
+
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
       if (settingsTempUnlockedRef.current) {
@@ -2487,6 +2579,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const hasProxyStartupWarning = startupWarningsList.some(
     (w) => w.includes('自定义代理') || w.includes('代理'),
   );
+  const hasLockedSettingsStartupWarning = startupWarningsList.some((w) =>
+    w.includes('启动读取基础配置失败'),
+  );
+  const hasLockedAnomalyCfgStartupWarning = startupWarningsList.some((w) =>
+    w.includes('启动读取异动规则配置失败'),
+  );
   const showUndecryptableSummaryLine =
     undecryptableSummary.hasAny &&
     !(undecryptableSummary.hasOnlyCustomProxy && hasProxyStartupWarning);
@@ -2725,6 +2823,32 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 重试读取
               </button>
             )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              hasLockedSettingsStartupWarning &&
+              bridge.resetCorruptSettingsAndUnlock && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  disabled={resettingCorruptSettings}
+                  onClick={() => void handleResetCorruptSettingsAndUnlock()}
+                >
+                  {resettingCorruptSettings ? '解锁基础配置中...' : '确认重置并解锁基础配置'}
+                </button>
+              )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              hasLockedAnomalyCfgStartupWarning &&
+              bridge.resetCorruptAnomalyConfigAndUnlock && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  disabled={resettingCorruptAnomalyCfg}
+                  onClick={() => void handleResetCorruptAnomalyConfigAndUnlock()}
+                >
+                  {resettingCorruptAnomalyCfg ? '解锁异动规则中...' : '确认重置并解锁异动规则'}
+                </button>
+              )}
             {!runtimeProfile.db_degraded &&
               !dismissedStartupBanner &&
               (undecryptableSummary.networkLabels.length > 0 || hasProxyStartupWarning) && (

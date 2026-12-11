@@ -3019,6 +3019,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [wsReconnecting, setWsReconnecting] = useState(false);
   const [streamStale, setStreamStale] = useState(false);
   const [wsLastError, setWsLastError] = useState<string | null>(null);
+  const wsBackfillErrorActiveRef = useRef(false);
   const streamStaleRef = useRef(false);
   streamStaleRef.current = streamStale;
   const lastWsReportedFrameAtMsRef = useRef(0);
@@ -3482,6 +3483,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const now = Date.now();
       lastMarketFrameAtRef.current = now;
       if (streamStaleRef.current) setStreamStale(false);
+      if (wsBackfillErrorActiveRef.current) {
+        wsBackfillErrorActiveRef.current = false;
+        setWsLastError(null);
+      }
       setLruMapEntry(
         fetchedAtMsByKeyRef.current,
         cacheKey,
@@ -3881,6 +3886,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let unlistenTrade: (() => void) | undefined;
     let unlistenWsStatus: (() => void) | undefined;
     let unlistenBackfill: (() => void) | undefined;
+    let unlistenBackfillError: (() => void) | undefined;
 
     lastMarketFrameAtRef.current = Date.now();
     lastWsReportedFrameAtMsRef.current = 0;
@@ -3889,6 +3895,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let lastSeenConnectedAtMs: number | null = null;
     setStreamStale(false);
     setWsReconnecting(false);
+    wsBackfillErrorActiveRef.current = false;
     setWsLastError(null);
     const staleTimerId = window.setInterval(() => {
       if (!mounted) return;
@@ -4128,6 +4135,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const nextReconnecting = Boolean(st.reconnecting || !st.connected);
         setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
         if (st.last_error && st.last_error.trim() && (nextReconnecting || !st.connected)) {
+          wsBackfillErrorActiveRef.current = false;
           setWsLastError(
             formatUserErrorZh(st.last_error, {
               proxyMode: proxyModeRef.current,
@@ -4135,6 +4143,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             }),
           );
         } else if (st.connected && !st.reconnecting) {
+          wsBackfillErrorActiveRef.current = false;
           setWsLastError(null);
         }
         if (
@@ -4202,6 +4211,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         setLoadingChart(false);
         setChartErrorState(null);
         if (streamStaleRef.current) setStreamStale(false);
+        if (wsBackfillErrorActiveRef.current) {
+          wsBackfillErrorActiveRef.current = false;
+          setWsLastError(null);
+        }
         setMarketSnapState({ symbol: activeSymbolNorm, interval, snap: cleanSnap });
         setKlineState((prev) =>
           mergeSnapshotKlinesWithLive(
@@ -4242,6 +4255,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         }
       });
 
+    void bridge
+      .onFuturesMarketBackfillError?.((errEv) => {
+        if (
+          !mounted ||
+          errEv.symbol.toUpperCase() !== activeSymbolNorm ||
+          errEv.interval !== interval
+        ) {
+          return;
+        }
+        wsBackfillErrorActiveRef.current = true;
+        setStreamStale(true);
+        setWsLastError(
+          formatUserErrorZh(errEv.message, {
+            proxyMode: proxyModeRef.current,
+            symbol: activeSymbolNorm,
+          }),
+        );
+      })
+      ?.then((fn) => {
+        if (!mounted) fn();
+        else unlistenBackfillError = fn;
+      })
+      ?.catch((err) => {
+        console.warn('[bcm] onFuturesMarketBackfillError subscribe failed:', err);
+      });
+
     return () => {
       mounted = false;
       window.clearInterval(staleTimerId);
@@ -4255,6 +4294,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       unlistenTrade?.();
       unlistenWsStatus?.();
       unlistenBackfill?.();
+      unlistenBackfillError?.();
     };
   }, [bridge, activeSymbolNorm, interval]);
 
