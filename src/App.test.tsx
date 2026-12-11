@@ -1701,7 +1701,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     }
     // Overlays default to OFF; opt in for overlay assertions
     await user.click(screen.getByLabelText('带单员均价与强平线'));
-    await user.click(screen.getByLabelText('CoinGlass 8档清算磁吸带'));
+    await user.click(screen.getByLabelText('8档清算磁吸带 (本地估算)'));
 
     // Switch timeframe to 4h
     await user.click(screen.getByRole('tab', { name: '4h' }));
@@ -1710,9 +1710,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '4h');
     });
 
-    // 2) Trader entry + liquidation estimate overlay badge & CoinGlass 8-band legend visible
+    // 2) Trader entry + cross-margin liquidation estimate overlay badge (4.74x -> 74,308.2) & 8-band legend visible
     expect((await screen.findAllByText(/93,800\.0/)).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText(/92,293\.2/)).toBeInTheDocument();
+    expect(screen.getAllByText(/74,308\.2/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/50x 空单强平磁吸带/).length).toBeGreaterThan(0);
 
     // 3) Latest trades tab displays real recent_trades stream
@@ -3008,10 +3008,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(screen.queryByText('~0.00x')).not.toBeInTheDocument();
     expect(screen.getByText(/未选带单员 \(按 1\.00x 估算\)/)).toBeInTheDocument();
-    expect(screen.getByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+    expect(screen.getByText(/未对标带单员（演示估算）：当前仅按参考本金/)).toBeInTheDocument();
 
     // 2) Core jargon HelpTips render concise plain-language tooltips on click without toggling checkboxes
-    for (const term of ['语音电话防骚扰锁', 'CoinGlass 8档清算磁吸带', '纯算仓辅助']) {
+    for (const term of ['语音电话防骚扰锁', '8档清算磁吸带', '纯算仓辅助']) {
       const tipBtn = screen.getByRole('button', { name: `解释：${term}` });
       await user.click(tipBtn);
       expect(await screen.findByRole('tooltip')).toBeInTheDocument();
@@ -4673,7 +4673,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
     expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
     expect(screen.getByText('-0.0185%')).toBeInTheDocument();
-    const liqCb171Early = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    const liqCb171Early = screen.getByLabelText('8档清算磁吸带 (本地估算)') as HTMLInputElement;
     if (!liqCb171Early.checked) fireEvent.click(liqCb171Early);
     expect(screen.getByText(/97,960\.0/)).toBeInTheDocument();
 
@@ -4691,7 +4691,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText('3,510.25')).not.toBeInTheDocument();
     expect(screen.getByText('-0.0185%')).toBeInTheDocument();
 
-    const liqCb171 = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    const liqCb171 = screen.getByLabelText('8档清算磁吸带 (本地估算)') as HTMLInputElement;
     if (!liqCb171.checked) fireEvent.click(liqCb171);
 
     // Live BTCUSDT markPriceUpdate updates header mark price, funding rate, and re-anchors liquidation bands
@@ -5212,10 +5212,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     const phoneBtn = await screen.findByRole('button', { name: '解释：语音电话防骚扰锁' });
-    const coinglassBtn = screen.getByRole('button', { name: '解释：CoinGlass 8档清算磁吸带' });
+    const coinglassBtn = screen.getByRole('button', { name: '解释：8档清算磁吸带' });
     const sizerBtn = screen.getByRole('button', { name: '解释：纯算仓辅助' });
     const levBtn = screen.getByRole('button', { name: '解释：全账户动态杠杆' });
-    const liqCheckbox = screen.getByRole('checkbox', { name: /CoinGlass 8档清算磁吸带/ }) as HTMLInputElement;
+    const liqCheckbox = screen.getByRole('checkbox', { name: /8档清算磁吸带/ }) as HTMLInputElement;
     const initialLiqChecked = liqCheckbox.checked;
 
     // 1. Open 语音电话防骚扰锁
@@ -5223,10 +5223,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getAllByRole('tooltip')).toHaveLength(1);
     expect(screen.getByRole('tooltip')).toHaveTextContent('语音电话防骚扰锁');
 
-    // 2. Directly click CoinGlass 8档清算磁吸带 without dismissing the first popover
+    // 2. Directly click 8档清算磁吸带 without dismissing the first popover
     await user.click(coinglassBtn);
     expect(screen.getAllByRole('tooltip')).toHaveLength(1);
-    expect(screen.getByRole('tooltip')).toHaveTextContent('CoinGlass 8档清算磁吸带');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('8档清算磁吸带');
     expect(phoneBtn).toHaveAttribute('aria-expanded', 'false');
     expect(coinglassBtn).toHaveAttribute('aria-expanded', 'true');
     expect(liqCheckbox.checked).toBe(initialLiqChecked);
@@ -6729,7 +6729,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
 
-    const liqCb167 = await screen.findByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    const liqCb167 = await screen.findByLabelText('8档清算磁吸带 (本地估算)') as HTMLInputElement;
     expect(liqCb167.checked).toBe(false);
     fireEvent.click(liqCb167);
 
@@ -6746,7 +6746,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(notifySecondaryBtn).toHaveClass('bn-btn-gray');
 
     // 3) CoinGlass 8-band strip uses .liq-strip-row so all 8 badges wrap cleanly without right-edge clipping (#253)
-    const liqLabel = await screen.findByText('CoinGlass 8档清算带:');
+    const liqLabel = await screen.findByText('8档清算带(本地估算):');
     expect(liqLabel.parentElement).toHaveClass('liq-strip-row');
 
     // 4) Stop-loss risk row clarifies percentage is "占本金"
@@ -6788,7 +6788,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     render(<App bridge={bridge} />);
-    expect(await screen.findByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+    expect(await screen.findByText(/未对标带单员（演示估算）：当前仅按参考本金/)).toBeInTheDocument();
 
     // Visit CopyTradingView detail for an unwatched trader, then go back to Futures without choosing benchmark
     await user.click(screen.getByRole('button', { name: '跟单交易' }));
@@ -6796,7 +6796,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText('项目表现')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /^合约$/ }));
-    expect(await screen.findByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+    expect(await screen.findByText(/未对标带单员（演示估算）：当前仅按参考本金/)).toBeInTheDocument();
     expect(screen.queryByText(/对标 \(鎏渊\)/)).not.toBeInTheDocument();
 
     // Explicitly jump from detail view ("在合约K线叠图与算仓查看") as a temporary unwatched benchmark (auto-switches to ETHUSDT)

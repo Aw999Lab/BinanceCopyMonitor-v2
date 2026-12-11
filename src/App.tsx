@@ -495,6 +495,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
   const activeSymbolRef = useRef<string>('BTCUSDT');
   const [dataSymbol, setDataSymbol] = useState<string>('BTCUSDT');
+  const [dataSubTabRequest, setDataSubTabRequest] = useState<{
+    tab: 'dashboard' | 'rules';
+    seq: number;
+  }>({ tab: 'dashboard', seq: 0 });
   const [futuresInterval, setFuturesInterval] = useState<FuturesInterval>('15m');
   const futuresMarketCacheRef = useRef<Map<string, FuturesMarketCacheEntry>>(new Map());
   const futuresDerivCacheRef = useRef<Map<string, FuturesDerivativesCacheEntry>>(new Map());
@@ -1708,10 +1712,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     futuresViewPrefsRef.current = prefs;
   }, []);
   const handleNavigateCopy = useCallback(() => setSection('copy'), []);
-  const handleNavigateData = useCallback((sym?: string) => {
+  const handleSelectDataSection = useCallback(() => {
+    setDataSubTabRequest((prev) =>
+      prev.tab === 'dashboard' ? prev : { tab: 'dashboard', seq: prev.seq + 1 },
+    );
+    setSection('data');
+  }, []);
+  const handleNavigateData = useCallback((sym?: string, targetTab: 'dashboard' | 'rules' = 'dashboard') => {
     const resolved = sym ? (mapSymbolToUsdmChart(sym) ?? resolveFuturesSymbolInput(sym)?.symbol ?? null) : null;
     const fallback = parseFuturesSymbolInput(activeSymbolRef.current) ?? 'BTCUSDT';
     setDataSymbol(resolved ?? fallback);
+    setDataSubTabRequest((prev) => ({ tab: targetTab, seq: prev.seq + 1 }));
     setSection('data');
   }, []);
   const handleOpenFuturesDrawer = useCallback(
@@ -1947,7 +1958,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 type="button"
                 className={`bn-nav-item ${section === 'data' ? 'active' : ''}`}
                 aria-current={section === 'data' ? 'page' : undefined}
-                onClick={() => setSection('data')}
+                onClick={handleSelectDataSection}
               >
                 数据与异动
               </button>
@@ -2303,6 +2314,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             <AnomalyRadarView
               bridge={bridge}
               activeSymbol={dataSymbol}
+              initialSubTabRequest={dataSubTabRequest}
               onChangeSymbol={setDataSymbol}
               onJumpToFuturesChart={handleJumpToFuturesChart}
               elfItems={elfAnomalies}
@@ -2478,7 +2490,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             type="button"
             className={`m-tab ${section === 'data' ? 'active' : ''}`}
             aria-current={section === 'data' ? 'page' : undefined}
-            onClick={() => setSection('data')}
+            onClick={handleSelectDataSection}
           >
             <MobileTabIcon kind="data" />
             <span>数据与异动</span>

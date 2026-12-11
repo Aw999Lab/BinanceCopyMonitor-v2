@@ -1021,7 +1021,7 @@ export function LeadTraderDetailView({
                           style={{ color: 'var(--color-SecondaryText)' }}
                           title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算"
                         >
-                          全仓 (按10x估ROE)
+                          全仓 (按10x估回报率)
                         </span>
                       )}
                     </td>

@@ -227,6 +227,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
 export const MAX_COPY_CAPITAL_USDT = 1_000_000_000;
 export const MAX_COPY_RATIO = 100;
 export const MAX_STOP_LOSS_PCT = 100;
+export const MAX_COPY_TARGET_LEVERAGE = 200;
 
 export function decimalsFromStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 0;
@@ -438,8 +439,14 @@ export function calculateCopySizing(
     targetLeverage = 1;
   }
 
-  if (!Number.isFinite(targetLeverage) || targetLeverage <= 0) {
-    return invalidResult('有效杠杆超出计算上限，请检查对标带单员净值或输入参数');
+  if (
+    !Number.isFinite(targetLeverage) ||
+    targetLeverage <= 0 ||
+    targetLeverage > MAX_COPY_TARGET_LEVERAGE
+  ) {
+    return invalidResult(
+      '有效杠杆超出计算上限（>200x），对标带单员净值过低或接近强平，已拦截防算仓爆炸',
+    );
   }
 
   const coinMFace = coinMContractSizeUsd(spec.symbol);
@@ -496,17 +503,20 @@ export function estimatePositionLiquidationPrice(
     return null;
   }
   const lev =
-    pos.leverage !== null && Number.isFinite(pos.leverage) && pos.leverage > 0
-      ? pos.leverage
-      : effectiveLeverage !== null && Number.isFinite(effectiveLeverage) && effectiveLeverage > 0
-        ? effectiveLeverage
+    effectiveLeverage !== null && Number.isFinite(effectiveLeverage) && effectiveLeverage > 0
+      ? effectiveLeverage
+      : pos.leverage !== null && Number.isFinite(pos.leverage) && pos.leverage > 0
+        ? pos.leverage
         : null;
   if (lev === null) return null;
   const mmr = 0.004;
-  if (pos.side === 'Long') {
-    return Math.max(0, pos.entry_price * ((1 - 1 / lev) / (1 - mmr)));
+  if (1 / lev <= mmr) {
+    return pos.entry_price;
   }
-  return Math.max(0, pos.entry_price * ((1 + 1 / lev) / (1 + mmr)));
+  if (pos.side === 'Long') {
+    return Math.min(pos.entry_price, Math.max(0, pos.entry_price * ((1 - 1 / lev) / (1 - mmr))));
+  }
+  return Math.max(pos.entry_price, pos.entry_price * ((1 + 1 / lev) / (1 + mmr)));
 }
 
 export interface EntryPriceDiffEvaluation {

@@ -1,11 +1,12 @@
 use crate::commands::{acquire_inflight_lock, present_alert_on_host, AppCoreState};
 use bcm_binance::{
     merge_fast_orders_with_cached, sanitize_trusted_media_url_opt, BinanceNetError,
-    CopyTradeClient, TraderFullSnapshot, MAX_RETAINED_ORDERS,
+    CopyTradeClient, TraderFullSnapshot, FAST_RETAINED_ORDERS,
 };
 use bcm_core::{
-    build_operation_timeline, diff_positions_for_alerts, AlertEvent, PortfolioStatus,
-    ThreeTierLeverage, TraderPosition, WatchTier,
+    build_operation_timeline, compute_three_tier_leverage, diff_positions_for_alerts,
+    reconstruct_hidden_positions, AlertEvent, PortfolioStatus, ThreeTierLeverage, TraderPosition,
+    WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
 use serde::{Deserialize, Serialize};
@@ -234,17 +235,52 @@ pub(crate) fn reconcile_poller_snapshot(
             curr.fetched_at_ms = curr.fetched_at_ms.max(db.fetched_at_ms);
         }
         if !curr.position_show
+            && !db.position_show
             && db.recent_orders.len() > curr.recent_orders.len()
             && curr.recent_orders.len() >= 100
         {
-            let start_60d_ms = (curr.fetched_at_ms - 60_i64 * 86_400_000).max(0);
-            curr.recent_orders = merge_fast_orders_with_cached(
-                curr.recent_orders,
-                Some(db.recent_orders.as_slice()),
-                start_60d_ms,
-                MAX_RETAINED_ORDERS,
-            );
-            curr.timeline = build_operation_timeline(&curr.recent_orders, 300_000);
+            let curr_oldest = curr
+                .recent_orders
+                .iter()
+                .map(|o| o.order_update_time_ms)
+                .filter(|&t| t > 0)
+                .min();
+            let db_newest = db
+                .recent_orders
+                .iter()
+                .map(|o| o.order_update_time_ms)
+                .filter(|&t| t > 0)
+                .max();
+            let overlaps = match (curr_oldest, db_newest) {
+                (Some(co), Some(dn)) => co <= dn,
+                _ => true,
+            };
+            if overlaps {
+                let prev_len = curr.recent_orders.len();
+                let start_60d_ms = (curr.fetched_at_ms - 60_i64 * 86_400_000).max(0);
+                curr.recent_orders = merge_fast_orders_with_cached(
+                    curr.recent_orders,
+                    Some(db.recent_orders.as_slice()),
+                    start_60d_ms,
+                    FAST_RETAINED_ORDERS,
+                );
+                curr.timeline = build_operation_timeline(&curr.recent_orders, 300_000);
+                if curr.recent_orders.len() > prev_len {
+                    let mut marks: HashMap<String, f64> = HashMap::new();
+                    for p in db.positions.iter().chain(curr.positions.iter()) {
+                        if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                            marks.insert(p.symbol.trim().to_ascii_uppercase(), p.mark_price);
+                        }
+                    }
+                    curr.positions = reconstruct_hidden_positions(
+                        &curr.recent_orders,
+                        &curr.position_history,
+                        &marks,
+                    );
+                    curr.leverage_summary =
+                        compute_three_tier_leverage(curr.margin_balance_usdt, &curr.positions);
+                }
+            }
         }
     }
     Some(curr)
@@ -1985,6 +2021,99 @@ mod tests {
             .await
             .is_none(),
             "snapshot from prior network_epoch must be discarded"
+        );
+    }
+
+    #[test]
+    fn test_issue_516_reconcile_preserves_500_orders_and_positions_without_30s_oscillation() {
+        use bcm_core::{PortfolioStatus, PositionSideLabel, RawOrderFill, ThreeTierLeverage};
+
+        let make_fill = |sym: &str, side: &str, qty: f64, px: f64, ts: i64| RawOrderFill {
+            symbol: sym.into(),
+            side: side.into(),
+            position_side: "LONG".into(),
+            executed_qty: qty,
+            avg_price: px,
+            total_pnl: 0.0,
+            order_time_ms: ts,
+            order_update_time_ms: ts,
+        };
+
+        // Cached snapshot from fast poll has 450 fills:
+        // - 1 older ETHUSDT Long open fill (index 449, outside 300-order full hydration window!)
+        // - 449 newer BTCUSDT fills (100..449)
+        let base_ts = 2_000_000_000_000_i64;
+        let mut db_orders: Vec<RawOrderFill> = (0..449)
+            .map(|i| make_fill("BTCUSDT", "BUY", 0.001, 90_000.0, base_ts - (i as i64) * 1_000))
+            .collect();
+        db_orders.push(make_fill("ETHUSDT", "BUY", 5.0, 3_000.0, base_ts - 449_000));
+
+        let mut db_snap = TraderFullSnapshot {
+            portfolio_id: "p516".into(),
+            nickname: "震荡测试".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: false,
+            time_range: "30D".into(),
+            current_copy_count: 10,
+            max_copy_count: 100,
+            total_copy_count: 20,
+            close_lead_count: 0,
+            aum_usdt: 100_000.0,
+            copy_aum_usdt: 50_000.0,
+            margin_balance_usdt: 50_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 10.0,
+            pnl_30d: 1_000.0,
+            mdd_30d: 5.0,
+            win_rate_30d: 60.0,
+            sharp_ratio: Some(1.5),
+            win_orders: 6,
+            total_orders: 10,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage::default(),
+            positions: vec![TraderPosition {
+                symbol: "ETHUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 5.0,
+                entry_price: 3_000.0,
+                mark_price: 3_100.0,
+                unrealized_pnl: 500.0,
+                roe_pct: 33.3,
+                leverage: Some(10),
+                leverage_inferred: true,
+                is_hidden_penetrated: true,
+            }],
+            timeline: vec![],
+            recent_orders: db_orders.clone(),
+            position_history: vec![],
+            fetched_at_ms: base_ts,
+            positions_fetched_at_ms: Some(base_ts),
+        };
+        db_snap.leverage_summary = bcm_core::compute_three_tier_leverage(50_000.0, &db_snap.positions);
+
+        // 30s full hydration only returns the newest 300 BTCUSDT fills (ETHUSDT is at #450)
+        let mut full_snap = db_snap.clone();
+        full_snap.fetched_at_ms = base_ts + 5_000;
+        full_snap.positions_fetched_at_ms = Some(base_ts + 5_000);
+        full_snap.recent_orders = (0..300)
+            .map(|i| make_fill("BTCUSDT", "BUY", 0.001, 90_000.0, base_ts + 5_000 - (i as i64) * 1_000))
+            .collect();
+        full_snap.positions = vec![]; // missing ETHUSDT because 300 orders truncated it!
+
+        let reconciled = reconcile_poller_snapshot(full_snap, Some(&db_snap)).expect("reconciled");
+        assert_eq!(
+            reconciled.recent_orders.len(),
+            455,
+            "30s full hydration must not truncate fast-poll 450+ order window back to 300"
+        );
+        assert!(
+            reconciled.positions.iter().any(|p| p.symbol == "ETHUSDT"),
+            "reconciled snapshot must preserve ETHUSDT position across 30s full hydration without oscillating"
         );
     }
 }

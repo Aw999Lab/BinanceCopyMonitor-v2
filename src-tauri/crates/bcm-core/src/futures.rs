@@ -367,6 +367,7 @@ pub fn format_smart_price(
 
 pub const MAX_COPY_CAPITAL_USDT: f64 = 1_000_000_000.0;
 pub const MAX_COPY_RATIO: f64 = 100.0;
+pub const MAX_COPY_TARGET_LEVERAGE: f64 = 200.0;
 pub const MAX_STOP_LOSS_PCT: f64 = 100.0;
 
 pub fn decimals_from_step(step: f64) -> u32 {
@@ -503,8 +504,10 @@ pub fn calculate_copy_sizing(
         }
     };
 
-    if !target_leverage.is_finite() || target_leverage <= 0.0 {
-        return invalid_result("有效杠杆超出计算上限，请检查对标带单员净值或输入参数");
+    if !target_leverage.is_finite() || target_leverage <= 0.0 || target_leverage > MAX_COPY_TARGET_LEVERAGE {
+        return invalid_result(
+            "有效杠杆超出计算上限（>200x），对标带单员净值过低或接近强平，已拦截防算仓爆炸",
+        );
     }
 
     let coin_m_face_value = coin_m_contract_size_usd(&spec.symbol);
@@ -574,18 +577,29 @@ pub fn estimate_position_liquidation_price(
     if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
         return None;
     }
-    let lev = pos
-        .leverage
-        .map(|l| l as f64)
-        .filter(|&l| l.is_finite() && l > 0.0)
-        .or_else(|| effective_leverage.filter(|l| l.is_finite() && *l > 0.0))?;
+    // Binance Copy-Trade lead portfolios are cross-margin accounts: prefer the account's
+    // real effective leverage when available so a high panel slider (e.g. 50x) on a lightly
+    // utilized wallet does not fabricate a phantom near-entry liquidation line. Fall back
+    // to `pos.leverage` for isolated positions or when effective leverage is unavailable.
+    let lev = effective_leverage
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .or_else(|| {
+            pos.leverage
+                .map(|l| l as f64)
+                .filter(|&l| l.is_finite() && l > 0.0)
+        })?;
     let mmr = 0.004_f64;
+    if 1.0 / lev <= mmr {
+        // High leverage (>= 250x) or near-depleted cross equity: initial margin <= mmr,
+        // clamp to entry_price so liquidation never inverts onto the profitable side.
+        return Some(pos.entry_price);
+    }
     match pos.side {
         PositionSideLabel::Long => {
-            Some((pos.entry_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).max(0.0))
+            Some((pos.entry_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).clamp(0.0, pos.entry_price))
         }
         PositionSideLabel::Short => {
-            Some((pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr))).max(0.0))
+            Some((pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr))).max(pos.entry_price))
         }
     }
 }
@@ -692,8 +706,11 @@ mod tests {
         };
         let liq_long =
             estimate_position_liquidation_price(&long_pos, Some(4.74)).expect("long liq");
-        // 50x isolated equation -> 93800 * (1 - 1/50) / (1 - 0.004) = 92,293.17
-        assert!((liq_long - 93_800.0 * (1.0 - 1.0 / 50.0) / (1.0 - 0.004)).abs() < 1e-4);
+        // Cross-margin prioritizes account effective_leverage (4.74x) over 50x panel slider
+        assert!((liq_long - 93_800.0 * (1.0 - 1.0 / 4.74) / (1.0 - 0.004)).abs() < 1e-4);
+        let liq_long_iso =
+            estimate_position_liquidation_price(&long_pos, None).expect("long iso liq");
+        assert!((liq_long_iso - 93_800.0 * (1.0 - 1.0 / 50.0) / (1.0 - 0.004)).abs() < 1e-4);
 
         let short_pos = TraderPosition {
             symbol: "ETHUSDT".into(),
@@ -945,6 +962,69 @@ mod tests {
             house.suggested_notional_usdt <= 500.0 + 1e-6 && house.effective_ratio_leverage <= 0.5 + 1e-6,
             "<=0.01 equity must conservatively cap at 1x, got {:?}",
             house
+        );
+    }
+
+    #[test]
+    fn test_issue_427_high_lev_non_inversion_cross_priority_and_tiny_equity_sizing_cap() {
+        // 1) High leverage >= 250x must never invert liq_price past entry_price into the profitable side
+        let long_500 = TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: None,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let liq_long_500 = estimate_position_liquidation_price(&long_500, Some(500.0)).expect("500x long");
+        assert!(
+            liq_long_500 <= 100.0 + 1e-9,
+            "500x Long liq must not invert above entry (100.0), got {liq_long_500}"
+        );
+
+        let mut short_500 = long_500.clone();
+        short_500.side = PositionSideLabel::Short;
+        let liq_short_500 = estimate_position_liquidation_price(&short_500, Some(500.0)).expect("500x short");
+        assert!(
+            liq_short_500 >= 100.0 - 1e-9,
+            "500x Short liq must not invert below entry (100.0), got {liq_short_500}"
+        );
+
+        // 2) Cross-margin account effective_leverage (2.0x) must take precedence over 50x panel leverage
+        let mut cross_pos = long_500;
+        cross_pos.entry_price = 93_800.0;
+        cross_pos.leverage = Some(50);
+        let liq_cross = estimate_position_liquidation_price(&cross_pos, Some(2.0)).expect("cross 2x");
+        assert!(
+            (liq_cross - 93_800.0 * (1.0 - 1.0 / 2.0) / (1.0 - 0.004)).abs() < 1e-4,
+            "Cross-margin liq must prefer account effective_leverage (2.0x) over 50x panel leverage, got {liq_cross}"
+        );
+        // When effective_leverage is None, falls back to pos.leverage (50x)
+        let liq_iso_fallback = estimate_position_liquidation_price(&cross_pos, None).expect("fallback 50x");
+        assert!((liq_iso_fallback - 93_800.0 * (1.0 - 1.0 / 50.0) / (1.0 - 0.004)).abs() < 1e-4);
+
+        // 3) Near-depleted equity (0.02 USDT with 50,000 notional -> 2,500,000x) must be blocked with warning
+        let btc = default_symbol_trade_spec("BTCUSDT");
+        let exploded = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 10_000.0,
+                trader_margin_balance_usdt: 0.02,
+                trader_position_notional_usdt: Some(50_000.0),
+                trader_effective_leverage: 2.0,
+                copy_ratio: 0.5,
+                ref_price: 100.0,
+                stop_loss_pct: 2.0,
+            },
+            &btc,
+        );
+        assert_eq!(exploded.suggested_qty, 0.0);
+        assert!(
+            exploded.warning.as_deref().is_some_and(|w| w.contains("上限")),
+            "astronomical leverage sizing must be blocked with cap warning, got {exploded:?}"
         );
     }
 }

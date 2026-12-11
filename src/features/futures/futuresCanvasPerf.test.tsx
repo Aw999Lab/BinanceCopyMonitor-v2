@@ -148,7 +148,7 @@ describe('Futures K-line canvas allocation & hover/tick redraw isolation (#124)'
         fireEvent.click(traderToggle);
       }
       const allChecks = Array.from(container.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
-      const liqToggle = allChecks.find((cb) => cb.closest('label')?.textContent?.includes('CoinGlass'));
+      const liqToggle = allChecks.find((cb) => cb.closest('label')?.textContent?.includes('8档清算磁吸带'));
       if (liqToggle && !liqToggle.checked) {
         fireEvent.click(liqToggle);
       }

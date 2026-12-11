@@ -185,7 +185,15 @@ export function PersonalComparePanel({
                       />
                     </span>
                   </th>
-                  <th className="num-col">均价滑点</th>
+                  <th className="num-col">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span>均价滑点</span>
+                      <HelpTip
+                        label="均价滑点"
+                        text="对比我方持仓开仓均价与带单员开仓均价的成交偏离：正数表示成交价差于带单员（做多买贵/做空卖低），负数表示优于带单员。"
+                      />
+                    </span>
+                  </th>
                   <th>诊断建议</th>
                 </tr>
               </thead>

@@ -418,7 +418,7 @@ describe('Issue #430 precision & consistency regressions', () => {
     );
     expect(screen.queryByText(/100,000\.00x/)).not.toBeInTheDocument();
     expect(screen.getByText(/按 1\.00x 保守估算/)).toBeInTheDocument();
-    expect(screen.getAllByText(/全仓 \(按10x估ROE\)/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/全仓 \(按10x估回报率\)/).length).toBeGreaterThan(0);
     expect(screen.getByText(/\+139\.60%/)).toBeInTheDocument();
   });
 
@@ -453,7 +453,7 @@ describe('Issue #430 precision & consistency regressions', () => {
       />,
     );
 
-    expect(screen.getByText(/全仓 \(按10x估ROE\)/)).toBeInTheDocument();
+    expect(screen.getByText(/全仓 \(按10x估回报率\)/)).toBeInTheDocument();
     expect(screen.getByText(/\+139\.60%/)).toBeInTheDocument();
   });
 });

@@ -712,7 +712,14 @@ pub fn parse_community_feed_response(
     let contents = extract_pgc_rows(root, "contents", "square community feed")?;
 
     let posts: Vec<SquarePost> = contents.iter().filter_map(parse_square_post).collect();
-    let has_more = !posts.is_empty() && contents.len() >= (requested_size.max(1) as usize / 2).max(1);
+    let explicit_has_more = root
+        .get("data")
+        .and_then(|d| d.get("hasMore"))
+        .and_then(|v| v.as_bool());
+    let has_more = match explicit_has_more {
+        Some(flag) => !posts.is_empty() && flag,
+        None => !posts.is_empty() && contents.len() >= (requested_size.max(1) as usize / 4).max(1),
+    };
     Ok(SquareFeedPage {
         posts,
         has_more,
@@ -1613,5 +1620,40 @@ mod tests {
             page3.has_more,
             "empty coin_filter result on non-terminal server page must keep has_more=true"
         );
+    }
+
+    #[test]
+    fn test_issue_516_community_has_more_respects_has_more_field_and_filtered_short_pages() {
+        let short_filtered = json!({
+            "code": "000000",
+            "data": {
+                "contents": (0..15).map(|i| json!({
+                    "id": format!("p-{i}"),
+                    "content": "BTC 测试帖",
+                    "authorName": "作者"
+                })).collect::<Vec<_>>()
+            },
+            "success": true
+        });
+        let page_short = parse_community_feed_response(&short_filtered, 40).expect("parse short");
+        assert!(
+            page_short.has_more,
+            "server returning 15/40 items after server-side filtering must not prematurely truncate has_more"
+        );
+
+        let explicit_end = json!({
+            "code": "000000",
+            "data": {
+                "hasMore": false,
+                "contents": (0..25).map(|i| json!({
+                    "id": format!("e-{i}"),
+                    "content": "BTC 末页",
+                    "authorName": "作者"
+                })).collect::<Vec<_>>()
+            },
+            "success": true
+        });
+        let page_end = parse_community_feed_response(&explicit_end, 40).expect("parse explicit end");
+        assert!(!page_end.has_more, "explicit data.hasMore=false must be respected");
     }
 }

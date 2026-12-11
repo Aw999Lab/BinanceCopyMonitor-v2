@@ -235,6 +235,7 @@ const FAST_ORDER_BURST_MAX_PAGES: usize = 5;
 const POSITION_HISTORY_PAGE_SIZE: usize = 50;
 const POSITION_HISTORY_MAX_PAGES: usize = 3;
 pub const MAX_RETAINED_ORDERS: usize = ORDER_HISTORY_PAGE_SIZE * FULL_ORDER_PAGES;
+pub const FAST_RETAINED_ORDERS: usize = ORDER_HISTORY_PAGE_SIZE * FAST_ORDER_BURST_MAX_PAGES;
 
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
@@ -482,7 +483,17 @@ impl CopyTradeClient {
                 .filter(|&ts| ts > 0)
                 .min()
                 .filter(|&ts| ts > start_ms)
-                .map(|ts| if ts < cursor_end { ts } else { ts.saturating_sub(1) })
+                .map(|ts| {
+                    if ts < cursor_end {
+                        ts
+                    } else {
+                        eprintln!(
+                            "[bcm-binance] order-history page saturated at ms={ts} for {pid}; stepping cursor to {}",
+                            ts.saturating_sub(1)
+                        );
+                        ts.saturating_sub(1)
+                    }
+                })
         };
         Ok((page, next_cursor))
     }
@@ -531,7 +542,9 @@ impl CopyTradeClient {
             .iter()
             .map(|h| (h.symbol.clone(), h.side.clone(), h.opened_ms, h.update_time_ms))
             .collect();
-        for page_num in 2..=max_pages {
+        let mut target_max_pages = max_pages;
+        let mut page_num = 2usize;
+        while page_num <= target_max_pages {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let (page_items, page_total) = self.fetch_position_history_page(pid, page_num).await?;
             let page_len = page_items.len();
@@ -549,12 +562,19 @@ impl CopyTradeClient {
                 }
             }
             let effective_total = page_total.or(total);
+            let drifted = page_len == POSITION_HISTORY_PAGE_SIZE
+                && (added < page_len || page_total > total)
+                && effective_total.is_some_and(|t| hist.len() < t);
+            if drifted && page_num == target_max_pages && target_max_pages == max_pages {
+                target_max_pages += 1;
+            }
             if page_len < POSITION_HISTORY_PAGE_SIZE
-                || added == 0
+                || (added == 0 && page_total <= total)
                 || effective_total.is_some_and(|t| hist.len() >= t)
             {
                 break;
             }
+            page_num += 1;
         }
         Ok(hist)
     }
@@ -1043,11 +1063,12 @@ impl CopyTradeClient {
             let tl = cached.map(|c| c.timeline.clone()).unwrap_or_default();
             (pub_positions, orders, hist, tl)
         } else {
+            let eligible_cached = cached.filter(|c| !c.position_show);
             let orders_fut = self.fetch_orders_page(pid, start_60d_ms, end_ms);
             let pos_hist_fut = self.fetch_position_history_page(pid, 1);
             let (orders_res, pos_hist_res) = tokio::join!(orders_fut, pos_hist_fut);
             let (mut latest_orders, mut next_cursor) = orders_res?;
-            let cached_newest_ms = cached
+            let cached_newest_ms = eligible_cached
                 .and_then(|c| c.recent_orders.iter().map(|o| o.order_update_time_ms).max())
                 .filter(|&ts| ts > 0);
             let mut pages_fetched = 1usize;
@@ -1072,22 +1093,50 @@ impl CopyTradeClient {
                 pages_fetched += 1;
                 let prev_len = latest_orders.len();
                 Self::extend_orders_dedup(&mut latest_orders, next_page);
-                next_cursor = if latest_orders.len() > prev_len {
+                next_cursor = if latest_orders.len() > prev_len || next_c.is_some_and(|nc| nc < cursor) {
                     next_c
                 } else {
                     None
                 };
             }
-            let retain_cap = latest_orders.len().max(MAX_RETAINED_ORDERS);
+            let oldest_fetched_ms = latest_orders
+                .iter()
+                .map(|o| o.order_update_time_ms)
+                .filter(|&t| t > 0)
+                .min();
+            let burst_gap_detected = next_cursor.is_some()
+                && pages_fetched >= FAST_ORDER_BURST_MAX_PAGES
+                && cached_newest_ms.is_some_and(|newest_cached| {
+                    oldest_fetched_ms.is_some_and(|oldest| oldest > newest_cached)
+                });
+            if burst_gap_detected {
+                eprintln!(
+                    "[bcm-binance] order-history burst >{} fills for {pid} without reaching cached window; omitting stale tail to prevent gap",
+                    latest_orders.len()
+                );
+            }
+            let cached_len = if burst_gap_detected {
+                0
+            } else {
+                eligible_cached.map_or(0, |c| c.recent_orders.len())
+            };
+            let retain_cap = latest_orders
+                .len()
+                .max(cached_len)
+                .clamp(MAX_RETAINED_ORDERS, FAST_RETAINED_ORDERS);
             let orders = merge_fast_orders_with_cached(
                 latest_orders,
-                cached.map(|c| c.recent_orders.as_slice()),
+                if burst_gap_detected {
+                    None
+                } else {
+                    eligible_cached.map(|c| c.recent_orders.as_slice())
+                },
                 start_60d_ms,
                 retain_cap,
             );
             let (hist_p1, hist_total) = pos_hist_res?;
             let hist = self
-                .finish_position_history_pages(pid, hist_p1, hist_total, 2)
+                .finish_position_history_pages(pid, hist_p1, hist_total, POSITION_HISTORY_MAX_PAGES)
                 .await?;
             let penetrated = reconstruct_hidden_positions(&orders, &hist, hidden_ref_prices);
             let tl = build_operation_timeline(&orders, 300_000);
@@ -3270,5 +3319,279 @@ mod tests {
         );
         assert_eq!(slow.positions_fetched_at_ms, Some(slow.fetched_at_ms));
         assert_eq!(fast.positions_fetched_at_ms, Some(fast.fetched_at_ms));
+    }
+
+    #[tokio::test]
+    async fn test_issue_516_position_history_drift_fast_pages_same_ms_cursor_and_position_show_flip() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let now_ms = current_epoch_ms();
+        let pos_hist_page1_served = Arc::new(AtomicBool::new(false));
+        let pos_hist_page1_flag = pos_hist_page1_served.clone();
+        let scenario = Arc::new(AtomicUsize::new(0));
+        let scenario_srv = scenario.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let p1_flag = pos_hist_page1_flag.clone();
+                let sc_flag = scenario_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < hdr_end + content_len {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let body_bytes = &raw[hdr_end..raw.len().min(hdr_end + content_len)];
+                    let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                    let cur_sc = sc_flag.load(Ordering::SeqCst);
+
+                    let resp_body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"516001","nickname":"边界测试","status":"ACTIVE","marginBalance":"500000.0","positionShow":false},"success":true}"#.to_string()
+                    } else if first_line.contains("position-history") {
+                        if cur_sc == 0 {
+                            let page_num = req_json.get("pageNumber").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let mut items: Vec<Value> = Vec::new();
+                            if page_num == 1 {
+                                p1_flag.store(true, Ordering::SeqCst);
+                                for i in 0..50 {
+                                    let idx = i + 1;
+                                    items.push(json!({
+                                        "symbol": format!("COIN{idx}USDT"),
+                                        "side": "Long",
+                                        "status": "All Closed",
+                                        "opened": now_ms - 10_000_000 - (idx as i64) * 1_000,
+                                        "closed": now_ms - 9_000_000 - (idx as i64) * 1_000,
+                                        "avgCost": 100.0,
+                                        "avgClosePrice": 101.0,
+                                        "closingPnl": 10.0,
+                                        "maxOpenInterest": 1.0,
+                                        "closedVolume": 1.0,
+                                        "leverage": 10,
+                                        "updateTime": now_ms - 9_000_000 - (idx as i64) * 1_000
+                                    }));
+                                }
+                                json!({"code":"000000","data":{"total":150,"list":items},"success":true}).to_string()
+                            } else {
+                                // Shift by +1 new item inserted at index 0 after page 1 was read!
+                                let start = (page_num - 1) * 50;
+                                for offset in 0..50 {
+                                    let idx = start + offset; // 50..100 for page 2, 100..150 for page 3, 150 for page 4
+                                    if idx <= 150 {
+                                        items.push(json!({
+                                            "symbol": format!("COIN{idx}USDT"),
+                                            "side": "Long",
+                                            "status": "All Closed",
+                                            "opened": now_ms - 10_000_000 - (idx as i64) * 1_000,
+                                            "closed": now_ms - 9_000_000 - (idx as i64) * 1_000,
+                                            "avgCost": 100.0,
+                                            "avgClosePrice": 101.0,
+                                            "closingPnl": 10.0,
+                                            "maxOpenInterest": 1.0,
+                                            "closedVolume": 1.0,
+                                            "leverage": 10,
+                                            "updateTime": now_ms - 9_000_000 - (idx as i64) * 1_000
+                                        }));
+                                    }
+                                }
+                                json!({"code":"000000","data":{"total":151,"list":items},"success":true}).to_string()
+                            }
+                        } else {
+                            r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#.to_string()
+                        }
+                    } else if first_line.contains("order-history") {
+                        if cur_sc == 1 {
+                            // Same-ms 100 fills at T = now_ms - 10_000, plus 1 older fill at T - 5_000
+                            let end_t = req_json.get("endTime").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+                            let t_burst = now_ms - 10_000;
+                            let mut list: Vec<Value> = Vec::new();
+                            if end_t >= t_burst {
+                                for i in 0..100 {
+                                    list.push(json!({
+                                        "symbol": "BTCUSDT",
+                                        "side": "BUY",
+                                        "positionSide": "LONG",
+                                        "executedQty": 0.01,
+                                        "avgPrice": 90_000.0 + (i as f64),
+                                        "totalPnl": 0.0,
+                                        "orderTime": t_burst,
+                                        "orderUpdateTime": t_burst
+                                    }));
+                                }
+                            } else {
+                                list.push(json!({
+                                    "symbol": "ETHUSDT",
+                                    "side": "BUY",
+                                    "positionSide": "LONG",
+                                    "executedQty": 2.0,
+                                    "avgPrice": 3_000.0,
+                                    "totalPnl": 0.0,
+                                    "orderTime": t_burst - 5_000,
+                                    "orderUpdateTime": t_burst - 5_000
+                                }));
+                            }
+                            json!({"code":"000000","data":{"total":list.len(),"list":list},"success":true}).to_string()
+                        } else if cur_sc == 2 {
+                            // positionShow flip true->false: 150 orders across 2 pages
+                            let end_t = req_json.get("endTime").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+                            let list: Vec<Value> = (0..150)
+                                .map(|i| now_ms - 5_000 - (i as i64) * 1_000)
+                                .filter(|&ts| ts <= end_t)
+                                .take(100)
+                                .map(|ts| json!({
+                                    "symbol": "BTCUSDT",
+                                    "side": "BUY",
+                                    "positionSide": "LONG",
+                                    "executedQty": 0.1,
+                                    "avgPrice": 90_000.0,
+                                    "totalPnl": 0.0,
+                                    "orderTime": ts,
+                                    "orderUpdateTime": ts
+                                }))
+                                .collect();
+                            json!({"code":"000000","data":{"total":150,"list":list},"success":true}).to_string()
+                        } else {
+                            r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#.to_string()
+                        }
+                    } else {
+                        r#"{"code":"000000","data":{},"success":true}"#.to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(vec![format!("http://{addr}")], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+
+        // 1) Fast poll must fetch all 3 position_history pages + 1 drift compensation page (recovering COIN150USDT)
+        let fast_drift = client
+            .fetch_trader_positions_fast("516001", None, None, &HashMap::new())
+            .await
+            .expect("drift fast poll");
+        assert!(
+            fast_drift.position_history.len() >= 150,
+            "fast poll must cover 150+ position_history items and recover drifted boundary items, got {}",
+            fast_drift.position_history.len()
+        );
+        assert!(
+            fast_drift.position_history.iter().any(|h| h.symbol == "COIN150USDT"),
+            "boundary item COIN150USDT pushed to page 4 by drift must be recovered"
+        );
+
+        // 2) Same-ms 100-fill page must step cursor to T-1 instead of dropping older ETHUSDT fill
+        scenario.store(1, Ordering::SeqCst);
+        let same_ms = client
+            .fetch_trader_positions_fast("516001", None, None, &HashMap::new())
+            .await
+            .expect("same-ms fast poll");
+        assert!(
+            same_ms.recent_orders.iter().any(|o| o.symbol == "ETHUSDT"),
+            "fast poll must continue past same-ms 100-fill page to T-1 and retrieve ETHUSDT"
+        );
+
+        // 3) positionShow flip true->false must NOT stop at page 1 using stale cached_newest_ms
+        scenario.store(2, Ordering::SeqCst);
+        let mut stale_public_cached = fast_drift.clone();
+        stale_public_cached.position_show = true;
+        stale_public_cached.recent_orders = vec![RawOrderFill {
+            symbol: "OLDUSDT".into(),
+            side: "BUY".into(),
+            position_side: "LONG".into(),
+            executed_qty: 1.0,
+            avg_price: 10.0,
+            total_pnl: 0.0,
+            order_time_ms: now_ms - 20_000,
+            order_update_time_ms: now_ms - 20_000,
+        }];
+        let flipped = client
+            .fetch_trader_positions_fast("516001", Some(&stale_public_cached), None, &HashMap::new())
+            .await
+            .expect("positionShow flip fast poll");
+        assert_eq!(
+            flipped.recent_orders.len(),
+            150,
+            "switching positionShow true->false must fetch full order pages instead of stopping against stale public cache"
+        );
+
+        // 4) 1-page fast poll must preserve >300 cached orders up to FAST_RETAINED_ORDERS (500)
+        // Scenario 2 returns 100 BTCUSDT orders on page 1 down to now_ms - 104_000; add 350 older
+        // cached fills (total 450 <= 500) so index 349 would be truncated under the old 300 cap.
+        let mut cached_450 = flipped.clone();
+        cached_450.position_show = false;
+        cached_450.recent_orders = (0..100)
+            .map(|i| RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 0.1,
+                avg_price: 90_000.0,
+                total_pnl: 0.0,
+                order_time_ms: now_ms - 5_000 - i as i64 * 1_000,
+                order_update_time_ms: now_ms - 5_000 - i as i64 * 1_000,
+            })
+            .chain((0..350).map(|i| RawOrderFill {
+                symbol: if i == 349 { "DEEP450USDT".into() } else { "SOLUSDT".into() },
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1.0,
+                avg_price: 100.0,
+                total_pnl: 0.0,
+                order_time_ms: now_ms - 200_000 - i as i64 * 100,
+                order_update_time_ms: now_ms - 200_000 - i as i64 * 100,
+            }))
+            .collect();
+        let kept_450 = client
+            .fetch_trader_positions_fast("516001", Some(&cached_450), None, &HashMap::new())
+            .await
+            .expect("1-page fast poll preserving 450 cached orders");
+        assert_eq!(
+            kept_450.recent_orders.len(),
+            450,
+            "1-page fast poll must preserve 450 cached+fresh orders instead of truncating to 300"
+        );
+        assert!(
+            kept_450.recent_orders.iter().any(|o| o.symbol == "DEEP450USDT"),
+            "deep cached order #449 must survive subsequent 1-page fast polls"
+        );
     }
 }
