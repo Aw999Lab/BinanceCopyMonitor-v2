@@ -470,35 +470,50 @@ describe('Issue #550 performance bounds, coalescing, and cold startup deferral',
   }, 15000);
 
   it('defers cold square/copy IPCs out of t=0 startup burst when opening on futures tab', async () => {
-    const listWatchedSquareCreators = vi.fn().mockResolvedValue([]);
-    const listSquareBookmarks = vi.fn().mockResolvedValue([]);
-    const listCachedSquarePosts = vi.fn().mockResolvedValue([]);
-    const getCachedCopyLobby = vi.fn().mockResolvedValue(null);
-    const getInitialTicks = vi.fn().mockResolvedValue([]);
+    vi.useFakeTimers();
+    try {
+      const listWatchedSquareCreators = vi.fn().mockResolvedValue([]);
+      const listSquareBookmarks = vi.fn().mockResolvedValue([]);
+      const listCachedSquarePosts = vi.fn().mockResolvedValue([]);
+      const getCachedCopyLobby = vi.fn().mockResolvedValue(null);
+      const getInitialTicks = vi.fn().mockResolvedValue([]);
 
-    const bridge: BcmBridge = {
-      ...defaultBridge,
-      getInitialTicks,
-      listWatchedSquareCreators,
-      listSquareBookmarks,
-      listCachedSquarePosts,
-      getCachedCopyLobby,
-    };
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getInitialTicks,
+        listWatchedSquareCreators,
+        listSquareBookmarks,
+        listCachedSquarePosts,
+        getCachedCopyLobby,
+      };
 
-    render(<App bridge={bridge} />);
-    await waitFor(() => {
+      render(<App bridge={bridge} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(getInitialTicks).toHaveBeenCalledTimes(1);
-    });
 
-    // Immediately after t=0 core startup IPCs resolve, cold Square/Copy IPCs must NOT have fired synchronously in the 12-way burst
-    expect(listWatchedSquareCreators).toHaveBeenCalledTimes(0);
-    expect(listSquareBookmarks).toHaveBeenCalledTimes(0);
-    expect(listCachedSquarePosts).toHaveBeenCalledTimes(0);
-    expect(getCachedCopyLobby).toHaveBeenCalledTimes(0);
+      // Immediately after t=0 core startup IPCs resolve, cold Square/Copy IPCs must NOT have fired synchronously in the 12-way burst
+      expect(listWatchedSquareCreators).toHaveBeenCalledTimes(0);
+      expect(listSquareBookmarks).toHaveBeenCalledTimes(0);
+      expect(listCachedSquarePosts).toHaveBeenCalledTimes(0);
+      expect(getCachedCopyLobby).toHaveBeenCalledTimes(0);
+
+      // After the deferred idle window elapses, cold Square/Copy hydration runs in the background
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      expect(listWatchedSquareCreators).toHaveBeenCalledTimes(1);
+      expect(listSquareBookmarks).toHaveBeenCalledTimes(1);
+      expect(listCachedSquarePosts).toHaveBeenCalledTimes(1);
+      expect(getCachedCopyLobby).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 15000);
 
   it('preserves early Square cold-load warnings and avoids duplicate listCachedSquarePosts when idle callback runs after early tab switch', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       const listWatchedSquareCreators = vi.fn().mockRejectedValue(new Error('creators err'));
       const listSquareBookmarks = vi.fn().mockResolvedValue([]);
@@ -531,13 +546,15 @@ describe('Issue #550 performance bounds, coalescing, and cold startup deferral',
       // Resolve Square cached posts first -> banner shows '广场关注博主'
       await act(async () => {
         postsDef.resolve([]);
+        await Promise.resolve();
       });
-      const banner = await screen.findByTestId('startup-recovery-banner');
+      const banner = screen.getByTestId('startup-recovery-banner');
       expect(banner).toHaveTextContent('广场关注博主');
 
       // Now resolve the late idle getCachedCopyLobby -> must NOT wipe '广场关注博主' from cold warnings!
       await act(async () => {
         lobbyDef.resolve(null);
+        await Promise.resolve();
       });
       expect(screen.getByTestId('startup-recovery-banner')).toHaveTextContent('广场关注博主');
     } finally {
