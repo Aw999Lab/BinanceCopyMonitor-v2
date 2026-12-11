@@ -865,6 +865,8 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         cost_usdt: spend + 0.25,
         realized_usdt: 0,
         doubled_principal_out: false,
+      quad_take_profit_done: false,
+      peak_price_usd: 0,
         stop_loss_price_usd: cand.price_usd * 0.65,
         buy_tax_pct: cand.audit.buy_tax_pct ?? 0,
         sell_tax_pct: cand.audit.sell_tax_pct ?? 0,

@@ -707,6 +707,8 @@ describe('Issue #429 frontend financial precision & formatting regressions', () 
             buy_tax_pct: 0,
             sell_tax_pct: 0,
             doubled_principal_out: false,
+      quad_take_profit_done: false,
+      peak_price_usd: 0,
             dex_url: 'https://dexscreener.com/solana/pair1',
             opened_at_ms: 1796427000000,
           },

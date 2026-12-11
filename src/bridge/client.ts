@@ -1055,6 +1055,8 @@ const rawDefaultBridge: BcmBridge = {
       cost_usdt: totalDebit,
       realized_usdt: 0,
       doubled_principal_out: false,
+      quad_take_profit_done: false,
+      peak_price_usd: 0,
       stop_loss_price_usd: fillPrice * (1 - base.config.stop_loss_pct / 100),
       buy_tax_pct: buyTaxPct,
       sell_tax_pct: sellTaxPct,

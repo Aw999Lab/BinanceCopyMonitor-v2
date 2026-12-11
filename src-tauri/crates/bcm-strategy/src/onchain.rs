@@ -296,6 +296,10 @@ pub struct PaperMemePosition {
     pub cost_usdt: f64,
     pub realized_usdt: f64,
     pub doubled_principal_out: bool,
+    #[serde(default)]
+    pub quad_take_profit_done: bool,
+    #[serde(default)]
+    pub peak_price_usd: f64,
     pub stop_loss_price_usd: f64,
     #[serde(default)]
     pub buy_tax_pct: f64,
@@ -322,6 +326,8 @@ impl Default for PaperMemePosition {
             cost_usdt: 0.0,
             realized_usdt: 0.0,
             doubled_principal_out: false,
+            quad_take_profit_done: false,
+            peak_price_usd: 0.0,
             stop_loss_price_usd: 0.0,
             buy_tax_pct: 0.0,
             sell_tax_pct: 0.0,
@@ -581,6 +587,8 @@ impl MemeSniperPortfolio {
             cost_usdt: total_debit,
             realized_usdt: 0.0,
             doubled_principal_out: false,
+            quad_take_profit_done: false,
+            peak_price_usd: fill_price.max(candidate.price_usd),
             stop_loss_price_usd: sl_price.max(0.0),
             buy_tax_pct: buy_tax,
             sell_tax_pct: sell_tax,
@@ -611,6 +619,14 @@ impl MemeSniperPortfolio {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(pos.current_price_usd);
             pos.current_price_usd = px;
+            if px.is_finite() && px > 0.0 {
+                let prev_peak = if pos.peak_price_usd.is_finite() && pos.peak_price_usd > 0.0 {
+                    pos.peak_price_usd
+                } else {
+                    pos.entry_price_usd
+                };
+                pos.peak_price_usd = prev_peak.max(px);
+            }
 
             let buy_tax = if pos.buy_tax_pct.is_finite() {
                 pos.buy_tax_pct.clamp(0.0, 99.0)
@@ -644,6 +660,38 @@ impl MemeSniperPortfolio {
                     "{} 翻倍出本！已自动卖出 50% 收回 {:.2}U，剩余零成本仓位止损上移至保本位",
                     pos.symbol, net_proceeds
                 ));
+            }
+
+            // 1.5 4x 阶梯止盈：翻倍出本后若继续拉升至 >= 4.0x，再卖出剩余仓位的 50%（原始仓位的 25%）落袋
+            if clean.double_take_half
+                && pos.doubled_principal_out
+                && !pos.quad_take_profit_done
+                && px >= tax_adj_entry * 4.0
+            {
+                let sell_qty = pos.qty * 0.5;
+                let net_proceeds = (sell_qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor
+                    - PAPER_SWAP_GAS_USDT)
+                    .max(0.0);
+                pos.qty -= sell_qty;
+                pos.realized_usdt += net_proceeds;
+                self.cash_usdt += net_proceeds;
+                pos.quad_take_profit_done = true;
+                pos.stop_loss_price_usd = pos.stop_loss_price_usd.max(tax_adj_entry * 2.0);
+                events.push(format!(
+                    "{} 4倍阶梯止盈！再锁定 25% 仓位收回 {:.2}U，剩余利润仓开启峰值移动止损",
+                    pos.symbol, net_proceeds
+                ));
+            }
+
+            // 1.8 峰值回撤 30% 移动止损：翻倍出本且最高价 >= 2.5x 后，止损随最高价动态抬升至 0.70 * peak
+            if pos.doubled_principal_out
+                && pos.peak_price_usd.is_finite()
+                && pos.peak_price_usd >= tax_adj_entry * 2.5
+            {
+                let trail_stop = pos.peak_price_usd * 0.70;
+                if trail_stop.is_finite() && trail_stop > pos.stop_loss_price_usd {
+                    pos.stop_loss_price_usd = trail_stop;
+                }
             }
 
             // 2. 硬止损触发：跌破止损价或出现非有限数值时无条件安全清仓（扣减卖出税与滑点/Gas）
@@ -901,6 +949,22 @@ pub fn score_golden_dog(
 
     if (0.25..=72.0).contains(&pair_age_hours) {
         score += 6;
+    }
+
+    if fdv_usd > 0.0 && liquidity_usd > 0.0 {
+        let liq_fdv_ratio = liquidity_usd / fdv_usd;
+        if liq_fdv_ratio < 0.015 {
+            score -= 12;
+            reasons.push("池子/市值比过低(<1.5%)防高控盘".into());
+        } else if liq_fdv_ratio >= 0.06 {
+            score += 5;
+            reasons.push("池深健康(≥6%市值)".into());
+        }
+    }
+
+    if sells_m5 >= 10 && sells_m5 >= buys_m5.saturating_mul(2) {
+        score -= 12;
+        reasons.push(format!("5m集中砸盘 ({buys_m5}买/{sells_m5}卖)"));
     }
 
     if audit.mintable {
@@ -2797,6 +2861,8 @@ mod tests {
             cost_usdt: 20.0,
             realized_usdt: 0.0,
             doubled_principal_out: false,
+            quad_take_profit_done: false,
+            peak_price_usd: 0.0,
             stop_loss_price_usd: f64::NAN,
             buy_tax_pct: 0.0,
             sell_tax_pct: 0.0,
@@ -3343,5 +3409,63 @@ mod tests {
             "HTTP 502 must surface error in MtmPriceFetchResult, got: {:?}",
             http_err_res.error
         );
+    }
+
+    #[test]
+    fn test_ladder_4x_tp_peak_trailing_stop_and_chip_health_scoring() {
+        let mut portfolio = MemeSniperPortfolio::new(1000.0);
+        let mut cfg = MemeSniperConfig::default();
+        cfg.double_take_half = true;
+        cfg.stop_loss_pct = 35.0;
+        let mut cand = sample_sandbox_candidates(1_000)
+            .into_iter()
+            .find(|c| c.audit.passed)
+            .expect("sandbox candidate");
+        cand.price_usd = 1.0;
+        cand.audit.buy_tax_pct = 0.0;
+        cand.audit.sell_tax_pct = 0.0;
+
+        portfolio.snipe_buy(&cand, &cfg, 1_000).expect("snipe");
+        let key = chain_address_key(&cand.chain, &cand.token_address);
+
+        let mut pmap = HashMap::new();
+        pmap.insert(key.clone(), 2.2);
+        let ev1 = portfolio.mark_to_market(&pmap, &cfg, 2_000);
+        assert!(ev1.iter().any(|e| e.contains("翻倍出本")));
+        assert!(portfolio.open_positions[0].doubled_principal_out);
+
+        pmap.insert(key.clone(), 5.0);
+        let ev2 = portfolio.mark_to_market(&pmap, &cfg, 3_000);
+        assert!(ev2.iter().any(|e| e.contains("4倍阶梯止盈")));
+        assert!(portfolio.open_positions[0].quad_take_profit_done);
+        assert!((portfolio.open_positions[0].stop_loss_price_usd - 3.5).abs() < 0.05);
+
+        pmap.insert(key.clone(), 3.4);
+        let ev3 = portfolio.mark_to_market(&pmap, &cfg, 4_000);
+        assert!(portfolio.open_positions.is_empty());
+        assert_eq!(portfolio.closed_trades.len(), 1);
+        assert!(portfolio.closed_trades[0].pnl_usdt > 50.0);
+        assert!(!ev3.is_empty());
+
+        let mut audit = MemeSecurityAudit {
+            provider: "GoPlus".into(),
+            passed: true,
+            ..Default::default()
+        };
+        let (bad_score, _, bad_reasons) = score_golden_dog(
+            10_000.0,
+            2_000_000.0,
+            20_000.0,
+            4,
+            16,
+            30,
+            25,
+            20.0,
+            2.0,
+            &mut audit,
+        );
+        assert!(bad_reasons.iter().any(|r| r.contains("池子/市值比过低")));
+        assert!(bad_reasons.iter().any(|r| r.contains("5m集中砸盘")));
+        assert!(bad_score < 70);
     }
 }
