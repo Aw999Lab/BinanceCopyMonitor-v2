@@ -224,6 +224,8 @@ describe('MemeRadarTab', () => {
     });
 
     await user.click(screen.getByRole('button', { name: '重置模拟盘' }));
+    expect(bridge.resetPaperMemePortfolio).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认重置模拟盘' }));
     await waitFor(() => {
       expect(screen.getByText(/链上金狗模拟盘已重置为/)).toBeInTheDocument();
     });

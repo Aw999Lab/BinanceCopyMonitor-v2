@@ -33,6 +33,9 @@ pub struct PersonalAccountSnapshot {
     pub positions: Vec<PersonalPosition>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub data_warning: Option<String>,
 }
 
 pub const MIN_EFFECTIVE_MARGIN_USDT: f64 = 0.01;
@@ -94,6 +97,9 @@ pub struct PositionComparisonReport {
     pub rows: Vec<PositionDeviationRow>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub computed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub data_warning: Option<String>,
 }
 
 pub struct TraderComparisonInput<'a> {
@@ -442,6 +448,7 @@ pub fn compare_personal_vs_trader(
         warning_count,
         rows,
         computed_at_ms,
+        data_warning: personal.data_warning.clone(),
     }
 }
 
@@ -500,6 +507,7 @@ mod tests {
                 },
             ],
             fetched_at_ms: 1_796_500_000_000,
+            data_warning: None,
         };
 
         let trader_positions = vec![
@@ -636,6 +644,7 @@ mod tests {
                 isolated: false,
             }],
             fetched_at_ms: 1_000,
+            data_warning: None,
         };
         let trader_pos = vec![TraderPosition {
             symbol: "ETHUSDT".into(),
@@ -770,6 +779,7 @@ mod tests {
                 },
             ],
             fetched_at_ms: 1_000,
+            data_warning: None,
         };
 
         let trader_pos = vec![
@@ -869,5 +879,40 @@ mod tests {
         leg.add(1e308, 1.0, 1e308);
         assert!(leg.qty.is_finite());
         assert!(leg.notional_usdt.is_finite());
+    }
+
+    #[test]
+    fn test_issue_575_data_warning_propagates_and_omits_none() {
+        let snap_clean = PersonalAccountSnapshot {
+            wallet_balance_usdt: 1_000.0,
+            margin_balance_usdt: 1_000.0,
+            available_balance_usdt: 900.0,
+            unrealized_pnl_usdt: 0.0,
+            total_notional_usdt: 0.0,
+            effective_leverage: Some(0.0),
+            positions: vec![],
+            fetched_at_ms: 1_000,
+            data_warning: None,
+        };
+        let v_clean = serde_json::to_value(&snap_clean).expect("serialize clean snap");
+        assert!(!v_clean.as_object().unwrap().contains_key("data_warning"));
+
+        let snap_degraded = PersonalAccountSnapshot {
+            data_warning: Some("positionRisk degraded".into()),
+            ..snap_clean
+        };
+        let report = compare_personal_vs_trader(
+            &snap_degraded,
+            &TraderComparisonInput {
+                portfolio_id: "p1",
+                nickname: "n1",
+                margin_balance_usdt: 1_000.0,
+                effective_leverage: Some(0.0),
+                positions: &[],
+            },
+            1.0,
+            2_000,
+        );
+        assert_eq!(report.data_warning.as_deref(), Some("positionRisk degraded"));
     }
 }

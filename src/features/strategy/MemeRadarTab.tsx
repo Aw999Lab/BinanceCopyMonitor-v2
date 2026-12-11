@@ -170,6 +170,7 @@ export function MemeRadarTab({
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -562,9 +563,26 @@ export function MemeRadarTab({
     }
   };
 
+  const handleRequestResetPortfolio = () => {
+    pendingActionRef.current = null;
+    if (resetting) return;
+    clearBannerError();
+    setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
+    const parsedCap = parseMemeBoundedNumber(resetCapInput, MEME_RESET_CAP_SPEC);
+    if (typeof parsedCap === 'string') {
+      setConfirmReset(false);
+      showLocalError(parsedCap);
+      return;
+    }
+    setConfirmReset(true);
+  };
+
   const handleResetPortfolio = async () => {
     pendingActionRef.current = null;
     if (resetting) return;
+    setConfirmReset(false);
     clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
@@ -664,7 +682,7 @@ export function MemeRadarTab({
             />
           </div>
           <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>
-            数据源：DexScreener 公开热门流 + RugCheck (Solana) + GoPlus (EVM) 自动防貔貅/高税审计；不保存钱包私钥、不发起任何真实链上转账，所有「模拟冲狗」（即新币模拟买入）仅在本地安全记账，支持翻倍自动出本（涨至 2 倍先卖 50% 回本 + 保本移动止损）。
+            数据源：DexScreener 公开热门流 + RugCheck (Solana) + GoPlus (EVM) 自动防貔貅/高税审计；不保存钱包私钥、不发起任何真实链上转账，所有「模拟冲狗」（即新币模拟买入）仅在本地安全记账，支持翻倍自动出本（2x 先卖 50% 保本）、4x 阶梯止盈（再卖 25% 落袋）与峰值 ≥ 2.5x 后 30% 回撤移动止损。
           </div>
         </div>
         <button
@@ -1122,17 +1140,42 @@ export function MemeRadarTab({
                   </span>
                 </span>
               </label>
-              <button
-                type="button"
-                data-meme-action="reset"
-                className="bn-tiny-btn"
-                disabled={resetting}
-                onPointerDown={() => markPendingAction('reset')}
-                onMouseDown={() => markPendingAction('reset')}
-                onClick={() => void handleResetPortfolio()}
-              >
-                {resetting ? '重置中...' : '重置模拟盘'}
-              </button>
+              {confirmReset ? (
+                <>
+                  <button
+                    type="button"
+                    data-meme-action="reset"
+                    className="bn-tiny-btn"
+                    style={{ color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
+                    disabled={resetting}
+                    onPointerDown={() => markPendingAction('reset')}
+                    onMouseDown={() => markPendingAction('reset')}
+                    onClick={() => void handleResetPortfolio()}
+                  >
+                    {resetting ? '重置中...' : '确认重置模拟盘'}
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={resetting}
+                    onClick={() => setConfirmReset(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-meme-action="reset"
+                  className="bn-tiny-btn"
+                  disabled={resetting}
+                  onPointerDown={() => markPendingAction('reset')}
+                  onMouseDown={() => markPendingAction('reset')}
+                  onClick={handleRequestResetPortfolio}
+                >
+                  {resetting ? '重置中...' : '重置模拟盘'}
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -1382,7 +1425,18 @@ export function MemeRadarTab({
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {portfolio.open_positions.map((pos) => (
+              {portfolio.open_positions.map((pos) => {
+                const buyFactor = Math.max(0.01, 1 - Math.min(99, Math.max(0, pos.buy_tax_pct)) / 100);
+                const sellFactor = Math.max(0.01, 1 - Math.min(99, Math.max(0, pos.sell_tax_pct)) / 100);
+                const taxAdjEntry = pos.entry_price_usd / Math.max(0.01, buyFactor * sellFactor);
+                const hasPeak = Number.isFinite(pos.peak_price_usd) && pos.peak_price_usd > 0;
+                const trailingStopActive =
+                  pos.doubled_principal_out &&
+                  hasPeak &&
+                  Number.isFinite(taxAdjEntry) &&
+                  taxAdjEntry > 0 &&
+                  pos.peak_price_usd >= taxAdjEntry * 2.5;
+                return (
                 <div
                   key={pos.id}
                   style={{
@@ -1414,10 +1468,36 @@ export function MemeRadarTab({
                           已翻倍出本
                         </span>
                       )}
+                      {pos.quad_take_profit_done && (
+                        <span
+                          className="micro-badge"
+                          style={{
+                            color: 'var(--color-PrimaryYellow)',
+                            background: 'rgba(252, 213, 53, 0.16)',
+                            fontWeight: 700,
+                          }}
+                        >
+                          已4x阶梯止盈
+                        </span>
+                      )}
+                      {trailingStopActive && (
+                        <span
+                          className="micro-badge"
+                          title={`峰值 ≥ 2.5x 后按最高价 70%（回撤 30%）动态抬升止损：峰值 ${formatTokenPrice(pos.peak_price_usd)}`}
+                          style={{
+                            color: 'var(--color-PrimaryYellow)',
+                            background: 'rgba(252, 213, 53, 0.12)',
+                            fontWeight: 700,
+                          }}
+                        >
+                          移动止损中 (峰值回撤30%)
+                        </span>
+                      )}
                     </div>
                     <div className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
                       成本 {formatTokenPrice(pos.entry_price_usd)} · 现价{' '}
-                      {formatTokenPrice(pos.current_price_usd)} · 止损{' '}
+                      {formatTokenPrice(pos.current_price_usd)}
+                      {hasPeak ? ` · 峰值 ${formatTokenPrice(pos.peak_price_usd)}` : ''} · 止损{' '}
                       {formatTokenPrice(pos.stop_loss_price_usd)} · 投入 {formatFixed(pos.cost_usdt, 2)}U
                     </div>
                   </div>
@@ -1456,7 +1536,8 @@ export function MemeRadarTab({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

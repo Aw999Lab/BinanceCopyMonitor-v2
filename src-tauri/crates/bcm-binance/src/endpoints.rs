@@ -91,6 +91,9 @@ const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
 const MIN_429_RETRY_AFTER_SECS: u64 = 1;
 const MAX_429_GATE_SECS: u64 = 60;
 const MAX_429_INLINE_RETRY_SECS: u64 = 10;
+const MAX_429_TOTAL_INLINE_WAIT_SECS: u64 = 12;
+const RATE_LIMIT_WAKEUP_JITTER_MIN_MS: u64 = 120;
+const RATE_LIMIT_WAKEUP_JITTER_MAX_MS: u64 = 1200;
 
 static JITTER_STATE: AtomicU64 = AtomicU64::new(0);
 
@@ -106,7 +109,7 @@ fn next_jitter_u64() -> u64 {
     z ^ (z >> 31)
 }
 
-fn jitter_duration_ms(min_ms: u64, max_ms: u64) -> Duration {
+pub fn jitter_duration_ms(min_ms: u64, max_ms: u64) -> Duration {
     if max_ms <= min_ms {
         return Duration::from_millis(min_ms);
     }
@@ -114,7 +117,7 @@ fn jitter_duration_ms(min_ms: u64, max_ms: u64) -> Duration {
     Duration::from_millis(min_ms + (next_jitter_u64() % span))
 }
 
-fn apply_backoff_jitter(base: Duration) -> Duration {
+pub fn apply_backoff_jitter(base: Duration) -> Duration {
     let base_ms = base.as_millis().min(u128::from(u64::MAX)) as u64;
     if base_ms == 0 {
         return Duration::ZERO;
@@ -255,7 +258,7 @@ fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3_600 + m * 60 + s)
 }
 
-pub(crate) fn parse_retry_after_header_secs(headers: &HeaderMap, now_unix_secs: i64) -> Option<u64> {
+pub fn parse_retry_after_header_secs(headers: &HeaderMap, now_unix_secs: i64) -> Option<u64> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())?
@@ -265,6 +268,32 @@ pub(crate) fn parse_retry_after_header_secs(headers: &HeaderMap, now_unix_secs: 
     }
     let target_unix = parse_http_date_unix_secs(raw)?;
     Some(target_unix.saturating_sub(now_unix_secs).max(0) as u64)
+}
+
+pub fn parse_binance_ban_until_secs(msg: &str, now_unix_ms: i64) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    let idx = lower.find("until")?;
+    let rest = &msg[idx + "until".len()..];
+    let after_sep = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let digits: String = after_sep
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() >= 13 {
+        let ts_ms = digits.parse::<i64>().ok()?;
+        let diff_ms = ts_ms.saturating_sub(now_unix_ms);
+        if diff_ms <= 0 {
+            return Some(1);
+        }
+        return Some((diff_ms as u64).div_ceil(1000).max(1));
+    }
+    if digits.len() == 10 {
+        let ts_secs = digits.parse::<i64>().ok()?;
+        let now_secs = now_unix_ms / 1000;
+        let diff_secs = ts_secs.saturating_sub(now_secs);
+        return Some(if diff_secs <= 0 { 1 } else { diff_secs as u64 });
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2812,6 +2841,7 @@ impl EndpointPool {
             return Err((BinanceNetError::RegionBlocked(code_u16), None));
         }
         if code_u16 == 400 || code_u16 == 401 || code_u16 == 403 {
+            let header_retry_after = Self::parse_429_retry_after_secs(resp.headers());
             let text = resp.text().await.unwrap_or_default();
             if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(api_code) = err_json.get("code").and_then(|v| v.as_i64()) {
@@ -2828,9 +2858,29 @@ impl EndpointPool {
                         ));
                     }
                     if api_code == -1003 {
+                        let now_ms = Self::current_unix_secs().saturating_mul(1000);
+                        let parsed_ban_secs = parse_binance_ban_until_secs(msg, now_ms)
+                            .or(header_retry_after);
+                        if msg.to_ascii_lowercase().contains("banned") {
+                            let cooldown_secs = parsed_ban_secs
+                                .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS)
+                                .clamp(MIN_IP_BAN_COOLDOWN_SECS, MAX_IP_BAN_COOLDOWN_SECS);
+                            return Err((
+                                BinanceNetError::IpBanned {
+                                    message: format!(
+                                        "错误码 {api_code}（冷却封禁 {cooldown_secs} 秒）: {msg}"
+                                    ),
+                                    cooldown_secs,
+                                },
+                                Some(Duration::from_secs(cooldown_secs)),
+                            ));
+                        }
+                        let wait_secs = parsed_ban_secs
+                            .unwrap_or(2)
+                            .clamp(MIN_429_RETRY_AFTER_SECS, MAX_429_GATE_SECS);
                         return Err((
                             BinanceNetError::RateLimited(format!("错误码 {api_code}: {msg}")),
-                            None,
+                            Some(Duration::from_secs(wait_secs)),
                         ));
                     }
                     if api_code == -1121 {
@@ -2951,28 +3001,46 @@ impl EndpointPool {
         self.cooldowns.clear(&key);
     }
 
-    async fn wait_rate_limit_gate(&self, via_proxy: bool) -> Result<(), BinanceNetError> {
+    async fn wait_rate_limit_gate(
+        &self,
+        via_proxy: bool,
+        max_wait: Duration,
+    ) -> Result<Duration, BinanceNetError> {
+        let mut slept = Duration::ZERO;
         loop {
             let until = {
                 let guard = self.rate_limit_until.read().unwrap_or_else(|p| p.into_inner());
                 if via_proxy { guard.1 } else { guard.0 }
             };
             let Some(deadline) = until else {
-                return Ok(());
+                return Ok(slept);
             };
             let now = Instant::now();
             if deadline <= now {
-                return Ok(());
+                return Ok(slept);
             }
             let remaining = deadline.saturating_duration_since(now);
-            if remaining > Duration::from_secs(MAX_429_INLINE_RETRY_SECS) {
+            let remaining_budget = max_wait.saturating_sub(slept);
+            let min_jitter = Duration::from_millis(RATE_LIMIT_WAKEUP_JITTER_MIN_MS);
+            if remaining > Duration::from_secs(MAX_429_INLINE_RETRY_SECS)
+                || remaining.saturating_add(min_jitter) > remaining_budget
+            {
                 let rem_secs = remaining.as_secs().max(1);
                 return Err(BinanceNetError::RateLimited(format!(
                     "HTTP 429（限流冷却剩余 {rem_secs} 秒）"
                 )));
             }
-            let wait = remaining.saturating_add(jitter_duration_ms(30, 220));
+            let max_jitter_ms = remaining_budget
+                .saturating_sub(remaining)
+                .as_millis()
+                .min(u128::from(RATE_LIMIT_WAKEUP_JITTER_MAX_MS)) as u64;
+            let jitter = jitter_duration_ms(
+                RATE_LIMIT_WAKEUP_JITTER_MIN_MS.min(max_jitter_ms),
+                max_jitter_ms.max(RATE_LIMIT_WAKEUP_JITTER_MIN_MS),
+            );
+            let wait = remaining.saturating_add(jitter);
             tokio::time::sleep(wait).await;
+            slept = slept.saturating_add(wait);
         }
     }
 
@@ -3417,7 +3485,8 @@ impl EndpointPool {
             });
         }
 
-        for base_url in urls {
+        let mut consecutive_5xx: u32 = 0;
+        for (idx, base_url) in urls.iter().enumerate() {
             if target.abort_if_proxy_preferred && self.prefer_fallback_proxy() {
                 break;
             }
@@ -3547,6 +3616,48 @@ impl EndpointPool {
                     if should_stop_pass {
                         break;
                     }
+                    let is_5xx_transport = matches!(
+                        err,
+                        BinanceNetError::Transport(ref m) if m.starts_with("HTTP 5")
+                    );
+                    if is_5xx_transport {
+                        consecutive_5xx = consecutive_5xx.saturating_add(1);
+                        let has_next_mirror = urls[idx + 1..]
+                            .iter()
+                            .any(|next| !(target.skip_loopback && next.starts_with("http://127.0.0.1")));
+                        if has_next_mirror
+                            && !(target.abort_if_proxy_preferred && self.prefer_fallback_proxy())
+                        {
+                            let base_ms = (180_u64.saturating_mul(u64::from(consecutive_5xx))).min(700);
+                            let wait = Duration::from_millis(base_ms)
+                                .saturating_add(jitter_duration_ms(40, 180));
+                            let aborted = if target.abort_if_proxy_preferred {
+                                tokio::select! {
+                                    biased;
+                                    _ = self.wait_for_proxy_preferred() => true,
+                                    _ = tokio::time::sleep(wait) => false,
+                                }
+                            } else {
+                                tokio::time::sleep(wait).await;
+                                false
+                            };
+                            if aborted {
+                                errors.push("直连通道响应过慢，已切换至代理通道".into());
+                                break;
+                            }
+                            if target.record_failures {
+                                // Keep the demotion TTL anchored after the failover sleep finishes
+                                // so internal 5xx backoff never consumes a short demotion window.
+                                let mut dem =
+                                    self.demoted_at.write().unwrap_or_else(|p| p.into_inner());
+                                if let Some(ts) = dem.get_mut(base_url) {
+                                    *ts = Instant::now();
+                                }
+                            }
+                        }
+                    } else {
+                        consecutive_5xx = 0;
+                    }
                 }
             }
         }
@@ -3566,7 +3677,10 @@ impl EndpointPool {
         req: &RequestSpec<'_>,
     ) -> Result<serde_json::Value, ClientPassFailure> {
         let mut attempt = 0usize;
+        let mut total_inline_wait = Duration::ZERO;
+        let max_total_wait = Duration::from_secs(MAX_429_TOTAL_INLINE_WAIT_SECS);
         loop {
+            let gate_budget = max_total_wait.saturating_sub(total_inline_wait);
             let gate_res = if target.abort_if_proxy_preferred {
                 tokio::select! {
                     biased;
@@ -3578,18 +3692,23 @@ impl EndpointPool {
                             retry_after_hint: None,
                         });
                     }
-                    res = self.wait_rate_limit_gate(target.via_proxy) => res,
+                    res = self.wait_rate_limit_gate(target.via_proxy, gate_budget) => res,
                 }
             } else {
-                self.wait_rate_limit_gate(target.via_proxy).await
+                self.wait_rate_limit_gate(target.via_proxy, gate_budget).await
             };
-            if let Err(gate_err) = gate_res {
-                return Err(ClientPassFailure::Endpoints {
-                    errors: vec![gate_err.to_string()],
-                    any_non_transport: true,
-                    any_throttle: false,
-                    retry_after_hint: None,
-                });
+            match gate_res {
+                Ok(slept) => {
+                    total_inline_wait = total_inline_wait.saturating_add(slept);
+                }
+                Err(gate_err) => {
+                    return Err(ClientPassFailure::Endpoints {
+                        errors: vec![gate_err.to_string()],
+                        any_non_transport: true,
+                        any_throttle: false,
+                        retry_after_hint: None,
+                    });
+                }
             }
             match self.try_client_pass(target, urls, req).await {
                 Ok(json) => return Ok(json),
@@ -3597,22 +3716,30 @@ impl EndpointPool {
                     return Err(ClientPassFailure::NonRetriable(e))
                 }
                 Err(ClientPassFailure::Endpoints {
-                    errors,
+                    mut errors,
                     any_non_transport,
                     any_throttle,
                     retry_after_hint,
                 }) => {
                     let retry_after_exceeds_inline = retry_after_hint
                         .is_some_and(|d| d > Duration::from_secs(MAX_429_INLINE_RETRY_SECS));
+                    let remaining_budget = max_total_wait.saturating_sub(total_inline_wait);
+                    let base_delay = Duration::from_millis(
+                        THROTTLE_RETRY_BACKOFF_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(3200),
+                    );
+                    let delay = apply_backoff_jitter(
+                        retry_after_hint.map(|h| base_delay.max(h)).unwrap_or(base_delay),
+                    );
+                    let fits_total_budget = delay <= remaining_budget;
                     if any_throttle
                         && !retry_after_exceeds_inline
+                        && fits_total_budget
                         && attempt < THROTTLE_RETRY_BACKOFF_MS.len()
                         && !(target.abort_if_proxy_preferred && self.prefer_fallback_proxy())
                     {
-                        let base_delay = Duration::from_millis(THROTTLE_RETRY_BACKOFF_MS[attempt]);
-                        let delay = apply_backoff_jitter(
-                            retry_after_hint.map(|h| base_delay.max(h)).unwrap_or(base_delay),
-                        );
                         attempt += 1;
                         if target.abort_if_proxy_preferred {
                             let aborted = tokio::select! {
@@ -3631,7 +3758,17 @@ impl EndpointPool {
                         } else {
                             tokio::time::sleep(delay).await;
                         }
+                        total_inline_wait = total_inline_wait.saturating_add(delay);
                         continue;
+                    }
+                    if any_throttle && (!fits_total_budget || retry_after_exceeds_inline) {
+                        if let Some(until) = self.active_rate_limit_until(target.via_proxy) {
+                            let rem_secs = until
+                                .saturating_duration_since(Instant::now())
+                                .as_secs()
+                                .max(1);
+                            errors.push(format!("HTTP 429（限流冷却剩余 {rem_secs} 秒）"));
+                        }
                     }
                     return Err(ClientPassFailure::Endpoints {
                         errors,

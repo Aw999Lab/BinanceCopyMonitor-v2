@@ -257,7 +257,15 @@ impl FuturesServerClock {
         self.last_failed_local_ms.store(0, Ordering::Relaxed);
     }
 
-    fn needs_refresh(&self, max_age_ms: i64, retry_cooldown_ms: i64) -> bool {
+    pub fn synced_within(&self, max_age_ms: i64) -> bool {
+        let last_ok = self.last_synced_local_ms.load(Ordering::Relaxed);
+        if last_ok <= 0 {
+            return false;
+        }
+        Self::local_now_ms().saturating_sub(last_ok) < max_age_ms
+    }
+
+    pub fn needs_refresh(&self, max_age_ms: i64, retry_cooldown_ms: i64) -> bool {
         let now = Self::local_now_ms();
         let last_fail = self.last_failed_local_ms.load(Ordering::Relaxed);
         if last_fail > 0 && now.saturating_sub(last_fail) < retry_cooldown_ms {
@@ -270,17 +278,43 @@ impl FuturesServerClock {
         now.saturating_sub(last_ok) >= max_age_ms
     }
 
-    fn record_success(&self, offset: i64) {
+    pub fn record_success(&self, offset: i64) {
         self.offset_ms.store(offset, Ordering::Relaxed);
         self.last_synced_local_ms
             .store(Self::local_now_ms().max(1), Ordering::Relaxed);
         self.last_failed_local_ms.store(0, Ordering::Relaxed);
     }
 
-    fn record_failure(&self) {
+    pub fn record_failure(&self) {
         self.last_failed_local_ms
             .store(Self::local_now_ms().max(1), Ordering::Relaxed);
     }
+}
+
+/// Synchronizes `clock` against Binance Futures `/fapi/v1/time` using midpoint RTT compensation.
+pub async fn sync_futures_server_clock(
+    pool: &EndpointPool,
+    clock: &FuturesServerClock,
+) -> Result<i64, BinanceNetError> {
+    let t0 = FuturesServerClock::local_now_ms();
+    let root = match pool.get_json("/fapi/v1/time").await {
+        Ok(v) => v,
+        Err(err) => {
+            clock.record_failure();
+            return Err(err);
+        }
+    };
+    let t1 = FuturesServerClock::local_now_ms();
+    let Some(srv_ms) = parse_i64_val(root.get("serverTime")) else {
+        clock.record_failure();
+        return Err(BinanceNetError::InvalidPayload(
+            "expected serverTime from /fapi/v1/time".into(),
+        ));
+    };
+    let mid = t0.saturating_add(t1.saturating_sub(t0) / 2);
+    let offset = srv_ms.saturating_sub(mid);
+    clock.record_success(offset);
+    Ok(offset)
 }
 
 #[derive(Debug, Clone)]
@@ -335,25 +369,7 @@ impl FuturesMarketClient {
     }
 
     pub async fn sync_server_time(&self) -> Result<i64, BinanceNetError> {
-        let t0 = FuturesServerClock::local_now_ms();
-        let root = match self.pool.get_json("/fapi/v1/time").await {
-            Ok(v) => v,
-            Err(err) => {
-                self.clock.record_failure();
-                return Err(err);
-            }
-        };
-        let t1 = FuturesServerClock::local_now_ms();
-        let Some(srv_ms) = parse_i64_val(root.get("serverTime")) else {
-            self.clock.record_failure();
-            return Err(BinanceNetError::InvalidPayload(
-                "expected serverTime from /fapi/v1/time".into(),
-            ));
-        };
-        let mid = t0.saturating_add(t1.saturating_sub(t0) / 2);
-        let offset = srv_ms.saturating_sub(mid);
-        self.clock.record_success(offset);
-        Ok(offset)
+        sync_futures_server_clock(&self.pool, &self.clock).await
     }
 
     pub async fn ensure_server_time_synced(&self) {

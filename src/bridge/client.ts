@@ -277,10 +277,25 @@ const rawDefaultBridge: BcmBridge = {
     };
   },
 
-  async dismissOverlay(alertId?: string) {
+  async dismissOverlay(alertId?: string, jumpSymbol?: string) {
     if (isTauriRuntime()) {
-      await invoke('dismiss_alert_overlay', alertId ? { alertId } : {});
+      await invoke('dismiss_alert_overlay', {
+        ...(alertId ? { alertId } : {}),
+        ...(jumpSymbol ? { jumpSymbol } : {}),
+      });
     }
+  },
+
+  async onOverlayJumpSymbol(cb: (symbol: string) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<string>('overlay-jump-symbol', (ev) => {
+        if (typeof ev.payload === 'string' && ev.payload.trim()) {
+          cb(ev.payload.trim().toUpperCase());
+        }
+      });
+      return unlisten;
+    }
+    return () => {};
   },
 
   async getInitialTicks() {

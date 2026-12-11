@@ -255,7 +255,8 @@ export interface BcmBridge {
   getEndpointHealth(): Promise<EndpointHealth[]>;
   listAlerts(limit: number): Promise<StoredAlertRecord[]>;
   triggerDemoAlert(): Promise<DispatchOutcome>;
-  dismissOverlay(alertId?: string): Promise<void>;
+  dismissOverlay(alertId?: string, jumpSymbol?: string): Promise<void>;
+  onOverlayJumpSymbol?(cb: (symbol: string) => void): Promise<() => void>;
   getInitialTicks(): Promise<TickerTick[]>;
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;

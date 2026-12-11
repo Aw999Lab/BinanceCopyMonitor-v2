@@ -149,7 +149,7 @@ export function SignalToast({
       >
         {event.summary}
       </div>
-      {event.symbol && onJumpToSymbol && !standalone && (
+      {event.symbol && onJumpToSymbol && (
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
           <button
             type="button"

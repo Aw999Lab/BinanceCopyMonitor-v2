@@ -343,6 +343,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   const [showApiConfig, setShowApiConfig] = useState(false);
   const [strategyTab, setStrategyTab] = useState<'quant' | 'meme'>('quant');
+  const [confirmAction, setConfirmAction] = useState<'kill' | 'reset' | null>(null);
   const [tnKeyInput, setTnKeyInput] = useState('');
   const [tnSecInput, setTnSecInput] = useState('');
   const [aiKeyInput, setAiKeyInput] = useState('');
@@ -786,6 +787,16 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     if (!draftConfig || strategyMutationPendingRef.current) return;
     clearBannerError();
     setStatusMessage(null);
+    setConfirmAction(null);
+    if (
+      autoEnabled &&
+      draftConfig.mode === 'BinanceTestnet' &&
+      !(secretStatus?.has_binance_testnet_api_key && secretStatus?.has_binance_testnet_api_secret)
+    ) {
+      setShowApiConfig(true);
+      showLocalError('开启 Testnet 自动托管前，请先配置并保存 Binance Testnet API Key 与 Secret');
+      return;
+    }
     const nextRisk = resolveValidatedRiskDraft('保存');
     if (!nextRisk) return;
     const parsedSyms = parseSymbolsDraft(symbolsDraft);
@@ -894,6 +905,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const handleKillSwitch = async () => {
     pendingActionRef.current = null;
     if (strategyMutationPendingRef.current) return;
+    setConfirmAction(null);
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     clearBannerError();
@@ -928,11 +940,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     }
   };
 
-  const handleResetPaper = async () => {
-    pendingActionRef.current = null;
-    if (strategyMutationPendingRef.current) return;
-    clearBannerError();
-    setStatusMessage(null);
+  const validateResetCapitalDraft = (): number | null => {
     const fallbackCap = state?.config.risk.initial_capital_usdt ?? 1000;
     const parsed = parseBoundedNumber(resetCapitalInput, CAPITAL_BOUND_SPEC);
     if (!parsed.ok) {
@@ -940,21 +948,49 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       showLocalError(
         `${CAPITAL_BOUND_SPEC.label}校验失败：请输入 10–10,000,000 USDT 之间的有效金额，已拦截重置并恢复为 ${formatNum(fallbackCap)} USDT`,
       );
+      return null;
+    }
+    return parsed.value;
+  };
+
+  const handleRequestResetPaper = () => {
+    pendingActionRef.current = null;
+    if (strategyMutationPendingRef.current) return;
+    clearBannerError();
+    setStatusMessage(null);
+    const val = validateResetCapitalDraft();
+    if (val === null) {
+      setConfirmAction(null);
       return;
     }
+    setConfirmAction('reset');
+  };
+
+  const handleResetPaper = async () => {
+    pendingActionRef.current = null;
+    if (strategyMutationPendingRef.current) return;
+    setConfirmAction(null);
+    clearBannerError();
+    setStatusMessage(null);
+    const parsedValue = validateResetCapitalDraft();
+    if (parsedValue === null) return;
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
     strategyMutationCountRef.current += 1;
     try {
-      const next = await bridge.resetPaperPortfolio(parsed.value);
+      const next = await bridge.resetPaperPortfolio(parsedValue);
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       dirtyResetCapitalRef.current = false;
       stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
-      setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
+      setStatusMessage(
+        next.config.mode === 'BinanceTestnet'
+          ? `Testnet 风控基准资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`
+          : `模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`,
+      );
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       showLocalError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -1224,27 +1260,58 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <button
-            type="button"
-            disabled={mutatingStrategy}
-            onClick={() => void handleKillSwitch()}
-            style={{
-              background: mutatingStrategy ? 'var(--color-Input)' : '#F6465D',
-              color: mutatingStrategy ? 'var(--color-TertiaryText)' : '#0B0E11',
-              border: mutatingStrategy ? '1px solid var(--color-Line)' : '1px solid transparent',
-              borderRadius: 8,
-              padding: '10px 16px',
-              fontWeight: 700,
-              fontSize: 13,
-              cursor: mutatingStrategy ? 'not-allowed' : 'pointer',
-            }}
-          >
-            紧急一键全平
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {confirmAction === 'kill' ? (
+            <>
+              <button
+                type="button"
+                disabled={mutatingStrategy}
+                onClick={() => void handleKillSwitch()}
+                style={{
+                  background: mutatingStrategy ? 'var(--color-Input)' : '#F6465D',
+                  color: mutatingStrategy ? 'var(--color-TertiaryText)' : '#0B0E11',
+                  border: '1px solid transparent',
+                  borderRadius: 8,
+                  padding: '10px 14px',
+                  fontWeight: 700,
+                  fontSize: 13,
+                  cursor: mutatingStrategy ? 'not-allowed' : 'pointer',
+                }}
+              >
+                确认一键全平
+              </button>
+              <button
+                type="button"
+                className="bn-btn-gray"
+                disabled={mutatingStrategy}
+                onClick={() => setConfirmAction(null)}
+                style={{ padding: '10px 12px', fontSize: 13 }}
+              >
+                取消
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={mutatingStrategy}
+              onClick={() => setConfirmAction('kill')}
+              style={{
+                background: mutatingStrategy ? 'var(--color-Input)' : '#F6465D',
+                color: mutatingStrategy ? 'var(--color-TertiaryText)' : '#0B0E11',
+                border: mutatingStrategy ? '1px solid var(--color-Line)' : '1px solid transparent',
+                borderRadius: 8,
+                padding: '10px 16px',
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: mutatingStrategy ? 'not-allowed' : 'pointer',
+              }}
+            >
+              紧急一键全平
+            </button>
+          )}
           <HelpTip
             label="紧急全平熔断 (Kill Switch)"
-            text="立即平掉当前模拟盘或测试网的全部持仓并停止自动托管，防止行情极端插针或策略失控扩大亏损；触发后需手动重置模拟盘才可恢复。"
+            text="立即平掉当前模拟盘或测试网的全部持仓并停止自动托管，防止行情极端插针或策略失控扩大亏损；触发后需在下方重置模拟盘或 Testnet 风控基准以解除熔断才可恢复。"
           />
         </div>
       </div>
@@ -1689,6 +1756,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 value={draftConfig.mode}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
+                  setConfirmAction(null);
                   setDraftConfig({ ...draftConfig, mode: e.target.value as ExecutionMode });
                 }}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
@@ -1948,11 +2016,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
                 <span style={{ color: 'var(--color-SecondaryText)', whiteSpace: 'nowrap' }}>
-                  模拟盘重置本金
+                  {draftConfig.mode === 'BinanceTestnet' ? 'Testnet 重置风控基准' : '模拟盘重置本金'}
                 </span>
                 <span className="bn-field num as-reset-capital-field">
                   <input
-                    aria-label="重置模拟盘本金"
+                    aria-label={draftConfig.mode === 'BinanceTestnet' ? 'Testnet 重置风控基准' : '重置模拟盘本金'}
                     type="text"
                     inputMode="decimal"
                     maxLength={16}
@@ -1969,17 +2037,42 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   </span>
                 </span>
               </label>
-              <button
-                type="button"
-                data-strategy-action="reset"
-                className="bn-tiny-btn"
-                disabled={mutatingStrategy}
-                onPointerDown={() => markPendingAction('reset')}
-                onMouseDown={() => markPendingAction('reset')}
-                onClick={() => void handleResetPaper()}
-              >
-                重置模拟盘 / 解除熔断
-              </button>
+              {confirmAction === 'reset' ? (
+                <>
+                  <button
+                    type="button"
+                    data-strategy-action="reset"
+                    className="bn-tiny-btn"
+                    style={{ color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
+                    disabled={mutatingStrategy}
+                    onPointerDown={() => markPendingAction('reset')}
+                    onMouseDown={() => markPendingAction('reset')}
+                    onClick={() => void handleResetPaper()}
+                  >
+                    确认重置
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={mutatingStrategy}
+                    onClick={() => setConfirmAction(null)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-strategy-action="reset"
+                  className="bn-tiny-btn"
+                  disabled={mutatingStrategy}
+                  onPointerDown={() => markPendingAction('reset')}
+                  onMouseDown={() => markPendingAction('reset')}
+                  onClick={handleRequestResetPaper}
+                >
+                  {draftConfig.mode === 'BinanceTestnet' ? '解除熔断 / 重置基准' : '重置模拟盘 / 解除熔断'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -2188,7 +2281,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       <section className="as-portfolio-grid">
         <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 16, padding: 14, minWidth: 0 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 10 }}>
-            <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>3. 模拟盘净值与当前持仓</h3>
+            <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+              {(draftConfig?.mode ?? state?.config.mode) === 'BinanceTestnet'
+                ? '3. Testnet 测试网账户与当前持仓'
+                : '3. 模拟盘净值与当前持仓'}
+            </h3>
             <span className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
               权益 {formatNum(portfolio?.equity_usdt ?? 1000)} USDT · 可用 {formatNum(portfolio?.available_margin_usdt ?? 1000)} USDT
             </span>
