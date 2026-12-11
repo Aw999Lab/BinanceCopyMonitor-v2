@@ -1940,8 +1940,38 @@ export const SquareView = memo(function SquareView({
                 </div>
 
                 {commentsError && (
-                  <div role="alert" style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
-                    拉取公开评论失败：{commentsError}
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '10px 20px',
+                      color: 'var(--color-Sell)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>拉取公开评论失败：{commentsError}</span>
+                    <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        disabled={loadingComments}
+                        onClick={() => void loadComments(detailPost.id, 1, false)}
+                      >
+                        重试
+                      </button>
+                      {onOpenNetworkSettings && (
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          onClick={onOpenNetworkSettings}
+                        >
+                          打开免梯网络
+                        </button>
+                      )}
+                    </span>
                   </div>
                 )}
 
@@ -2085,6 +2115,13 @@ export const SquareView = memo(function SquareView({
                       type="button"
                       aria-pressed={selectedCreatorFilter === c.author_id}
                       className={`bn-pill-tab ${selectedCreatorFilter === c.author_id ? 'active' : ''}`}
+                      title={c.author_name}
+                      style={{
+                        maxWidth: 'min(180px, 100%)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                       onClick={() => setSelectedCreatorFilter(c.author_id)}
                     >
                       {c.author_name}
@@ -2493,10 +2530,21 @@ export const SquareView = memo(function SquareView({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                         <AuthorAvatar name={creator.author_name} url={creator.avatar_url} size={28} />
                         <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <div
+                            title={creator.author_name}
+                            style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
                             {creator.author_name}
                           </div>
-                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <div
+                            className="num"
+                            title={
+                              creator.last_seen_post_ts
+                                ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
+                                : '等待首次同步最新动态'
+                            }
+                            style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
                             {creator.last_seen_post_ts
                               ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
                               : '等待首次同步最新动态'}
@@ -2612,12 +2660,19 @@ export const SquareView = memo(function SquareView({
                         <AuthorAvatar name={p.author_name} url={p.author_avatar} size={28} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            <span
+                              title={p.author_name}
+                              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            >
                               {p.author_name}
                             </span>
                             {p.author_verified && <SquareVerifiedBadgeSvg size={11} />}
                           </div>
-                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <div
+                            className="num"
+                            title={p.username ? `@${p.username}` : p.author_id}
+                            style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
                             {p.username ? `@${p.username}` : p.author_id}
                           </div>
                         </div>

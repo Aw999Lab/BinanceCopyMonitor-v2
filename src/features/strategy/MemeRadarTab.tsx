@@ -174,7 +174,20 @@ export function MemeRadarTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const clearBannerError = () => {
+    setErrorAllowsNetworkAction(false);
+    setErrorMsg(null);
+  };
+  const showLocalError = (msg: string) => {
+    setErrorAllowsNetworkAction(false);
+    setErrorMsg(msg);
+  };
+  const showNetworkError = (msg: string) => {
+    setErrorAllowsNetworkAction(true);
+    setErrorMsg(msg);
+  };
   const [copyStatusMsg, setCopyStatusMsg] = useState<string | null>(null);
   const [copyErrorMsg, setCopyErrorMsg] = useState<string | null>(null);
   const [copyCaFeedback, setCopyCaFeedback] = useState<{
@@ -230,7 +243,7 @@ export function MemeRadarTab({
 
   const loadRadarState = async () => {
     const seq = ++loadSeqRef.current;
-    setErrorMsg(null);
+    clearBannerError();
     setLoadError(null);
     try {
       const st = await bridge.getMemeRadarState();
@@ -244,7 +257,7 @@ export function MemeRadarTab({
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       const msg = `加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current, source: 'onchain' })}`;
       setLoadError(msg);
-      setErrorMsg(msg);
+      showLocalError(msg);
     }
   };
 
@@ -319,7 +332,7 @@ export function MemeRadarTab({
     loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setScanning(true);
-    setErrorMsg(null);
+    clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
     setCopyStatusMsg(null);
@@ -346,7 +359,7 @@ export function MemeRadarTab({
       setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
     } catch (err) {
       if (!mountedRef.current || seq !== scanSeqRef.current) return;
-      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      showNetworkError(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -374,7 +387,7 @@ export function MemeRadarTab({
     const parsed = parseMemeBoundedNumber(numDrafts[field], MEME_FIELD_SPECS[field]);
     if (typeof parsed === 'string') {
       setStatusMsg(null);
-      setErrorMsg(parsed);
+      showLocalError(parsed);
       return;
     }
     const nextDrafts = { ...numDrafts, [field]: String(parsed) };
@@ -382,10 +395,10 @@ export function MemeRadarTab({
     const groupCheck = validateMemeConfigDrafts(nextDrafts);
     if (!groupCheck.ok) {
       setStatusMsg(null);
-      setErrorMsg(groupCheck.error);
+      showLocalError(groupCheck.error);
       return;
     }
-    setErrorMsg(null);
+    clearBannerError();
   };
 
   const handleResetCapBlur = (relatedTarget: EventTarget | null) => {
@@ -398,29 +411,29 @@ export function MemeRadarTab({
     const parsed = parseMemeBoundedNumber(resetCapInput, MEME_RESET_CAP_SPEC);
     if (typeof parsed === 'string') {
       setStatusMsg(null);
-      setErrorMsg(parsed);
+      showLocalError(parsed);
       return;
     }
     setResetCapInput(String(parsed));
     const groupCheck = validateMemeConfigDrafts(numDrafts);
     if (!groupCheck.ok) {
       setStatusMsg(null);
-      setErrorMsg(groupCheck.error);
+      showLocalError(groupCheck.error);
       return;
     }
-    setErrorMsg(null);
+    clearBannerError();
   };
 
   const handleSaveConfig = async () => {
     pendingActionRef.current = null;
     if (!draftConfig || saving) return;
-    setErrorMsg(null);
+    clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
     setCopyStatusMsg(null);
 
     const validated = validateMemeConfigDrafts(numDrafts);
-    if (!validated.ok) return setErrorMsg(validated.error);
+    if (!validated.ok) return showLocalError(validated.error);
     const { budget, minLiq, minFdv, maxFdv, minScore, stopLoss, maxOpen } = validated.values;
 
     const seq = ++configSeqRef.current;
@@ -458,7 +471,7 @@ export function MemeRadarTab({
       setStatusMsg('链上 P 小将扫链与风控配置已保存');
     } catch (err) {
       if (!mountedRef.current || seq !== configSeqRef.current) return;
-      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      showLocalError(`保存配置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -475,7 +488,7 @@ export function MemeRadarTab({
     loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setBusyKey(memeAddrKey(cand.chain, cand.token_address));
-    setErrorMsg(null);
+    clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
     setCopyStatusMsg(null);
@@ -494,7 +507,7 @@ export function MemeRadarTab({
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      showLocalError(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -504,12 +517,12 @@ export function MemeRadarTab({
   };
 
   const handleOpenDex = async (url: string) => {
-    setErrorMsg(null);
+    clearBannerError();
     try {
       await bridge.openExternalUrl(url);
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(`打开外链失败: ${formatUserErrorZh(err)}`);
+        showLocalError(`打开外链失败: ${formatUserErrorZh(err)}`);
       }
     }
   };
@@ -522,7 +535,7 @@ export function MemeRadarTab({
     loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setBusyKey(positionId);
-    setErrorMsg(null);
+    clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
     setCopyStatusMsg(null);
@@ -541,7 +554,7 @@ export function MemeRadarTab({
       setStatusMsg(`已模拟卖出 ${symbol}`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      showLocalError(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -553,13 +566,13 @@ export function MemeRadarTab({
   const handleResetPortfolio = async () => {
     pendingActionRef.current = null;
     if (resetting) return;
-    setErrorMsg(null);
+    clearBannerError();
     setStatusMsg(null);
     setCopyErrorMsg(null);
     setCopyStatusMsg(null);
     const parsedCap = parseMemeBoundedNumber(resetCapInput, MEME_RESET_CAP_SPEC);
     if (typeof parsedCap === 'string') {
-      setErrorMsg(parsedCap);
+      showLocalError(parsedCap);
       return;
     }
     const seq = ++tradeSeqRef.current;
@@ -587,7 +600,7 @@ export function MemeRadarTab({
       setStatusMsg(`链上金狗模拟盘已重置为 ${parsedCap} USDT`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
+      showLocalError(`重置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -674,6 +687,9 @@ export function MemeRadarTab({
             ? formatUserErrorZh(radarState.last_error, { proxyMode, source: 'onchain' })
             : null);
         if (!displayError) return null;
+        const showNetworkAction = Boolean(
+          onOpenNetworkSettings && (errorMsg ? errorAllowsNetworkAction : radarState?.last_error),
+        );
         return (
           <div
             role="alert"
@@ -693,7 +709,7 @@ export function MemeRadarTab({
             }}
           >
             <span>{displayError}</span>
-            {((errorMsg && !draftConfig) || onOpenNetworkSettings) && (
+            {((errorMsg && !draftConfig) || showNetworkAction) && (
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 {errorMsg && !draftConfig && (
                   <button
@@ -704,7 +720,7 @@ export function MemeRadarTab({
                     重试加载
                   </button>
                 )}
-                {onOpenNetworkSettings && (
+                {showNetworkAction && (
                   <button
                     type="button"
                     className="bn-tiny-btn"

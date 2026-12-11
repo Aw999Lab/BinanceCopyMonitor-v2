@@ -44,6 +44,7 @@ export interface TraderAxisTagLayout {
   w: number;
   h: number;
   text: string;
+  fontSize?: number;
   textX: number;
   textY: number;
   textColor: string;
@@ -327,19 +328,23 @@ export function layoutTraderOverlayPills({
       (cy) => !axisTags.some((placed) => Math.abs(cy - placed.y) < tagH + 1),
     );
     if (chosenTagY === undefined) continue;
-    const fittedAxisText = fitTextToWidth(
-      item.priceText,
-      Math.max(16, tagW - 6),
-      measureAxisTextWidth,
-    );
+    const measuredAt10 = measureAxisTextWidth(item.priceText);
+    const fitsWithStdPad = measuredAt10 <= Math.max(16, tagW - 6);
+    const padLeft = fitsWithStdPad ? 4 : 2;
+    const availAxisTextW = Math.max(16, tagW - padLeft - 2);
+    const fontSize =
+      measuredAt10 <= availAxisTextW
+        ? 10
+        : Math.max(7.5, Math.min(9.5, Math.floor(((10 * availAxisTextW) / Math.max(1, measuredAt10)) * 2) / 2));
     axisTags.push({
       id: item.id,
       x: tagX,
       y: chosenTagY,
       w: tagW,
       h: tagH,
-      text: fittedAxisText,
-      textX: tagX + 4,
+      text: item.priceText,
+      fontSize,
+      textX: tagX + padLeft,
       textY: chosenTagY + 11,
       textColor: item.textColor,
       bgColor: axisBg,

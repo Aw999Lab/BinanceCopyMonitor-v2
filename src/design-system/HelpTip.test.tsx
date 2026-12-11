@@ -206,4 +206,17 @@ describe('HelpTip (#195)', () => {
     expect(nextBtn).toHaveFocus();
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   }, 15000);
+
+  it('portals tooltip popover to document.body to escape fixed footer stacking context (#563)', async () => {
+    const user = userEvent.setup();
+    render(
+      <footer style={{ position: 'fixed', zIndex: 55, overflow: 'hidden' }}>
+        <HelpTip label="底栏术语" text="说明文本必须突破底栏局部堆叠上下文。" />
+      </footer>,
+    );
+
+    await user.click(screen.getByRole('button', { name: '解释：底栏术语' }));
+    const pop = screen.getByRole('tooltip');
+    expect(pop.parentElement).toBe(document.body);
+  });
 });

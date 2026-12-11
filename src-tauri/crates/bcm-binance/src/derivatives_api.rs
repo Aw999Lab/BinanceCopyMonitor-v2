@@ -481,10 +481,12 @@ impl DerivativesClient {
             let raw_msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown");
             let msg = bcm_core::redact_url_userinfo(raw_msg);
             eprintln!("[bcm-binance] CoinGlass business error code={code:?}: {msg}");
-            return Err(format!(
-                "CoinGlass 接口返回异常 (code={}): {msg}",
-                code.unwrap_or("未知")
-            ));
+            return Err(match code {
+                Some(c) if !c.trim().is_empty() => {
+                    format!("CoinGlass 接口返回异常 (code={c}): {msg}")
+                }
+                _ => format!("CoinGlass 接口返回异常: {msg}"),
+            });
         }
         let Some(list) = json.get("data").and_then(|v| v.as_array()) else {
             eprintln!("[bcm-binance] CoinGlass response missing data array");

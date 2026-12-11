@@ -406,4 +406,31 @@ describe('traderOverlayLayout', () => {
       }),
     ).toBe(false);
   });
+
+  it('preserves full decimal price digits on narrow right axis instead of truncating with ellipsis (#563)', () => {
+    const { axisTags } = layoutTraderOverlayPills({
+      items: [
+        makeItem({
+          id: 'pepe-entry',
+          kind: 'entry',
+          lineY: 160,
+          text: '[带单员] 做多 0.00012345',
+          priceText: '0.00012345',
+          preferSide: 'above',
+        }),
+      ],
+      obstacles: [],
+      candlePlotW: 500,
+      plotW: 600,
+      axisW: 60,
+      topPad: 42,
+      plotBot: 300,
+      isLight: false,
+      measureAxisTextWidth: (text) => text.length * 6.5,
+    });
+
+    expect(axisTags).toHaveLength(1);
+    expect(axisTags[0].text).toBe('0.00012345');
+    expect(axisTags[0].text).not.toContain('…');
+  });
 });

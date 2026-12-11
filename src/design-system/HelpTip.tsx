@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { isImeComposing } from './a11y';
 
 interface HelpTipProps {
@@ -182,23 +183,29 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
       >
         ?
       </button>
-      {open && (
-        <div
-          ref={popRef}
-          id={tooltipId}
-          role="tooltip"
-          className="bn-help-tip-pop"
-          style={{
-            ...(coords.bottom !== undefined ? { bottom: coords.bottom } : { top: coords.top }),
-            left: coords.left,
-            maxHeight: 'calc(100vh - 24px)',
-            overflowY: 'auto',
-          }}
-        >
-          <div className="bn-help-tip-title">{label}</div>
-          <div>{text}</div>
-        </div>
-      )}
+      {open &&
+        (() => {
+          const popoverNode = (
+            <div
+              ref={popRef}
+              id={tooltipId}
+              role="tooltip"
+              className="bn-help-tip-pop"
+              style={{
+                ...(coords.bottom !== undefined ? { bottom: coords.bottom } : { top: coords.top }),
+                left: coords.left,
+                maxHeight: 'calc(100vh - 24px)',
+                overflowY: 'auto',
+              }}
+            >
+              <div className="bn-help-tip-title">{label}</div>
+              <div>{text}</div>
+            </div>
+          );
+          return typeof document !== 'undefined'
+            ? createPortal(popoverNode, document.body)
+            : popoverNode;
+        })()}
     </span>
   );
 }

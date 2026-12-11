@@ -297,7 +297,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   );
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorAllowsNetworkAction, setErrorAllowsNetworkAction] = useState(false);
   const [stateLoadError, setStateLoadError] = useState<string | null>(null);
+  const showLocalError = (msg: string) => {
+    setErrorAllowsNetworkAction(false);
+    setErrorMessage(msg);
+  };
+  const showNetworkError = (msg: string) => {
+    setErrorAllowsNetworkAction(true);
+    setErrorMessage(msg);
+  };
+  const clearBannerError = () => {
+    setErrorAllowsNetworkAction(false);
+    setErrorMessage(null);
+  };
   const [showCatalystConfig, setShowCatalystConfig] = useState(false);
 
   const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(
@@ -354,7 +367,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     prevCacheEpochRef.current = cacheEpoch;
     stateUpdatedAtMsRef.current = 0;
     setMemeCache({ state: null, updatedAtMs: 0 });
-    setErrorMessage(null);
+    clearBannerError();
     setStateLoadError(null);
     void loadStrategyState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -459,7 +472,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       const msg = `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
       setStateLoadError(msg);
-      setErrorMessage(msg);
+      showLocalError(msg);
     }
   };
 
@@ -494,9 +507,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         })
         .catch((err) => {
           if (!mounted || secSeq !== secretStatusSeqRef.current) return;
-          setErrorMessage((prev) =>
-            prev ?? `加载密钥配置状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
-          );
+          const msg = `加载密钥配置状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
+          setErrorMessage((prev) => {
+            if (prev) return prev;
+            setErrorAllowsNetworkAction(false);
+            return msg;
+          });
         });
     }
 
@@ -526,10 +542,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       .catch((err) => {
         console.warn('[bcm] AutoStrategyView onStrategyStateUpdated subscribe failed:', err);
         if (mounted) {
-          setErrorMessage((prev) =>
-            prev ??
-            `策略状态实时推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
-          );
+          const msg = `策略状态实时推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
+          setErrorMessage((prev) => {
+            if (prev) return prev;
+            setErrorAllowsNetworkAction(false);
+            return msg;
+          });
         }
       });
 
@@ -567,7 +585,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       if (!parsed.ok) {
         const fallback = draftConfig.risk[field];
         setRiskDrafts((prev) => ({ ...prev, [field]: String(fallback) }));
-        setErrorMessage(
+        showLocalError(
           `${spec.label}校验失败：请输入 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数，已拦截${actionLabel}并恢复为 ${fallback}${spec.unit}`,
         );
         return null;
@@ -579,7 +597,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   const handleCompareBacktest = async () => {
     if (comparePendingRef.current) return;
-    setErrorMessage(null);
+    clearBannerError();
     setStatusMessage(null);
     const effectiveRisk = draftConfig
       ? resolveValidatedRiskDraft('回测')
@@ -587,7 +605,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     if (draftConfig && !effectiveRisk) return;
     const resolved = resolveFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
     if (!resolved) {
-      setErrorMessage(FUTURES_SYMBOL_FORMAT_ERROR);
+      showLocalError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
     const sym = resolved.symbol;
@@ -641,7 +659,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== compareBacktestSeqRef.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: sym }));
+      showNetworkError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: sym }));
     } finally {
       comparePendingRef.current = false;
       if (mountedRef.current && seq === compareBacktestSeqRef.current) {
@@ -687,13 +705,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         risk: { ...draftConfig.risk, [field]: clamped },
       });
       setRiskDrafts((prev) => ({ ...prev, [field]: String(clamped) }));
-      setErrorMessage(
+      showLocalError(
         `${spec.label}超出允许范围 (${spec.min}–${spec.max}${spec.unit})，已自动同步为边界值 ${clamped}${spec.unit}`,
       );
       return;
     }
     setRiskDrafts((prev) => ({ ...prev, [field]: String(currentValid) }));
-    setErrorMessage(
+    showLocalError(
       `${spec.label}输入无效（需为 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数），已恢复为 ${currentValid}${spec.unit}`,
     );
   };
@@ -708,13 +726,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     }
     if (parsed.reason === 'range' && parsed.clampedValue !== undefined && parsed.isPositive) {
       setResetCapitalInput(String(parsed.clampedValue));
-      setErrorMessage(
+      showLocalError(
         `${CAPITAL_BOUND_SPEC.label}超出允许范围 (10–10,000,000 USDT)，已自动同步为 ${formatNum(parsed.clampedValue)} USDT`,
       );
       return;
     }
     setResetCapitalInput(String(fallbackCap));
-    setErrorMessage(
+    showLocalError(
       `${CAPITAL_BOUND_SPEC.label}输入无效（需为 10–10,000,000 USDT），已恢复为 ${formatNum(fallbackCap)} USDT`,
     );
   };
@@ -726,7 +744,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     const parsed = parseSymbolsDraft(symbolsDraft);
     if (parsed.symbols.length === 0) {
       setSymbolsDraft(draftConfig.symbols.join(','));
-      setErrorMessage('托管标的不能为空（至少保留 1 个有效合约，如 BTCUSDT），已恢复原列表');
+      showLocalError('托管标的不能为空（至少保留 1 个有效合约，如 BTCUSDT），已恢复原列表');
       return;
     }
     const warnings: string[] = [];
@@ -739,47 +757,47 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     setDraftConfig({ ...draftConfig, symbols: parsed.symbols });
     setSymbolsDraft(parsed.symbols.join(','));
     if (warnings.length > 0) {
-      setErrorMessage(warnings.join('；'));
+      showLocalError(warnings.join('；'));
     }
   };
 
   const handleSaveAndToggle = async (autoEnabled: boolean) => {
     pendingActionRef.current = null;
     if (!draftConfig || strategyMutationPendingRef.current) return;
-    setErrorMessage(null);
+    clearBannerError();
     setStatusMessage(null);
     const nextRisk = resolveValidatedRiskDraft('保存');
     if (!nextRisk) return;
     const parsedSyms = parseSymbolsDraft(symbolsDraft);
     if (parsedSyms.symbols.length === 0) {
-      setErrorMessage('托管标的不能为空：请输入至少 1 个有效合约（如 BTCUSDT,ETHUSDT）');
+      showLocalError('托管标的不能为空：请输入至少 1 个有效合约（如 BTCUSDT,ETHUSDT）');
       return;
     }
     if (parsedSyms.invalidTokens.length > 0) {
-      setErrorMessage(
+      showLocalError(
         `托管标的包含无效格式 (${parsedSyms.invalidTokens.join(', ')})：仅允许字母数字组合（如 BTCUSDT）`,
       );
       return;
     }
     if (parsedSyms.exceededMax) {
-      setErrorMessage(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个（请删减多余标的后再保存）`);
+      showLocalError(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个（请删减多余标的后再保存）`);
       return;
     }
     const trimmedEndpoint = draftConfig.ai_filter.endpoint_url.trim();
     if (draftConfig.ai_filter.enabled || trimmedEndpoint.length > 0) {
       const endpointRes = validateAiEndpointUrl(draftConfig.ai_filter.endpoint_url);
       if (!endpointRes.ok) {
-        setErrorMessage(endpointRes.error);
+        showLocalError(endpointRes.error);
         return;
       }
     }
     const trimmedModel = draftConfig.ai_filter.model.trim();
     if (draftConfig.ai_filter.enabled && !trimmedModel) {
-      setErrorMessage('启用 AI 行情过滤时，AI 模型名称不能为空');
+      showLocalError('启用 AI 行情过滤时，AI 模型名称不能为空');
       return;
     }
     if (trimmedModel.length > 128 || /[\u0000-\u001f\u007f]/.test(draftConfig.ai_filter.model)) {
-      setErrorMessage('AI 模型名称长度不得超过 128 个字符且不可包含控制字符');
+      showLocalError('AI 模型名称长度不得超过 128 个字符且不可包含控制字符');
       return;
     }
     const pendingAiKey = aiKeyInput.trim();
@@ -795,7 +813,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       : [];
     const secretValidationErr = validateSecretEntries(aiSecretEntries);
     if (secretValidationErr) {
-      setErrorMessage(secretValidationErr);
+      showLocalError(secretValidationErr);
       return;
     }
     strategyMutationPendingRef.current = true;
@@ -827,7 +845,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       const errZh = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
-      setErrorMessage(
+      showLocalError(
         aiKeySaved ? `AI 密钥已加密保存，但策略配置保存失败：${errZh}` : errZh,
       );
     } finally {
@@ -844,7 +862,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     if (strategyMutationPendingRef.current) return;
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
-    setErrorMessage(null);
+    clearBannerError();
     const seq = ++strategyReqSeq.current;
     strategyMutationCountRef.current += 1;
     try {
@@ -856,7 +874,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setStatusMessage('已触发紧急一键全平，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      showNetworkError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
       try {
         const refreshed = await bridge.getStrategyState();
         if (mountedRef.current && seq === strategyReqSeq.current) {
@@ -879,13 +897,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const handleResetPaper = async () => {
     pendingActionRef.current = null;
     if (strategyMutationPendingRef.current) return;
-    setErrorMessage(null);
+    clearBannerError();
     setStatusMessage(null);
     const fallbackCap = state?.config.risk.initial_capital_usdt ?? 1000;
     const parsed = parseBoundedNumber(resetCapitalInput, CAPITAL_BOUND_SPEC);
     if (!parsed.ok) {
       setResetCapitalInput(String(fallbackCap));
-      setErrorMessage(
+      showLocalError(
         `${CAPITAL_BOUND_SPEC.label}校验失败：请输入 10–10,000,000 USDT 之间的有效金额，已拦截重置并恢复为 ${formatNum(fallbackCap)} USDT`,
       );
       return;
@@ -905,7 +923,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      showLocalError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       strategyMutationPendingRef.current = false;
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
@@ -957,7 +975,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     successMsg: string,
   ) => {
     if (strategyMutationPendingRef.current) return;
-    setErrorMessage(null);
+    clearBannerError();
     setStatusMessage(null);
     const nonEmpty = entries.filter((e) => e.raw.trim().length > 0);
     if (nonEmpty.length === 0) {
@@ -966,7 +984,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     }
     const validationErr = validateSecretEntries(nonEmpty);
     if (validationErr) {
-      setErrorMessage(validationErr);
+      showLocalError(validationErr);
       return;
     }
     strategyMutationPendingRef.current = true;
@@ -977,7 +995,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setStatusMessage(successMsg);
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      showLocalError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       strategyMutationPendingRef.current = false;
       if (mountedRef.current) {
@@ -1031,7 +1049,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     testnetTestPendingRef.current = true;
     const seq = ++testnetTestSeqRef.current;
     setTestingTestnet(true);
-    setErrorMessage(null);
+    clearBannerError();
     try {
       const res = await bridge.testTestnetConnection();
       if (!mountedRef.current || seq !== testnetTestSeqRef.current) return;
@@ -1245,7 +1263,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           }}
         >
           <span>{errorMessage ?? statusMessage}</span>
-          {errorMessage && (onOpenNetworkSettings || stateLoadError) && (
+          {errorMessage && ((errorAllowsNetworkAction && onOpenNetworkSettings) || stateLoadError) && (
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               {stateLoadError && (
                 <button
@@ -1256,7 +1274,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   重试加载
                 </button>
               )}
-              {onOpenNetworkSettings && (
+              {errorAllowsNetworkAction && onOpenNetworkSettings && (
                 <button
                   type="button"
                   className="bn-tiny-btn"

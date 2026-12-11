@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import type { AlertEvent } from '../../bridge/types';
 import { isImeComposing } from '../../design-system/a11y';
+import { CloseIcon } from '../../design-system/CloseIcon';
 import { PhoneWaveIcon } from '../../design-system/PhoneWaveIcon';
 import { formatTimeZh } from '../../utils/timeFormat';
 
@@ -65,7 +66,7 @@ export function SignalToast({
         borderRadius: standalone ? 0 : 8,
         padding: '12px 14px',
         boxShadow: standalone ? 'none' : '0 4px 16px rgba(0, 0, 0, 0.2)',
-        zIndex: 120,
+        zIndex: 130,
         display: 'flex',
         flexDirection: 'column',
         gap: 6,
@@ -116,7 +117,7 @@ export function SignalToast({
               justifyContent: 'center',
             }}
           >
-            ✕
+            <CloseIcon size={14} />
           </button>
         )}
       </div>
