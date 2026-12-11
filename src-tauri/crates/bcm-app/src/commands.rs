@@ -29,9 +29,11 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    chain_address_key, fetch_token_prices_usd_with_proxy, normalize_chain_address,
-    run_backtest_with_spec_and_event, sample_sandbox_candidates, scan_golden_dogs_with_proxy,
-    BacktestReport, ExecutionMode, GoldenDogCandidate, MemeSniperConfig, MemeSniperPortfolio,
+    chain_address_key, fetch_token_prices_usd_with_report_and_proxy,
+    fetch_token_prices_usd_with_report_proxy, normalize_chain_address,
+    run_backtest_with_spec_and_event, sample_sandbox_candidates,
+    scan_golden_dogs_with_report_and_proxy, scan_golden_dogs_with_report_proxy, BacktestReport,
+    ExecutionMode, GoldenDogCandidate, MemeSniperConfig, MemeSniperPortfolio, MtmPriceFetchResult,
     PaperLedgerSnapshot, PaperPortfolio, RiskGuard, StrategyConfig, StrategyPreset,
     StrategyRiskConfig, TestnetExecutor,
 };
@@ -478,6 +480,9 @@ fn secret_key_label_zh(key: &str) -> &'static str {
 
 fn parse_sanitized_square_post(raw: &str) -> Option<SquarePost> {
     let mut post = serde_json::from_str::<SquarePost>(raw).ok()?;
+    if post.id.trim().is_empty() {
+        return None;
+    }
     sanitize_square_post_media(&mut post);
     Some(post)
 }
@@ -684,6 +689,7 @@ pub struct AppCoreState {
     pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
     pub strategy_testnet_rate_limited: AtomicBool,
     pub strategy_epoch: AtomicU64,
+    pub strategy_epoch_notify: Arc<Notify>,
     pub strategy_cycle_lock: tokio::sync::Mutex<()>,
     pub strategy_op_lock: tokio::sync::Mutex<()>,
     pub meme_sniper_config: RwLock<MemeSniperConfig>,
@@ -692,9 +698,11 @@ pub struct AppCoreState {
     pub meme_last_scan_ms: RwLock<i64>,
     pub meme_last_error: RwLock<Option<String>>,
     pub meme_epoch: AtomicU64,
+    pub meme_scan_seq: AtomicU64,
     pub meme_cycle_lock: tokio::sync::Mutex<()>,
     pub meme_op_lock: tokio::sync::Mutex<()>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
+    pub square_bookmark_lock: Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
     pub price_alert_rules_cache: StdRwLock<Arc<Vec<PriceAlertRule>>>,
@@ -1537,6 +1545,7 @@ impl AppCoreState {
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
             strategy_testnet_rate_limited: AtomicBool::new(false),
             strategy_epoch: AtomicU64::new(0),
+            strategy_epoch_notify: Arc::new(Notify::new()),
             strategy_cycle_lock: tokio::sync::Mutex::new(()),
             strategy_op_lock: tokio::sync::Mutex::new(()),
             meme_sniper_config: RwLock::new(hydrated_meme_cfg),
@@ -1545,9 +1554,11 @@ impl AppCoreState {
             meme_last_scan_ms: RwLock::new(0),
             meme_last_error: RwLock::new(initial_meme_error),
             meme_epoch: AtomicU64::new(0),
+            meme_scan_seq: AtomicU64::new(0),
             meme_cycle_lock: tokio::sync::Mutex::new(()),
             meme_op_lock: tokio::sync::Mutex::new(()),
             save_settings_lock: tokio::sync::Mutex::new(()),
+            square_bookmark_lock: Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
             price_alert_rules_cache: StdRwLock::new(Arc::new(initial_price_rules)),
@@ -1735,7 +1746,7 @@ impl AppCoreState {
         }
 
         {
-            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            self.bump_strategy_epoch();
             let _strat_guard = self.strategy_op_lock.lock().await;
             {
                 let mut cfg_guard = self.strategy_config.write().await;
@@ -1744,7 +1755,7 @@ impl AppCoreState {
                 *port_guard = strat_port;
             }
             self.testnet_failed_bar_guard.write().await.clear();
-            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            self.bump_strategy_epoch();
         }
         if let Some(msg) = &strat_warn {
             self.append_strategy_log("ERROR", "SYSTEM", msg.clone()).await;
@@ -1816,6 +1827,12 @@ impl AppCoreState {
         }
         self.signal_watched_traders_changed();
         Ok(self.get_runtime_profile_info_with_version(app_version))
+    }
+
+    pub fn bump_strategy_epoch(&self) -> u64 {
+        let next = self.strategy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.strategy_epoch_notify.notify_waiters();
+        next
     }
 
     pub fn signal_watched_traders_changed(&self) {
@@ -2578,12 +2595,28 @@ impl AppCoreState {
         }
         let storage = self.active_storage();
         let snap_owned = snap.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(json_str) = serde_json::to_string(&snap_owned) {
-                let _ = storage.save_trader_snapshot_json(&snap_owned.portfolio_id, &json_str);
-            }
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let json_str = serde_json::to_string(&snap_owned).map_err(|e| e.to_string())?;
+            storage
+                .save_trader_snapshot_json(&snap_owned.portfolio_id, &json_str)
+                .map_err(|e| e.to_string())
         })
         .await;
+        match persist_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[bcm-app] save_trader_snapshot_if_not_stale_for_epoch failed for {}: {err}",
+                    snap.portfolio_id
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[bcm-app] save_trader_snapshot_if_not_stale_for_epoch join error for {}: {err}",
+                    snap.portfolio_id
+                );
+            }
+        }
         self.update_latest_trader_snapshot_for_epoch(snap, expected_epoch)
             .await;
     }
@@ -3485,9 +3518,13 @@ impl AppCoreState {
         {
             return Err("广场帖子 ID 不能为空、不可含空白字符且长度不得超过 128 个字符".into());
         }
+        let _bookmark_guard = self
+            .square_bookmark_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if storage.is_square_bookmarked(pid).map_err(|e| e.to_string())? {
             storage
-                .toggle_square_bookmark(pid, "{}")
+                .remove_square_bookmark(pid)
                 .map_err(|e| e.to_string())?;
             let rows = storage
                 .list_square_bookmark_jsons()
@@ -3627,6 +3664,29 @@ impl AppCoreState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn find_watched_trader_cached(&self, portfolio_id: &str) -> Option<WatchedTraderRecord> {
+        let trimmed = portfolio_id.trim();
+        self.watched_traders_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|w| w.portfolio_id == trimmed)
+            .cloned()
+    }
+
+    pub async fn purge_trader_memory_caches(&self, portfolio_id: &str) {
+        let trimmed = portfolio_id.trim();
+        self.latest_trader_snapshots.write().await.remove(trimmed);
+        self.latest_trader_snapshot_epochs
+            .write()
+            .await
+            .remove(trimmed);
+        self.trader_snapshot_cache
+            .write()
+            .await
+            .retain(|(pid, _), _| pid != trimmed);
     }
 
     pub fn upsert_watched_trader_sync(
@@ -6378,8 +6438,12 @@ impl AppCoreState {
             return Err("AI 模型名称长度不得超过 128 个字符且不可包含控制字符".into());
         }
         let clean = RiskGuard::sanitize_config(config);
-        let _op_guard = self.strategy_op_lock.lock().await;
+        let mut migrated_preset_positions = false;
+        let mut migrated_tp_symbols: Vec<String> = Vec::new();
+        let target_epoch: u64;
+        let mut preset_migrate_log: Option<String> = None;
         {
+            let _op_guard = self.strategy_op_lock.lock().await;
             // Lock order everywhere: strategy_config -> paper_portfolio, zero .await inside.
             let mut cfg_guard = self.strategy_config.write().await;
             let mut paper = self.paper_portfolio.write().await;
@@ -6418,8 +6482,6 @@ impl AppCoreState {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0)
                 / 86_400_000;
-            let mut migrated_preset_positions = false;
-            let mut migrated_tp_symbols: Vec<String> = Vec::new();
             *cfg_guard = clean.clone();
             if interval_changed || mode_changed || preset_changed {
                 paper.last_bar_open_time_ms.clear();
@@ -6556,95 +6618,97 @@ impl AppCoreState {
             } else {
                 paper.prune_last_bar_symbols(&clean.symbols);
             }
-            let target_epoch = self.strategy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            target_epoch = self.bump_strategy_epoch();
             if migrated_preset_positions {
-                drop(paper);
-                drop(cfg_guard);
-                self.append_strategy_log(
-                    "WARN",
-                    "SYSTEM",
-                    format!(
-                        "切换策略预设（{} -> {}）：已清空 K 线缓存并清除旧持仓预设止盈目标，现有硬止损继续保留",
-                        prev_preset.label_zh(),
-                        clean.preset.label_zh()
-                    ),
-                )
+                preset_migrate_log = Some(format!(
+                    "切换策略预设（{} -> {}）：已清空 K 线缓存并清除旧持仓预设止盈目标，现有硬止损继续保留",
+                    prev_preset.label_zh(),
+                    clean.preset.label_zh()
+                ));
+            }
+        }
+        if migrated_preset_positions {
+            if let Some(msg) = preset_migrate_log {
+                self.append_strategy_log("WARN", "SYSTEM", msg).await;
+            }
+            if clean.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
+                let storage_for_secrets = self.active_storage();
+                let creds_res = tokio::task::spawn_blocking(move || {
+                    (
+                        storage_for_secrets
+                            .get_secret("binance_testnet_api_key")
+                            .map_err(|e| e.to_string()),
+                        storage_for_secrets
+                            .get_secret("binance_testnet_api_secret")
+                            .map_err(|e| e.to_string()),
+                    )
+                })
                 .await;
-                if clean.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
-                    let storage_for_secrets = self.active_storage();
-                    let creds_res = tokio::task::spawn_blocking(move || {
-                        (
-                            storage_for_secrets
-                                .get_secret("binance_testnet_api_key")
-                                .map_err(|e| e.to_string()),
-                            storage_for_secrets
-                                .get_secret("binance_testnet_api_secret")
-                                .map_err(|e| e.to_string()),
-                        )
-                    })
-                    .await;
-                    let mut failed_tp_syms: Vec<String> = Vec::new();
-                    let mut cancelled_tp_syms: Vec<String> = Vec::new();
-                    if let Ok((Ok(Some(k)), Ok(Some(s)))) = creds_res {
-                        let proxy_mode = self
-                            .get_settings_sync()
-                            .map(|st| st.proxy_mode)
-                            .unwrap_or_default();
-                        match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
-                            Ok(exec) => {
-                                for sym in &migrated_tp_symbols {
-                                    match exec.cancel_take_profit_orders(&k, &s, sym).await {
-                                        Ok(cancelled) => {
-                                            cancelled_tp_syms.push(sym.clone());
-                                            if cancelled > 0 {
-                                                self.append_strategy_log(
-                                                    "INFO",
-                                                    sym,
-                                                    format!(
-                                                        "切换策略预设已同步撤销 Testnet {cancelled} 笔旧止盈单 (TAKE_PROFIT_MARKET)，保留硬止损保护"
-                                                    ),
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            failed_tp_syms.push(sym.clone());
+                let mut failed_tp_syms: Vec<String> = Vec::new();
+                let mut cancelled_tp_syms: Vec<String> = Vec::new();
+                if let Ok((Ok(Some(k)), Ok(Some(s)))) = creds_res {
+                    let proxy_mode = self
+                        .get_settings_sync()
+                        .map(|st| st.proxy_mode)
+                        .unwrap_or_default();
+                    match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
+                        Ok(exec) => {
+                            for sym in &migrated_tp_symbols {
+                                if self.strategy_epoch.load(Ordering::SeqCst) != target_epoch {
+                                    break;
+                                }
+                                match exec.cancel_take_profit_orders(&k, &s, sym).await {
+                                    Ok(cancelled) => {
+                                        cancelled_tp_syms.push(sym.clone());
+                                        if cancelled > 0 {
                                             self.append_strategy_log(
-                                                "WARN",
+                                                "INFO",
                                                 sym,
                                                 format!(
-                                                    "切换策略预设已清除本地止盈，但撤销 Testnet 旧止盈单失败（将在策略周期自动重试）: {err}"
+                                                    "切换策略预设已同步撤销 Testnet {cancelled} 笔旧止盈单 (TAKE_PROFIT_MARKET)，保留硬止损保护"
                                                 ),
                                             )
                                             .await;
                                         }
                                     }
+                                    Err(err) => {
+                                        failed_tp_syms.push(sym.clone());
+                                        self.append_strategy_log(
+                                            "WARN",
+                                            sym,
+                                            format!(
+                                                "切换策略预设已清除本地止盈，但撤销 Testnet 旧止盈单失败（将在策略周期自动重试）: {err}"
+                                            ),
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                failed_tp_syms.extend(migrated_tp_symbols.iter().cloned());
-                                self.append_strategy_log(
-                                    "WARN",
-                                    "TESTNET",
-                                    format!(
-                                        "切换策略预设已清除本地止盈，但初始化 Testnet 执行器撤单失败（将在策略周期自动重试）: {err}"
-                                    ),
-                                )
-                                .await;
-                            }
+                        }
+                        Err(err) => {
+                            failed_tp_syms.extend(migrated_tp_symbols.iter().cloned());
+                            self.append_strategy_log(
+                                "WARN",
+                                "TESTNET",
+                                format!(
+                                    "切换策略预设已清除本地止盈，但初始化 Testnet 执行器撤单失败（将在策略周期自动重试）: {err}"
+                                ),
+                            )
+                            .await;
                         }
                     }
-                    if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch
-                        && (!cancelled_tp_syms.is_empty() || !failed_tp_syms.is_empty())
-                    {
-                        let mut paper_w = self.paper_portfolio.write().await;
-                        if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch {
-                            if !cancelled_tp_syms.is_empty() {
-                                paper_w.remove_pending_testnet_tp_cancels(&cancelled_tp_syms);
-                            }
-                            if !failed_tp_syms.is_empty() {
-                                paper_w.queue_pending_testnet_tp_cancels(&failed_tp_syms);
-                            }
+                }
+                if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch
+                    && (!cancelled_tp_syms.is_empty() || !failed_tp_syms.is_empty())
+                {
+                    let _op_guard = self.strategy_op_lock.lock().await;
+                    let mut paper_w = self.paper_portfolio.write().await;
+                    if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch {
+                        if !cancelled_tp_syms.is_empty() {
+                            paper_w.remove_pending_testnet_tp_cancels(&cancelled_tp_syms);
+                        }
+                        if !failed_tp_syms.is_empty() {
+                            paper_w.queue_pending_testnet_tp_cancels(&failed_tp_syms);
                         }
                     }
                 }
@@ -6672,8 +6736,8 @@ impl AppCoreState {
     ) -> Result<StrategyDashboardState, String> {
         self.ensure_db_writable()?;
         // Bump epoch immediately so any concurrent in-flight Testnet writeback aborts at once,
-        // then serialize against active Testnet operations via strategy_op_lock.
-        self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+        // then serialize against active local state updates via strategy_op_lock.
+        self.bump_strategy_epoch();
         let _op_guard = self.strategy_op_lock.lock().await;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6686,11 +6750,11 @@ impl AppCoreState {
             *cfg = RiskGuard::sanitize_config(cfg.clone());
             let clean_cap = cfg.risk.initial_capital_usdt;
             *paper = PaperPortfolio::new(clean_cap, now_ms);
-            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            self.bump_strategy_epoch();
             clean_cap
         };
         self.testnet_failed_bar_guard.write().await.clear();
-        self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+        self.bump_strategy_epoch();
         self.append_strategy_log(
             "INFO",
             "SYSTEM",
@@ -6703,6 +6767,14 @@ impl AppCoreState {
     }
 
     pub async fn trigger_strategy_kill_switch_sync(&self) -> Result<StrategyDashboardState, String> {
+        self.trigger_strategy_kill_switch_with_testnet_url(None)
+            .await
+    }
+
+    pub(crate) async fn trigger_strategy_kill_switch_with_testnet_url(
+        &self,
+        testnet_base_url: Option<&str>,
+    ) -> Result<StrategyDashboardState, String> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -6710,7 +6782,7 @@ impl AppCoreState {
         let (cfg, closed_paper, open_syms) = {
             let mut guard = self.strategy_config.write().await;
             let mut paper = self.paper_portfolio.write().await;
-            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            self.bump_strategy_epoch();
             guard.auto_enabled = false;
             let syms: Vec<String> = paper
                 .open_positions
@@ -6720,7 +6792,10 @@ impl AppCoreState {
             let closed = paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms);
             (guard.clone(), closed, syms)
         };
-        let _op_guard = self.strategy_op_lock.lock().await;
+        {
+            // Short lock only to let any in-memory strategy_op_lock critical section settle; never held across HTTP.
+            let _op_guard = self.strategy_op_lock.lock().await;
+        }
         self.append_strategy_log(
             "WARN",
             "SYSTEM",
@@ -6741,14 +6816,19 @@ impl AppCoreState {
             .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))?;
             match (key_res, sec_res) {
                 (Ok(Some(key)), Ok(Some(sec))) => {
-                    let specs = self.get_futures_specs_snapshot().await;
+                    let specs = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.get_futures_specs_snapshot(),
+                    )
+                    .await
+                    .unwrap_or_default();
                     let mut cancel_syms = cfg.symbols.clone();
                     cancel_syms.extend(open_syms);
                     let proxy_mode = self
                         .get_settings_sync()
                         .map(|s| s.proxy_mode)
                         .unwrap_or_default();
-                    match TestnetExecutor::new_with_proxy_async(None, &proxy_mode).await {
+                    match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
                         Ok(exec) => {
                             match exec
                                 .emergency_close_all(&key, &sec, &cancel_syms, &specs)
@@ -7136,31 +7216,95 @@ impl AppCoreState {
     }
 
     pub async fn scan_golden_dogs_now_sync(&self) -> Result<MemeRadarDashboardState, String> {
-        let _cycle_guard = self.meme_cycle_lock.lock().await;
+        self.scan_golden_dogs_now_with_urls(None, None, None).await
+    }
+
+    pub(crate) async fn scan_golden_dogs_now_with_urls(
+        &self,
+        dex_base: Option<&str>,
+        rugcheck_base: Option<&str>,
+        goplus_base: Option<&str>,
+    ) -> Result<MemeRadarDashboardState, String> {
+        let start_epoch = self.meme_epoch.load(Ordering::SeqCst);
+        let my_scan_seq = self.meme_scan_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let cfg = self.meme_sniper_config.read().await.clone().sanitize();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let (scan_res, price_map) = if self.is_sandbox() {
-            (Ok(sample_sandbox_candidates(now_ms)), HashMap::new())
+        let (scan_res, price_report) = if self.is_sandbox() {
+            (
+                Ok(sample_sandbox_candidates(now_ms)),
+                MtmPriceFetchResult::default(),
+            )
         } else {
             let proxy_mode = self
                 .get_settings_sync()
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
             let price_pairs = self.meme_open_price_pairs().await;
-            let pm = if price_pairs.is_empty() {
-                HashMap::new()
+            let pr = if price_pairs.is_empty() {
+                MtmPriceFetchResult::default()
             } else {
-                fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await
+                match dex_base {
+                    Some(base) => {
+                        fetch_token_prices_usd_with_report_and_proxy(&price_pairs, base, &proxy_mode)
+                            .await
+                    }
+                    None => {
+                        fetch_token_prices_usd_with_report_proxy(&price_pairs, &proxy_mode).await
+                    }
+                }
             };
-            let res = scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await;
-            (res, pm)
+            let outcome = match (dex_base, rugcheck_base, goplus_base) {
+                (Some(d), Some(r), Some(g)) => {
+                    scan_golden_dogs_with_report_and_proxy(
+                        cfg.chain,
+                        &cfg,
+                        now_ms,
+                        d,
+                        r,
+                        g,
+                        &proxy_mode,
+                    )
+                    .await
+                }
+                _ => scan_golden_dogs_with_report_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await,
+            };
+            (outcome.result, pr)
         };
-        let apply_res = self
-            .apply_meme_scan_outcome(&cfg, scan_res, price_map, now_ms, None)
+        if let Some(ref price_err) = price_report.error {
+            self.append_strategy_log(
+                "WARN",
+                "MEME",
+                format!("金狗持仓 MTM 链上报价异常: {price_err}"),
+            )
             .await;
+        }
+        let apply_res = {
+            let _cycle_guard = self.meme_cycle_lock.lock().await;
+            if self.meme_scan_seq.load(Ordering::SeqCst) == my_scan_seq
+                && self.meme_epoch.load(Ordering::SeqCst) == start_epoch
+            {
+                let res = self
+                    .apply_meme_scan_outcome(
+                        &cfg,
+                        scan_res,
+                        price_report.prices,
+                        now_ms,
+                        Some(start_epoch),
+                    )
+                    .await;
+                if res.is_ok() {
+                    if let Some(price_err) = price_report.error {
+                        *self.meme_last_error.write().await = Some(price_err);
+                    }
+                }
+                res
+            } else {
+                Ok(())
+            }
+        };
         let snapshot = self.get_meme_radar_dashboard_state().await;
         apply_res.map(|()| snapshot)
     }
@@ -7280,6 +7424,29 @@ impl AppCoreState {
         self.meme_persistence_locked.store(false, Ordering::SeqCst);
         self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
+    }
+
+    pub async fn persist_mobile_background_service_setting(
+        &self,
+        enabled: bool,
+    ) -> Result<AppSettings, String> {
+        self.ensure_db_writable()?;
+        let _save_guard = self.save_settings_lock.lock().await;
+        if self.settings_persistence_locked.load(Ordering::SeqCst) {
+            return Err("设置持久化已锁定，无法保存后台保活偏好".into());
+        }
+        let mut current = self.get_settings_sync()?;
+        current.android_bg_keepalive_enabled = Some(enabled);
+        let storage = self.active_storage();
+        let for_io = current.clone();
+        tokio::task::spawn_blocking(move || storage.save_settings(&for_io))
+            .await
+            .map_err(|e| format!("保存后台保活设置任务异常: {e}"))?
+            .map_err(|e| format!("保存后台保活设置失败: {e}"))?;
+        if let Ok(mut cache) = self.settings_cache.write() {
+            *cache = current.clone();
+        }
+        Ok(current)
     }
 }
 
@@ -7521,28 +7688,21 @@ pub async fn set_mobile_background_service(
 ) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
     use tauri_plugin_bcm_android::BcmAndroidExt;
     let status = sanitize_ui_result(app.bcm_android().set_foreground_service(enabled).await)?;
-    let _save_guard = state.save_settings_lock.lock().await;
-    if !state.settings_persistence_locked.load(Ordering::SeqCst) {
-        if let Ok(mut current) = state.get_settings_sync() {
-            current.android_bg_keepalive_enabled = Some(enabled);
-            let storage = state.active_storage();
-            let for_io = current.clone();
-            let save_res = tokio::task::spawn_blocking(move || storage.save_settings(&for_io))
-                .await
-                .map_err(|e| format!("保存后台保活设置任务异常: {e}"))
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            if save_res.is_ok() {
-                if let Ok(mut cache) = state.settings_cache.write() {
-                    *cache = current.clone();
-                }
-                let _ = app.emit(
-                    "settings-updated",
-                    AppCoreState::redact_settings_for_frontend(&current),
-                );
-            }
+    match state.persist_mobile_background_service_setting(enabled).await {
+        Ok(current) => {
+            let _ = app.emit(
+                "settings-updated",
+                AppCoreState::redact_settings_for_frontend(&current),
+            );
+            Ok(status)
+        }
+        Err(err) => {
+            eprintln!("[bcm-app] set_mobile_background_service failed to persist settings: {err}");
+            Err(sanitize_error_for_ui(&format!(
+                "后台保活服务状态已更新，但本地设置写盘失败: {err}"
+            )))
         }
     }
-    Ok(status)
 }
 
 #[tauri::command]
@@ -12939,6 +13099,104 @@ mod tests {
         assert!(
             !meme_err.contains("alice") && !meme_err.contains("bob") && !meme_err.contains("pw123") && !meme_err.contains(win_dir) && !meme_err.contains(unix_dir),
             "meme_last_error must sanitize paths and proxy userinfo: {meme_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_531_concurrent_unbookmark_never_creates_empty_ghost_post() {
+        assert!(
+            parse_sanitized_square_post("{}").is_none(),
+            "parse_sanitized_square_post must reject empty '{{}}' ghost post"
+        );
+        let state = Arc::new(AppCoreState::new_in_memory().expect("mem"));
+        let post = bcm_binance::SquarePost {
+            id: "sq-531".into(),
+            author_id: "auth-1".into(),
+            username: "u1".into(),
+            author_name: "测试作者".into(),
+            author_avatar: None,
+            title: Some("标题".into()),
+            body: "正文".into(),
+            images: vec![],
+            coin_tags: vec![],
+            hashtags: vec![],
+            like_count: 1,
+            comment_count: 0,
+            share_count: 0,
+            quote_count: 0,
+            published_at_sec: 1_700_000_000,
+            web_link: Some("https://www.binance.com/square/post/sq-531".into()),
+            quote_post: None,
+            ..Default::default()
+        };
+        let added = state.toggle_square_bookmark_sync(&post).expect("add");
+        assert_eq!(added.len(), 1);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let st1 = state.clone();
+        let p1 = post.clone();
+        let b1 = barrier.clone();
+        let h1 = tokio::task::spawn_blocking(move || {
+            b1.wait();
+            st1.toggle_square_bookmark_sync(&p1)
+        });
+        let st2 = state.clone();
+        let p2 = post.clone();
+        let b2 = barrier.clone();
+        let h2 = tokio::task::spawn_blocking(move || {
+            b2.wait();
+            st2.toggle_square_bookmark_sync(&p2)
+        });
+        let r1 = h1.await.expect("j1").expect("toggle1");
+        let r2 = h2.await.expect("j2").expect("toggle2");
+        assert!(r1.len() <= 1 && r2.len() <= 1);
+
+        let raw_rows = state
+            .active_storage()
+            .list_square_bookmark_jsons()
+            .expect("list raw");
+        assert!(
+            !raw_rows.iter().any(|r| r.trim() == "{}"),
+            "concurrent unbookmark must NEVER insert '{{}}' ghost record: {raw_rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_542_persist_mobile_background_service_surfaces_write_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mobile_bg_542.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("open");
+
+        let saved = state
+            .persist_mobile_background_service_setting(true)
+            .await
+            .expect("initial persist ok");
+        assert_eq!(saved.android_bg_keepalive_enabled, Some(true));
+
+        // Simulate SQLite write failure via FAIL trigger on kv_settings update
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_kv_settings_update BEFORE UPDATE ON kv_settings BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .expect("create trigger");
+        }
+        let err = state
+            .persist_mobile_background_service_setting(false)
+            .await
+            .expect_err("write failure must return Err instead of swallowing");
+        assert!(
+            err.contains("disk full") || err.contains("保存后台保活设置失败"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            state
+                .get_settings_sync()
+                .expect("cached settings")
+                .android_bg_keepalive_enabled,
+            Some(true),
+            "cache must remain at last successfully persisted value on DB write error"
         );
     }
 }

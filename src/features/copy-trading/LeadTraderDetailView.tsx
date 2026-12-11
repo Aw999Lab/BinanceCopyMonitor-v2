@@ -341,11 +341,14 @@ export function LeadTraderDetailView({
     try {
       await op();
     } catch (err) {
+      if (!mountedRef.current) return;
       pendingWatchFocusTargetRef.current = null;
       setWatchError(formatUserErrorZh(err, { proxyMode }));
     } finally {
       watchPendingRef.current = false;
-      setWatchPending(false);
+      if (mountedRef.current) {
+        setWatchPending(false);
+      }
     }
   };
 

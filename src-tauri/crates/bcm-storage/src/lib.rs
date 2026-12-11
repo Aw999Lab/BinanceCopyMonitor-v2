@@ -624,6 +624,14 @@ impl Storage {
                 newer_schema_version = Some(user_version);
             }
 
+            if newer_schema_version.is_none() {
+                tx.execute(
+                    "DELETE FROM square_bookmarks WHERE trim(post_id) = '' OR trim(post_json) = '{}'",
+                    [],
+                )
+                .map_err(map_sqlite_box)?;
+            }
+
             tx.commit().map_err(map_sqlite_box)?;
             Ok(())
         })();
@@ -1205,6 +1213,49 @@ impl Storage {
         Ok(())
     }
 
+    /// Saves a polled snapshot only if `portfolio_id` is still present in `watched_traders`
+    /// inside the same SQLite transaction, preventing concurrent unwatch races from resurrecting
+    /// deleted `trader_snapshots` rows.
+    pub fn save_watched_trader_snapshot_json(
+        &self,
+        portfolio_id: &str,
+        snapshot_json: &str,
+    ) -> Result<bool, StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let pid = portfolio_id.trim();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let still_watched: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM watched_traders WHERE portfolio_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if still_watched.is_none() {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO trader_snapshots (portfolio_id, snapshot_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(portfolio_id) DO UPDATE SET
+                snapshot_json = excluded.snapshot_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![pid, snapshot_json, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(true)
+    }
+
     pub fn wal_checkpoint_truncate(&self) -> Result<(), StorageError> {
         self.wal_checkpoint_truncate_with_retry(
             WAL_CHECKPOINT_MAX_ATTEMPTS,
@@ -1699,6 +1750,11 @@ impl Storage {
                 .map_err(|e| StorageError::Sqlite(e.to_string()))?;
             false
         } else {
+            if pid.is_empty() || post_json.trim() == "{}" {
+                return Err(StorageError::Json(
+                    "拒绝写入空白广场收藏占位记录".to_string(),
+                ));
+            }
             tx.execute(
                 "INSERT INTO square_bookmarks (post_id, created_at_ms, post_json)
                  VALUES (?1, ?2, ?3)",
@@ -1719,6 +1775,17 @@ impl Storage {
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(added)
+    }
+
+    /// Idempotently removes a square bookmark without ever inserting a placeholder row on race.
+    pub fn remove_square_bookmark(&self, post_id: &str) -> Result<bool, StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let pid = post_id.trim();
+        let conn = self.lock_conn()?;
+        let deleted = conn
+            .execute("DELETE FROM square_bookmarks WHERE post_id = ?1", params![pid])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(deleted > 0)
     }
 
     pub fn is_square_bookmarked(&self, post_id: &str) -> Result<bool, StorageError> {
@@ -3726,5 +3793,87 @@ mod tests {
         store
             .save_trader_snapshot_json("tr-1", "{}")
             .expect("under-cap save_trader_snapshot_json");
+    }
+
+    #[test]
+    fn test_issue_531_bookmark_cleanup_remove_idempotent_and_reject_empty_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("bookmark_531.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("open");
+
+        store
+            .toggle_square_bookmark("post-1", r#"{"id":"post-1","body":"hello"}"#)
+            .expect("add bookmark");
+        assert!(store.remove_square_bookmark("post-1").expect("first delete"));
+        assert!(
+            !store.remove_square_bookmark("post-1").expect("idempotent second delete"),
+            "second concurrent delete must return false and not insert anything"
+        );
+        assert!(store.list_square_bookmark_jsons().expect("list").is_empty());
+
+        assert!(
+            store.toggle_square_bookmark("post-2", "{}").is_err(),
+            "toggle_square_bookmark must refuse inserting '{{}}' ghost placeholder"
+        );
+
+        // Simulate historical '{}' ghost row and empty post_id row, verify open cleans them up.
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute(
+                "INSERT INTO square_bookmarks (post_id, created_at_ms, post_json) VALUES ('ghost-1', 1000, '{}')",
+                [],
+            )
+            .expect("seed ghost");
+            conn.execute(
+                "INSERT INTO square_bookmarks (post_id, created_at_ms, post_json) VALUES ('', 1001, '{\"id\":\"\"}')",
+                [],
+            )
+            .expect("seed empty pid");
+        }
+        drop(store);
+
+        let reopened = Storage::open(&db_path, cipher).expect("reopen cleans ghost rows");
+        assert!(
+            reopened.list_square_bookmark_jsons().expect("list after reopen").is_empty(),
+            "reopening storage must clean legacy '{{}}' and empty-id square bookmarks"
+        );
+    }
+
+    #[test]
+    fn test_issue_531_save_watched_trader_snapshot_skips_unwatched() {
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("mem");
+        let saved_unwatched = store
+            .save_watched_trader_snapshot_json("gone-1", r#"{"portfolio_id":"gone-1"}"#)
+            .expect("save unwatched");
+        assert!(!saved_unwatched, "unwatched trader snapshot must not be persisted");
+        assert!(
+            store
+                .load_trader_snapshot_json("gone-1")
+                .expect("load")
+                .is_none()
+        );
+
+        store
+            .upsert_watched_trader(&WatchedTraderRecord {
+                portfolio_id: "active-1".into(),
+                nickname: "活跃".into(),
+                avatar_url: None,
+                tier: WatchTier::VipSubSecond,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("upsert");
+        assert!(store
+            .save_watched_trader_snapshot_json("active-1", r#"{"portfolio_id":"active-1"}"#)
+            .expect("save watched"));
+        assert!(
+            store
+                .load_trader_snapshot_json("active-1")
+                .expect("load watched")
+                .is_some()
+        );
     }
 }

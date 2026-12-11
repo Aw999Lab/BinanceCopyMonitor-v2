@@ -368,6 +368,7 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
+  const watchMutationSeqRef = useRef(0);
   const cachedSnapshotsRef = useRef(cachedSnapshots);
   cachedSnapshotsRef.current = cachedSnapshots;
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -910,6 +911,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               voicePhoneEnabled={voicePhoneEnabled}
               onOpenNotifySettings={onOpenNotifySettings}
               onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
+                const mutSeq = ++watchMutationSeqRef.current;
                 try {
                   const nextList = await bridge.upsertWatchedTrader({
                     portfolio_id: activeSnap.portfolio_id,
@@ -920,15 +922,20 @@ export const CopyTradingView = memo(function CopyTradingView({
                     phone_call_enabled: phoneEnabled,
                     added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
                   });
-                  onRefreshWatched(nextList);
+                  if (mutSeq === watchMutationSeqRef.current) {
+                    onRefreshWatched(nextList);
+                  }
                 } catch (err) {
                   throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
                 }
               }}
               onRemoveWatch={async () => {
+                const mutSeq = ++watchMutationSeqRef.current;
                 try {
                   const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-                  onRefreshWatched(nextList);
+                  if (mutSeq === watchMutationSeqRef.current) {
+                    onRefreshWatched(nextList);
+                  }
                 } catch (err) {
                   throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
                 }
@@ -957,9 +964,12 @@ export const CopyTradingView = memo(function CopyTradingView({
     pendingCardWatchRef.current.add(portfolioId);
     setPendingCardWatchPids((prev) => ({ ...prev, [portfolioId]: true }));
     setLobbyError(null);
+    const mutSeq = ++watchMutationSeqRef.current;
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
-      onRefreshWatched(nextList);
+      if (mutSeq === watchMutationSeqRef.current) {
+        onRefreshWatched(nextList);
+      }
       restoreUnwatchFocusPidRef.current = portfolioId;
       setConfirmUnwatchPid((prev) => (prev === portfolioId ? null : prev));
       setWatchFeedback((prev) => (prev?.card.portfolio_id === portfolioId ? null : prev));
@@ -1000,6 +1010,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       overrideTier === 'VipSubSecond'
         ? true
         : (existing?.phone_call_enabled ?? false);
+    const mutSeq = ++watchMutationSeqRef.current;
     try {
       const nextList = await bridge.upsertWatchedTrader({
         portfolio_id: card.portfolio_id,
@@ -1010,7 +1021,9 @@ export const CopyTradingView = memo(function CopyTradingView({
         phone_call_enabled: nextPhoneEnabled,
         added_at_ms: existing?.added_at_ms ?? Date.now(),
       });
-      onRefreshWatched(nextList);
+      if (mutSeq === watchMutationSeqRef.current) {
+        onRefreshWatched(nextList);
+      }
       setConfirmUnwatchPid(null);
       setWatchFeedback(
         tier === 'VipSubSecond'
@@ -1050,12 +1063,13 @@ export const CopyTradingView = memo(function CopyTradingView({
     pendingUpdateRef.current.add(pid);
     setUpdatingWatchedPids((prev) => ({ ...prev, [pid]: true }));
     setWatchedActionError(null);
+    const mutSeq = ++watchMutationSeqRef.current;
     try {
       const nextList = await bridge.upsertWatchedTrader({
         ...record,
         ...patch,
       });
-      if (!pendingRemoveRef.current.has(pid)) {
+      if (mutSeq === watchMutationSeqRef.current && !pendingRemoveRef.current.has(pid)) {
         onRefreshWatched(nextList);
       }
     } catch (err) {
@@ -1083,9 +1097,12 @@ export const CopyTradingView = memo(function CopyTradingView({
     setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
     setWatchedActionError(null);
     pendingQuickUnwatchIdxRef.current = removeIdx >= 0 ? removeIdx : 0;
+    const mutSeq = ++watchMutationSeqRef.current;
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
-      onRefreshWatched(nextList);
+      if (mutSeq === watchMutationSeqRef.current) {
+        onRefreshWatched(nextList);
+      }
       setConfirmWatchedTabUnwatchPid((prev) => (prev === portfolioId ? null : prev));
     } catch (err) {
       pendingQuickUnwatchIdxRef.current = null;
