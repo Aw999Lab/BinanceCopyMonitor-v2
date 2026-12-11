@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { createCoalescedBridge } from './requestCoalescer';
-import { normalizeSafeHttpUrl } from '../utils/url';
+import { normalizeAllowedExternalUrl, validateAllowedExternalUrl } from '../utils/url';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -1046,7 +1046,7 @@ const rawDefaultBridge: BcmBridge = {
       sell_tax_pct: sellTaxPct,
       unrealized_pnl_usdt: estExitValue - totalDebit,
       unrealized_pnl_pct: ((estExitValue - totalDebit) / totalDebit) * 100,
-      dex_url: cand.dex_url,
+      dex_url: normalizeAllowedExternalUrl(cand.dex_url) ?? '',
       opened_at_ms: Date.now(),
     };
     const nextPositions = [...base.portfolio.open_positions, pos];
@@ -1157,26 +1157,12 @@ const rawDefaultBridge: BcmBridge = {
   },
 
   async openExternalUrl(url: string) {
-    const safe = normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
-    if (!safe) {
-      throw new Error('仅允许打开受信任的 HTTPS 外部链接');
-    }
-    const host = new URL(safe).hostname.toLowerCase();
-    const allowedDomains = [
-      'dexscreener.com',
-      'rugcheck.xyz',
-      'gopluslabs.io',
-      'gmgn.ai',
-      'birdeye.so',
-      'binance.com',
-      'binance.info',
-      'github.com',
-    ];
-    if (!allowedDomains.some((d) => host === d || host.endsWith(`.${d}`))) {
-      throw new Error(`不允许打开未授权外链域名: ${host}`);
+    const validated = validateAllowedExternalUrl(url);
+    if (!validated.ok) {
+      throw new Error(validated.error);
     }
     if (isTauriRuntime()) {
-      await invoke<void>('open_external_url', { url: safe });
+      await invoke<void>('open_external_url', { url: validated.url });
     }
   },
 

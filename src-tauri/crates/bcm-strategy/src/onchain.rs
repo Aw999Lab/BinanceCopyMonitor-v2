@@ -453,6 +453,13 @@ impl MemeSniperPortfolio {
         scalars_ok && positions_ok && closed_ok
     }
 
+    /// Sanitizes persisted `dex_url` fields on loaded positions against `ALLOWED_EXTERNAL_DOMAINS`.
+    pub fn sanitize_persisted_urls(&mut self) {
+        for pos in &mut self.open_positions {
+            pos.dex_url = bcm_core::sanitize_allowed_external_url(&pos.dex_url);
+        }
+    }
+
     pub fn recompute_equity(&mut self) {
         let mut total_pos_val = 0.0;
         for p in &mut self.open_positions {
@@ -579,7 +586,7 @@ impl MemeSniperPortfolio {
             sell_tax_pct: sell_tax,
             unrealized_pnl_usdt: 0.0,
             unrealized_pnl_pct: 0.0,
-            dex_url: sanitize_https_url(&candidate.dex_url),
+            dex_url: bcm_core::sanitize_allowed_external_url(&candidate.dex_url),
             opened_at_ms: now_ms,
         };
         self.open_positions.push(pos.clone());
@@ -919,15 +926,6 @@ pub fn score_golden_dog(
         reasons.push("常规链上热榜标的".into());
     }
     (final_score, grade, reasons)
-}
-
-fn sanitize_https_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        String::new()
-    }
 }
 
 fn json_num_or_str(v: Option<&Value>) -> Option<f64> {
@@ -1395,7 +1393,9 @@ pub async fn scan_golden_dogs_with_report_and_proxy(
             .and_then(|v| v.as_i64())
             .unwrap_or(now_ms);
         let pair_age_hours = (now_ms.saturating_sub(created_ms).max(0) as f64) / 3_600_000.0;
-        let dex_url = sanitize_https_url(pair.get("url").and_then(|v| v.as_str()).unwrap_or(""));
+        let dex_url = bcm_core::sanitize_allowed_external_url(
+            pair.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+        );
 
         let clients_c = clients.clone();
         let rug_base = rugcheck_base.to_string();
@@ -3191,5 +3191,81 @@ mod tests {
         assert_eq!(mtm_res.rate_limited_retry_secs, Some(45));
         assert!(mtm_res.prices.is_empty());
         assert_eq!(mtm_res.missing_keys.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_onchain_dex_url_sanitization_enforces_external_allowlist_and_url_parse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mint_evil = "EvixSo1Mint11111111111111111111111111111111";
+        let mint_cred = "CredSo1Mint11111111111111111111111111111111";
+        let mint_ws = "WsSo1Mint1111111111111111111111111111111111";
+        let mint_gmgn = "GmgnSo1Mint11111111111111111111111111111111";
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/token-boosts/") {
+                    format!(
+                        r#"[{{"chainId":"solana","tokenAddress":"{mint_evil}"}},{{"chainId":"solana","tokenAddress":"{mint_cred}"}},{{"chainId":"solana","tokenAddress":"{mint_ws}"}},{{"chainId":"solana","tokenAddress":"{mint_gmgn}"}}]"#
+                    )
+                } else if first_line.contains("/token-profiles/") {
+                    "[]".to_string()
+                } else if first_line.contains("/tokens/v1/solana/") {
+                    format!(
+                        r#"[
+                            {{"chainId":"solana","pairAddress":"EvilPair","url":"https://evil.example.com/phish","baseToken":{{"address":"{mint_evil}","symbol":"EVIL","name":"Evil"}},"priceUsd":"0.05","liquidity":{{"usd":60000}},"fdv":300000,"volume":{{"h1":100000}},"txns":{{"m5":{{"buys":15,"sells":5}},"h1":{{"buys":60,"sells":25}}}}}},
+                            {{"chainId":"solana","pairAddress":"CredPair","url":"https://user:pass@dexscreener.com/solana/cred","baseToken":{{"address":"{mint_cred}","symbol":"CRED","name":"Cred"}},"priceUsd":"0.05","liquidity":{{"usd":60000}},"fdv":300000,"volume":{{"h1":100000}},"txns":{{"m5":{{"buys":15,"sells":5}},"h1":{{"buys":60,"sells":25}}}}}},
+                            {{"chainId":"solana","pairAddress":"WsPair","url":"https://dexscreener.com/\nsolana/ws","baseToken":{{"address":"{mint_ws}","symbol":"WSURL","name":"WsUrl"}},"priceUsd":"0.05","liquidity":{{"usd":60000}},"fdv":300000,"volume":{{"h1":100000}},"txns":{{"m5":{{"buys":15,"sells":5}},"h1":{{"buys":60,"sells":25}}}}}},
+                            {{"chainId":"solana","pairAddress":"GmgnPair","url":"https://gmgn.ai/sol/token/good","baseToken":{{"address":"{mint_gmgn}","symbol":"GMGN","name":"Gmgn"}},"priceUsd":"0.05","liquidity":{{"usd":60000}},"fdv":300000,"volume":{{"h1":100000}},"txns":{{"m5":{{"buys":15,"sells":5}},"h1":{{"buys":60,"sells":25}}}}}}
+                        ]"#
+                    )
+                } else {
+                    r#"{"score":10,"score_normalised":1,"risks":[]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = MemeSniperConfig::default();
+        let cands = scan_golden_dogs_with_base_urls(
+            OnchainChain::Solana,
+            &cfg,
+            1_700_010_000_000,
+            &base,
+            &base,
+            &base,
+        )
+        .await
+        .expect("scan ok");
+
+        let find_url = |addr: &str| {
+            cands
+                .iter()
+                .find(|c| c.token_address == addr)
+                .map(|c| c.dex_url.clone())
+                .expect("candidate present")
+        };
+        assert_eq!(find_url(mint_evil), "");
+        assert_eq!(find_url(mint_cred), "");
+        assert_eq!(find_url(mint_ws), "");
+        assert_eq!(find_url(mint_gmgn), "https://gmgn.ai/sol/token/good");
+
+        let mut port = MemeSniperPortfolio::new(500.0);
+        let mut forged = sample_sandbox_candidates(1_000_000)[0].clone();
+        forged.dex_url = "https://evil.example.com/phish".into();
+        let pos = port.snipe_buy(&forged, &cfg, 1_000_000).expect("snipe");
+        assert_eq!(pos.dex_url, "");
     }
 }

@@ -436,4 +436,40 @@ describe('MemeRadarTab', () => {
     await user.click(emptyScanBtn);
     expect(bridge.scanGoldenDogsNow).toHaveBeenCalledTimes(1);
   }, 15000);
+
+  it('hides DexScreener button for untrusted or credentialed dex_url domains aligned with openExternalUrl (#495)', async () => {
+    const base = makeMemeState();
+    const evilCand = {
+      ...base.candidates[0],
+      token_address: 'EvilToken1111111111111111111111111111111111',
+      pair_address: 'EvilPair111',
+      symbol: 'EVILURL',
+      dex_url: 'https://evil.example.com/phish',
+    };
+    const credCand = {
+      ...base.candidates[0],
+      token_address: 'CredToken1111111111111111111111111111111111',
+      pair_address: 'CredPair111',
+      symbol: 'CREDURL',
+      dex_url: 'https://user:pass@dexscreener.com/solana/cred',
+    };
+    const gmgnCand = {
+      ...base.candidates[0],
+      token_address: 'GmgnToken1111111111111111111111111111111111',
+      pair_address: 'GmgnPair111',
+      symbol: 'GMGNOK',
+      dex_url: 'https://gmgn.ai/sol/token/GmgnToken111',
+    };
+    const state = makeMemeState({
+      candidates: [base.candidates[0], evilCand, credCand, gmgnCand],
+    });
+    const bridge = makeFakeBridge(state);
+    render(<MemeRadarTab bridge={bridge} />);
+
+    await screen.findByText('GOLDDOG');
+    expect(screen.getByRole('button', { name: '在 DexScreener 查看 GOLDDOG' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '在 DexScreener 查看 GMGNOK' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '在 DexScreener 查看 EVILURL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '在 DexScreener 查看 CREDURL' })).toBeNull();
+  }, 15000);
 });
