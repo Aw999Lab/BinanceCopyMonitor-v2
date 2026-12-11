@@ -47,6 +47,9 @@ fn shared_time_state(base_url: &str) -> Arc<SharedTestnetTimeState> {
         }
     }
     let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= 64 && !guard.contains_key(base_url) {
+        guard.clear();
+    }
     guard
         .entry(base_url.to_string())
         .or_insert_with(|| Arc::new(SharedTestnetTimeState::default()))
@@ -62,7 +65,7 @@ fn shared_position_mode(base_url: &str, api_key: &str) -> Arc<AtomicU8> {
         }
     }
     let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
-    if guard.len() > 64 {
+    if guard.len() >= 64 && !guard.contains_key(&key) {
         guard.clear();
     }
     guard
@@ -4049,5 +4052,22 @@ mod tests {
             .filter(|r| r.contains("POST /fapi/v1/order") && r.contains("type=MARKET"))
             .collect();
         assert_eq!(market_posts.len(), 2, "130 BTC reduce must split into 2 MARKET slices (120 + 10): {market_posts:?}");
+    }
+
+    #[test]
+    fn test_shared_testnet_time_map_bounded_at_64() {
+        for idx in 0..80 {
+            let _ = shared_time_state(&format!("https://testnet-{idx}.example.com"));
+        }
+        let map = SHARED_TESTNET_TIME_MAP
+            .get()
+            .expect("SHARED_TESTNET_TIME_MAP initialized")
+            .read()
+            .expect("read lock");
+        assert!(
+            map.len() <= 64,
+            "SHARED_TESTNET_TIME_MAP must stay bounded at <= 64 entries, got {}",
+            map.len()
+        );
     }
 }

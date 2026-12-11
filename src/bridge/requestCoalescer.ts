@@ -27,9 +27,10 @@ export function invalidateCoalescedBridge(bridge: BcmBridge): void {
 }
 
 /**
- * Wraps a BcmBridge with in-flight request coalescing for idempotent read RPCs
- * (`getDerivativesOverview`, `queryCopyLobby`, `querySquareFeed`), preserving
- * dynamic property overrides on the underlying bridge (e.g. in tests).
+ * Wraps a BcmBridge with in-flight request coalescing for idempotent read/subscribe RPCs
+ * (`getSecretStatus`, `getDerivativesOverview`, `queryCopyLobby`, `querySquareFeed`,
+ * `getFuturesMarketSnapshot`, `subscribeFuturesMarket`, `getFuturesWsStatus`, `getAnomalyWsStatus`),
+ * preserving dynamic property overrides on the underlying bridge (e.g. in tests).
  */
 export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
   if (coalescerInvalidators.has(bridge)) {
@@ -38,7 +39,20 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
   const inflightDerivatives = new Map<string, ReturnType<BcmBridge['getDerivativesOverview']>>();
   const inflightLobby = new Map<string, ReturnType<BcmBridge['queryCopyLobby']>>();
   const inflightSquare = new Map<string, ReturnType<BcmBridge['querySquareFeed']>>();
+  const inflightMarketSnapshots = new Map<
+    string,
+    ReturnType<BcmBridge['getFuturesMarketSnapshot']>
+  >();
+  const inflightFuturesSubscribe = new Map<
+    string,
+    ReturnType<BcmBridge['subscribeFuturesMarket']>
+  >();
+  let lastFuturesSubscribeKey: string | null = null;
   let inflightSecretStatus: ReturnType<BcmBridge['getSecretStatus']> | null = null;
+  let inflightFuturesWsStatus: ReturnType<NonNullable<BcmBridge['getFuturesWsStatus']>> | null =
+    null;
+  let inflightAnomalyWsStatus: ReturnType<NonNullable<BcmBridge['getAnomalyWsStatus']>> | null =
+    null;
   let networkEpoch = 0;
 
   const invalidateAll = () => {
@@ -46,17 +60,82 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     inflightDerivatives.clear();
     inflightLobby.clear();
     inflightSquare.clear();
+    inflightMarketSnapshots.clear();
+    inflightFuturesSubscribe.clear();
+    lastFuturesSubscribeKey = null;
     inflightSecretStatus = null;
+    inflightFuturesWsStatus = null;
+    inflightAnomalyWsStatus = null;
   };
 
   const getSecretStatus: BcmBridge['getSecretStatus'] = () => {
     if (inflightSecretStatus) return inflightSecretStatus;
+    const callEpoch = networkEpoch;
     const pending = Promise.resolve(bridge.getSecretStatus()).finally(() => {
-      if (inflightSecretStatus === pending) {
+      if (callEpoch === networkEpoch && inflightSecretStatus === pending) {
         inflightSecretStatus = null;
       }
     });
     inflightSecretStatus = pending;
+    return pending;
+  };
+
+  const getFuturesWsStatus: NonNullable<BcmBridge['getFuturesWsStatus']> = () => {
+    if (inflightFuturesWsStatus) return inflightFuturesWsStatus;
+    const callEpoch = networkEpoch;
+    const pending = Promise.resolve(bridge.getFuturesWsStatus!()).finally(() => {
+      if (callEpoch === networkEpoch && inflightFuturesWsStatus === pending) {
+        inflightFuturesWsStatus = null;
+      }
+    });
+    inflightFuturesWsStatus = pending;
+    return pending;
+  };
+
+  const getAnomalyWsStatus: NonNullable<BcmBridge['getAnomalyWsStatus']> = () => {
+    if (inflightAnomalyWsStatus) return inflightAnomalyWsStatus;
+    const callEpoch = networkEpoch;
+    const pending = Promise.resolve(bridge.getAnomalyWsStatus!()).finally(() => {
+      if (callEpoch === networkEpoch && inflightAnomalyWsStatus === pending) {
+        inflightAnomalyWsStatus = null;
+      }
+    });
+    inflightAnomalyWsStatus = pending;
+    return pending;
+  };
+
+  const getFuturesMarketSnapshot: BcmBridge['getFuturesMarketSnapshot'] = (symbol, interval) => {
+    const callEpoch = networkEpoch;
+    const key = `${symbol.trim().toUpperCase()}:${interval.trim()}`;
+    const existing = inflightMarketSnapshots.get(key);
+    if (existing) return existing;
+    const pending = Promise.resolve(bridge.getFuturesMarketSnapshot(symbol, interval)).finally(
+      () => {
+        if (callEpoch === networkEpoch && inflightMarketSnapshots.get(key) === pending) {
+          inflightMarketSnapshots.delete(key);
+        }
+      },
+    );
+    inflightMarketSnapshots.set(key, pending);
+    return pending;
+  };
+
+  const subscribeFuturesMarket: BcmBridge['subscribeFuturesMarket'] = (symbol, interval) => {
+    const callEpoch = networkEpoch;
+    const key = `${symbol.trim().toUpperCase()}:${interval.trim()}`;
+    if (lastFuturesSubscribeKey !== key) {
+      // A newer target invalidates earlier in-flight coalescing so BTC -> ETH -> BTC never skips the final re-subscribe.
+      inflightFuturesSubscribe.clear();
+      lastFuturesSubscribeKey = key;
+    }
+    const existing = inflightFuturesSubscribe.get(key);
+    if (existing) return existing;
+    const pending = Promise.resolve(bridge.subscribeFuturesMarket(symbol, interval)).finally(() => {
+      if (callEpoch === networkEpoch && inflightFuturesSubscribe.get(key) === pending) {
+        inflightFuturesSubscribe.delete(key);
+      }
+    });
+    inflightFuturesSubscribe.set(key, pending);
     return pending;
   };
 
@@ -159,6 +238,14 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
       if (prop === 'queryCopyLobby') return queryCopyLobby;
       if (prop === 'querySquareFeed') return querySquareFeed;
       if (prop === 'getSecretStatus') return getSecretStatus;
+      if (prop === 'getFuturesMarketSnapshot') return getFuturesMarketSnapshot;
+      if (prop === 'subscribeFuturesMarket') return subscribeFuturesMarket;
+      if (prop === 'getFuturesWsStatus') {
+        return typeof target.getFuturesWsStatus === 'function' ? getFuturesWsStatus : undefined;
+      }
+      if (prop === 'getAnomalyWsStatus') {
+        return typeof target.getAnomalyWsStatus === 'function' ? getAnomalyWsStatus : undefined;
+      }
       if (prop === 'saveSettings') return saveSettings;
       if (prop === 'saveSecret') return saveSecret;
       if (prop === 'saveSecretsBatch') return saveSecretsBatch;

@@ -23,6 +23,7 @@ import {
   tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
+import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import {
   formatLocaleNumber,
   formatSignedPct,
@@ -65,8 +66,24 @@ export interface SquareViewContext {
 
 const SQUARE_FEED_CACHE_TTL_MS = 30_000;
 const MAX_SQUARE_FEED_POSTS = 160;
+const MAX_SQUARE_TAB_SNAPSHOTS = 8;
 const MAX_SQUARE_COMMENTS = 200;
 const MAX_FAILED_IMG_URLS = 200;
+
+function recordFailedImgUrl(prev: Record<string, boolean>, url: string): Record<string, boolean> {
+  if (prev[url]) return prev;
+  const keys = Object.keys(prev);
+  if (keys.length < MAX_FAILED_IMG_URLS) {
+    return { ...prev, [url]: true };
+  }
+  const next: Record<string, boolean> = {};
+  const keepStart = keys.length - (MAX_FAILED_IMG_URLS - 1);
+  for (let i = keepStart; i < keys.length; i += 1) {
+    next[keys[i]] = true;
+  }
+  next[url] = true;
+  return next;
+}
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
 const SQUARE_AUTHOR_INPUT_MAX_LEN = 64;
 const SQUARE_AUTHOR_URL_INPUT_MAX_LEN = 256;
@@ -795,12 +812,17 @@ export const SquareView = memo(function SquareView({
         (prevKey.startsWith('discover:') || prevKey.startsWith('news:')) &&
         feedPostsRef.current.length > 0
       ) {
-        tabFeedSnapshotRef.current.set(prevKey, {
-          posts: feedPostsRef.current,
-          pageIndex: pageIndexRef.current,
-          hasMoreFeed: hasMoreFeedRef.current,
-          feedFetchedAtMs: feedFetchedAtMsRef.current,
-        });
+        setLruMapEntry(
+          tabFeedSnapshotRef.current,
+          prevKey,
+          {
+            posts: feedPostsRef.current,
+            pageIndex: pageIndexRef.current,
+            hasMoreFeed: hasMoreFeedRef.current,
+            feedFetchedAtMs: feedFetchedAtMsRef.current,
+          },
+          MAX_SQUARE_TAB_SNAPSHOTS,
+        );
       }
       restoredSkipKeyRef.current = null;
       feedFetchedAtMsRef.current = 0;
@@ -810,7 +832,7 @@ export const SquareView = memo(function SquareView({
 
     if (leftTab === 'discover' || leftTab === 'news') {
       if (tabOrCoinChanged) {
-        const saved = tabFeedSnapshotRef.current.get(nextKey);
+        const saved = getLruMapEntry(tabFeedSnapshotRef.current, nextKey);
         if (saved && saved.pageIndex > 1 && saved.posts.length > 0) {
           feedSeqRef.current += 1;
           feedFetchedAtMsRef.current = saved.feedFetchedAtMs;
@@ -1453,22 +1475,7 @@ export const SquareView = memo(function SquareView({
               alt={`配图 ${idx + 1}`}
               className="sq-img-thumb"
               referrerPolicy="no-referrer"
-              onError={() =>
-                setFailedImgUrls((prev) => {
-                  if (prev[imgUrl]) return prev;
-                  const keys = Object.keys(prev);
-                  if (keys.length < MAX_FAILED_IMG_URLS) {
-                    return { ...prev, [imgUrl]: true };
-                  }
-                  const next: Record<string, boolean> = {};
-                  const keepStart = keys.length - (MAX_FAILED_IMG_URLS - 1);
-                  for (let i = keepStart; i < keys.length; i += 1) {
-                    next[keys[i]] = true;
-                  }
-                  next[imgUrl] = true;
-                  return next;
-                })
-              }
+              onError={() => setFailedImgUrls((prev) => recordFailedImgUrl(prev, imgUrl))}
             />
           </button>
         ))}
@@ -2767,9 +2774,7 @@ export const SquareView = memo(function SquareView({
                 src={activeLightboxSrc}
                 alt={`大图 ${safeLightboxIdx + 1}`}
                 referrerPolicy="no-referrer"
-                onError={() =>
-                  setFailedImgUrls((prev) => ({ ...prev, [activeLightboxSrc]: true }))
-                }
+                onError={() => setFailedImgUrls((prev) => recordFailedImgUrl(prev, activeLightboxSrc))}
                 style={{
                   maxWidth: 'min(88vw, 100%)',
                   maxHeight:

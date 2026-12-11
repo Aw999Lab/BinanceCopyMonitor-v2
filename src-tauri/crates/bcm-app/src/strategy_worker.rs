@@ -630,6 +630,9 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         cfg.symbols.clone()
     };
     let monitor_plan = build_monitor_plan(&effective_symbols, &open_syms, &untracked_tn_syms);
+    state
+        .prune_testnet_failed_bar_guard(&effective_symbols, &open_syms)
+        .await;
     let mut open_plan = Vec::new();
     let mut entry_plan = Vec::new();
     for item in monitor_plan {
@@ -1974,8 +1977,19 @@ async fn mark_failed_testnet_bar_action(
     if bar_open_time_ms <= 0 {
         return;
     }
+    const MAX_TESTNET_FAILED_BAR_ENTRIES: usize = 256;
+    let key = failed_bar_key(sym, action);
     let mut guard = state.testnet_failed_bar_guard.write().await;
-    guard.insert(failed_bar_key(sym, action), bar_open_time_ms);
+    if guard.len() >= MAX_TESTNET_FAILED_BAR_ENTRIES && !guard.contains_key(&key) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(key, bar_open_time_ms);
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -6162,6 +6176,21 @@ mod tests {
             http500_warns.len(),
             1,
             "distinct HTTP 500 fallback reason must log immediately, got: {http500_warns:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_550_mark_failed_testnet_bar_action_bounded() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        for idx in 0..300 {
+            mark_failed_testnet_bar_action(&state, &format!("SYM{idx}USDT"), "entry", 900_000 + idx)
+                .await;
+        }
+        let guard = state.testnet_failed_bar_guard.read().await;
+        assert!(
+            guard.len() <= 256,
+            "testnet_failed_bar_guard must stay bounded at <= 256 entries, got {}",
+            guard.len()
         );
     }
 }

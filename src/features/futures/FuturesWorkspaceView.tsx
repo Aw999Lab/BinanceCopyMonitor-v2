@@ -377,6 +377,7 @@ export interface FuturesViewPrefs {
 
 const MARKET_CACHE_TTL_MS = 5_000;
 const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
+const MAX_PENDING_INITIAL_WS_BAR_KEYS = 12;
 const DERIVATIVES_CACHE_TTL_MS = 15_000;
 const DERIVATIVES_REFRESH_INTERVAL_MS = 15_000;
 const DERIVATIVES_MIN_POLL_GAP_MS = 14_000;
@@ -3479,6 +3480,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       onCacheMarket?.(cacheKey, { snap: cleanSnap, updatedAtMs: now });
     } catch (err) {
       if (reqEpoch !== cacheEpochRef.current || seq !== marketReqSeq.current) return;
+      pendingInitialWsBarsRef.current.delete(cacheKey);
       const msg = formatUserErrorZh(err, { proxyMode: settings.proxy_mode, symbol: symNorm });
       if (!hasExistingMarket) {
         setChartErrorState({
@@ -3671,6 +3673,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     lastHandledProxyCacheEpochRef.current = activeCacheEpoch;
     marketByKeyRef.current.clear();
     fetchedAtMsByKeyRef.current.clear();
+    pendingInitialWsBarsRef.current.clear();
     comparisonCacheRef.current = null;
     latestMarketRef.current = {
       snap: null,
@@ -3795,6 +3798,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       marketReqSeq.current += 1;
       derivReqSeq.current += 1;
       compareReqSeq.current += 1;
+      pendingInitialWsBarsRef.current.clear();
       if (compareDebounceTimerRef.current !== null) {
         window.clearTimeout(compareDebounceTimerRef.current);
         compareDebounceTimerRef.current = null;
@@ -3909,7 +3913,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             if (!curSnap || curSnap.symbol !== activeSymbolNorm) {
               const existingBuf = pendingInitialWsBarsRef.current.get(cacheKey) ?? [];
               const nextBuf = [...existingBuf.filter((b) => b.open_time_ms !== safeBar.open_time_ms), safeBar].slice(-10);
-              pendingInitialWsBarsRef.current.set(cacheKey, nextBuf);
+              setLruMapEntry(
+                pendingInitialWsBarsRef.current,
+                cacheKey,
+                nextBuf,
+                MAX_PENDING_INITIAL_WS_BAR_KEYS,
+              );
               return prev;
             }
             return { symbol: activeSymbolNorm, interval, closedBars: [], tailBar: safeBar };

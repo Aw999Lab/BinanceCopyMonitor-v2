@@ -586,9 +586,11 @@ describe('Issue #569 error recovery actions, multi-error visibility & startup hy
     render(<App bridge={bridge} />);
 
     const startupBanner = await screen.findByTestId('startup-recovery-banner');
-    expect(startupBanner).toHaveTextContent('异动阈值配置');
-    expect(startupBanner).toHaveTextContent('广场关注博主');
-    expect(startupBanner).toHaveTextContent('广场帖子收藏');
+    await waitFor(() => {
+      expect(startupBanner).toHaveTextContent('异动阈值配置');
+      expect(startupBanner).toHaveTextContent('广场关注博主');
+      expect(startupBanner).toHaveTextContent('广场帖子收藏');
+    });
 
     // Navigate to 数据与异动 -> 电话预警与异动阈值 and click 一键开启桌面弹窗 -> failure must surface UI alert
     await user.click(screen.getByRole('button', { name: '数据与异动' }));

@@ -707,6 +707,94 @@ fn insert_latest_trader_snapshot_bounded(
     map.insert(pid, snap);
 }
 
+const MAX_STARTUP_WARNINGS: usize = 32;
+pub(crate) const MARKET_CACHE_STALE_EVICT_SECS: u64 = 24 * 60 * 60;
+const MARKET_PRICE_PRUNE_INTERVAL_MS: i64 = 300_000;
+const MAX_MARKET_PRICE_CACHE_ENTRIES: usize = 2048;
+
+pub(crate) fn push_bounded_startup_warning(warnings: &mut Vec<String>, msg: impl Into<String>) {
+    let raw = msg.into();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !warnings.iter().any(|existing| existing == trimmed) {
+        warnings.push(trimmed.to_string());
+    }
+    if warnings.len() > MAX_STARTUP_WARNINGS {
+        let excess = warnings.len() - MAX_STARTUP_WARNINGS;
+        warnings.drain(..excess);
+    }
+}
+
+fn should_run_periodic_prune(last_prune_ms: &AtomicI64, now_ms: i64, interval_ms: i64) -> bool {
+    let prev = last_prune_ms.load(Ordering::Relaxed);
+    now_ms.saturating_sub(prev) >= interval_ms
+        && last_prune_ms
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+fn prune_ticks_maps(
+    ticks: &mut HashMap<String, TickerTick>,
+    recv: &mut HashMap<String, Instant>,
+    now_ms: i64,
+    max_age: Duration,
+    max_entries: usize,
+) {
+    let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+    ticks.retain(|sym, tick| {
+        if let Some(inst) = recv.get(sym) {
+            inst.elapsed() <= max_age
+        } else {
+            tick.event_time_ms > 0 && now_ms.saturating_sub(tick.event_time_ms) <= max_age_ms
+        }
+    });
+    recv.retain(|sym, _| ticks.contains_key(sym));
+    if ticks.len() > max_entries {
+        let mut by_age: Vec<(String, i64)> = ticks
+            .iter()
+            .map(|(sym, tick)| (sym.clone(), tick.event_time_ms))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let excess = ticks.len() - max_entries;
+        for (sym, _) in by_age.into_iter().take(excess) {
+            ticks.remove(&sym);
+            recv.remove(&sym);
+        }
+    }
+}
+
+fn prune_mark_prices_maps(
+    marks: &mut HashMap<String, (f64, i64)>,
+    recv: &mut HashMap<String, Instant>,
+    now_ms: i64,
+    max_age: Duration,
+    max_entries: usize,
+) {
+    let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+    marks.retain(|sym, &mut (_, updated_ms)| {
+        if let Some(inst) = recv.get(sym) {
+            inst.elapsed() <= max_age
+        } else {
+            updated_ms > 0 && now_ms.saturating_sub(updated_ms) <= max_age_ms
+        }
+    });
+    recv.retain(|sym, _| marks.contains_key(sym));
+    if marks.len() > max_entries {
+        let mut by_age: Vec<(String, i64)> = marks
+            .iter()
+            .map(|(sym, &(_, ts))| (sym.clone(), ts))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let excess = marks.len() - max_entries;
+        for (sym, _) in by_age.into_iter().take(excess) {
+            marks.remove(&sym);
+            recv.remove(&sym);
+        }
+    }
+}
+
 pub struct AppCoreState {
     pub(crate) storage_slot: StdRwLock<Arc<Storage>>,
     pub egress_cooldowns: Arc<EgressCooldownRegistry>,
@@ -717,6 +805,8 @@ pub struct AppCoreState {
     pub latest_tick_received_at: Arc<RwLock<HashMap<String, Instant>>>,
     pub latest_mark_prices: Arc<RwLock<HashMap<String, (f64, i64)>>>,
     pub latest_mark_price_received_at: Arc<RwLock<HashMap<String, Instant>>>,
+    pub(crate) last_tick_prune_ms: AtomicI64,
+    pub(crate) last_mark_price_prune_ms: Arc<AtomicI64>,
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
     pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
@@ -967,15 +1057,8 @@ impl AppCoreState {
     }
 
     pub fn record_startup_warning(&self, warning: impl Into<String>) {
-        let msg = warning.into();
-        let trimmed = msg.trim();
-        if trimmed.is_empty() {
-            return;
-        }
         if let Ok(mut guard) = self.startup_warnings.write() {
-            if !guard.iter().any(|existing| existing == trimmed) {
-                guard.push(trimmed.to_string());
-            }
+            push_bounded_startup_warning(&mut guard, warning);
         }
     }
 
@@ -998,7 +1081,7 @@ impl AppCoreState {
         );
         if let Ok(mut guard) = self.startup_warnings.write() {
             guard.retain(|existing| !existing.starts_with(&prefix));
-            guard.push(warning.clone());
+            push_bounded_startup_warning(&mut guard, warning.clone());
         }
         if let Some(handle) = app {
             let _ = handle.emit("worker-panic-recovered", warning);
@@ -1040,9 +1123,7 @@ impl AppCoreState {
             let warn_msg = format!(
                 "本地数据库启动失败（{summary}），已切换至只读保护态；为防配置与密钥退出后丢失，当前写入操作已被拦截"
             );
-            if !w.contains(&warn_msg) {
-                w.push(warn_msg);
-            }
+            push_bounded_startup_warning(&mut w, warn_msg);
         }
     }
 
@@ -1514,26 +1595,29 @@ impl AppCoreState {
         let mut warnings = Vec::new();
         let newer_ver = storage.newer_schema_version();
         if let Some(v) = newer_ver {
-            warnings.push(format!(
-                "检测到本地数据库架构版本 (v{v}) 高于当前客户端版本，已进入安全只读保护态以防降级覆写新版数据结构；请升级客户端至最新版本"
-            ));
+            push_bounded_startup_warning(
+                &mut warnings,
+                format!(
+                    "检测到本地数据库架构版本 (v{v}) 高于当前客户端版本，已进入安全只读保护态以防降级覆写新版数据结构；请升级客户端至最新版本"
+                ),
+            );
         }
         if storage.recovered_from_corrupt_db() {
-            warnings.push(
-                "检测到原本地数据库文件损坏，系统已自动将原库隔离备份为 bcm_v2.sqlite3.corrupt.* 并重建空白数据库；如需恢复原监控列表、策略或密钥记录，可前往应用数据目录查看 .corrupt.* 备份文件"
-                    .to_string(),
+            push_bounded_startup_warning(
+                &mut warnings,
+                "检测到原本地数据库文件损坏，系统已自动将原库隔离备份为 bcm_v2.sqlite3.corrupt.* 并重建空白数据库；如需恢复原监控列表、策略或密钥记录，可前往应用数据目录查看 .corrupt.* 备份文件",
             );
         }
         let has_secrets = storage.has_any_secrets().unwrap_or(false);
         if has_secrets && key_status.quarantined_corrupt_key {
-            warnings.push(
-                "检测到主密钥文件 (bcm_v2.master.key) 已损坏并被隔离重建，导致旧加密凭据无法解密；原密文已保留，请在设置中重新保存或从备份恢复 bcm_v2.master.key 后重启"
-                    .to_string(),
+            push_bounded_startup_warning(
+                &mut warnings,
+                "检测到主密钥文件 (bcm_v2.master.key) 已损坏并被隔离重建，导致旧加密凭据无法解密；原密文已保留，请在设置中重新保存或从备份恢复 bcm_v2.master.key 后重启",
             );
         } else if has_secrets && key_status.created_new_key {
-            warnings.push(
-                "检测到本地数据库已有加密密钥记录，但缺少对应的主密钥文件（已新建 bcm_v2.master.key），常见于跨设备仅迁移数据库文件；原密文已保留，请从旧设备拷贝 bcm_v2.master.key 至应用数据目录并重启，或在设置中重新保存密钥"
-                    .to_string(),
+            push_bounded_startup_warning(
+                &mut warnings,
+                "检测到本地数据库已有加密密钥记录，但缺少对应的主密钥文件（已新建 bcm_v2.master.key），常见于跨设备仅迁移数据库文件；原密文已保留，请从旧设备拷贝 bcm_v2.master.key 至应用数据目录并重启，或在设置中重新保存密钥",
             );
         }
         (newer_ver.is_some(), warnings)
@@ -1559,7 +1643,9 @@ impl AppCoreState {
             .unwrap_or(0);
 
         let core = Self::hydrate_core_tables(&storage);
-        startup_warnings.extend(core.warnings.into_iter().map(|w| sanitize_error_for_ui(&w)));
+        for w in core.warnings {
+            push_bounded_startup_warning(&mut startup_warnings, sanitize_error_for_ui(&w));
+        }
         let settings = core.settings;
         let settings_persistence_locked = core.settings_persistence_locked || newer_schema_locked;
         let custom_proxy_secret_locked = core.custom_proxy_secret_locked;
@@ -1576,7 +1662,7 @@ impl AppCoreState {
         if let Some(msg) = pool_warn {
             if !custom_proxy_secret_locked {
                 eprintln!("[bcm-app] {msg}");
-                startup_warnings.push(msg);
+                push_bounded_startup_warning(&mut startup_warnings, msg);
             }
         }
         let (ticker_tx, _) = broadcast::channel(256);
@@ -1588,7 +1674,7 @@ impl AppCoreState {
             Self::hydrate_strategy_state(&storage, now_ms);
         if let Some(msg) = strat_warn {
             let safe_msg = sanitize_error_for_ui(&msg);
-            startup_warnings.push(safe_msg.clone());
+            push_bounded_startup_warning(&mut startup_warnings, safe_msg.clone());
             initial_strategy_logs.push_front(StrategyLogEntry {
                 timestamp_ms: now_ms,
                 level: "ERROR".to_string(),
@@ -1602,7 +1688,7 @@ impl AppCoreState {
             Self::hydrate_meme_state(&storage);
         if let Some(msg) = meme_warn {
             let safe_msg = sanitize_error_for_ui(&msg);
-            startup_warnings.push(safe_msg.clone());
+            push_bounded_startup_warning(&mut startup_warnings, safe_msg.clone());
             initial_meme_error = Some(safe_msg);
         }
         let meme_persistence_locked = meme_locked || newer_schema_locked;
@@ -1620,6 +1706,8 @@ impl AppCoreState {
             latest_tick_received_at: Arc::new(RwLock::new(HashMap::new())),
             latest_mark_prices: Arc::new(RwLock::new(HashMap::new())),
             latest_mark_price_received_at: Arc::new(RwLock::new(HashMap::new())),
+            last_tick_prune_ms: AtomicI64::new(0),
+            last_mark_price_prune_ms: Arc::new(AtomicI64::new(0)),
             ticker_tx,
             anomaly_ws_tx,
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
@@ -1921,22 +2009,13 @@ impl AppCoreState {
                 !msg.contains("只读保护态") && !Self::is_custom_proxy_startup_warning(msg)
             });
             for msg in reopen_warnings {
-                let safe_msg = sanitize_error_for_ui(&msg);
-                if !w.contains(&safe_msg) {
-                    w.push(safe_msg);
-                }
+                push_bounded_startup_warning(&mut w, sanitize_error_for_ui(&msg));
             }
             if let Some(msg) = strat_warn {
-                let safe_msg = sanitize_error_for_ui(&msg);
-                if !w.contains(&safe_msg) {
-                    w.push(safe_msg);
-                }
+                push_bounded_startup_warning(&mut w, sanitize_error_for_ui(&msg));
             }
             if let Some(msg) = meme_warn {
-                let safe_msg = sanitize_error_for_ui(&msg);
-                if !w.contains(&safe_msg) {
-                    w.push(safe_msg);
-                }
+                push_bounded_startup_warning(&mut w, sanitize_error_for_ui(&msg));
             }
         }
         if let Some((new_pool, new_bapi, (cg_sig, cg_client))) = rebuilt_pools {
@@ -3043,6 +3122,7 @@ impl AppCoreState {
         let ticker_tx = self.ticker_tx.clone();
         let mark_prices_store = self.latest_mark_prices.clone();
         let mark_price_recv_store = self.latest_mark_price_received_at.clone();
+        let mark_price_prune_ms = self.last_mark_price_prune_ms.clone();
         let global_status_tx = self.futures_ws_status_tx.clone();
         let sub_symbol = symbol.clone();
         let sub_interval = interval.clone();
@@ -3285,14 +3365,25 @@ impl AppCoreState {
                                         .unwrap_or(mp.event_time_ms);
                                     let sym_up = mp.symbol.trim().to_ascii_uppercase();
                                     if !sym_up.is_empty() {
-                                        mark_prices_store
-                                            .write()
-                                            .await
-                                            .insert(sym_up.clone(), (mp.mark_price, now_ms));
-                                        mark_price_recv_store
-                                            .write()
-                                            .await
-                                            .insert(sym_up, Instant::now());
+                                        let mut marks = mark_prices_store.write().await;
+                                        let mut recv = mark_price_recv_store.write().await;
+                                        marks.insert(sym_up.clone(), (mp.mark_price, now_ms));
+                                        recv.insert(sym_up, Instant::now());
+                                        if marks.len() > MAX_MARKET_PRICE_CACHE_ENTRIES
+                                            || should_run_periodic_prune(
+                                                &mark_price_prune_ms,
+                                                now_ms,
+                                                MARKET_PRICE_PRUNE_INTERVAL_MS,
+                                            )
+                                        {
+                                            prune_mark_prices_maps(
+                                                &mut marks,
+                                                &mut recv,
+                                                now_ms,
+                                                Duration::from_secs(MARKET_CACHE_STALE_EVICT_SECS),
+                                                MAX_MARKET_PRICE_CACHE_ENTRIES,
+                                            );
+                                        }
                                     }
                                 }
                                 if mp.symbol.eq_ignore_ascii_case(&sub_symbol) {
@@ -5222,11 +5313,63 @@ pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<
 }
 
 impl AppCoreState {
+    pub async fn prune_stale_market_prices(&self, max_age: Duration) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        {
+            let mut map = self.latest_ticks.write().await;
+            let mut recv = self.latest_tick_received_at.write().await;
+            prune_ticks_maps(
+                &mut map,
+                &mut recv,
+                now_ms,
+                max_age,
+                MAX_MARKET_PRICE_CACHE_ENTRIES,
+            );
+        }
+        {
+            let mut marks = self.latest_mark_prices.write().await;
+            let mut recv = self.latest_mark_price_received_at.write().await;
+            prune_mark_prices_maps(
+                &mut marks,
+                &mut recv,
+                now_ms,
+                max_age,
+                MAX_MARKET_PRICE_CACHE_ENTRIES,
+            );
+        }
+    }
+
+    pub(crate) async fn prune_testnet_failed_bar_guard(
+        &self,
+        active_symbols: &[String],
+        open_position_symbols: &[String],
+    ) {
+        let allowed: HashSet<String> = active_symbols
+            .iter()
+            .chain(open_position_symbols.iter())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut guard = self.testnet_failed_bar_guard.write().await;
+        guard.retain(|key, _| {
+            key.split(':')
+                .next()
+                .is_some_and(|sym| allowed.contains(sym))
+        });
+    }
+
     pub async fn record_ticker_batch(&self, batch: Vec<TickerTick>) {
         if batch.is_empty() {
             return;
         }
         let now_inst = Instant::now();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let mut map = self.latest_ticks.write().await;
         let mut recv = self.latest_tick_received_at.write().await;
         for tick in batch {
@@ -5234,6 +5377,21 @@ impl AppCoreState {
             if merge_ticker_into_map(&mut map, tick) && !sym_up.is_empty() {
                 recv.insert(sym_up, now_inst);
             }
+        }
+        if map.len() > MAX_MARKET_PRICE_CACHE_ENTRIES
+            || should_run_periodic_prune(
+                &self.last_tick_prune_ms,
+                now_ms,
+                MARKET_PRICE_PRUNE_INTERVAL_MS,
+            )
+        {
+            prune_ticks_maps(
+                &mut map,
+                &mut recv,
+                now_ms,
+                Duration::from_secs(MARKET_CACHE_STALE_EVICT_SECS),
+                MAX_MARKET_PRICE_CACHE_ENTRIES,
+            );
         }
     }
 }
@@ -7193,6 +7351,7 @@ impl AppCoreState {
             // Short lock only to let any in-memory strategy_op_lock critical section settle; never held across HTTP.
             let _op_guard = self.strategy_op_lock.lock().await;
         }
+        self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
             "WARN",
             "SYSTEM",
@@ -14408,5 +14567,133 @@ mod tests {
         let reopened = AppCoreState::open_at(&db_path).expect("reopen");
         assert!(!reopened.strategy_config.read().await.auto_enabled);
         assert!(reopened.paper_portfolio.read().await.kill_switch_triggered);
+    }
+
+    #[test]
+    fn test_issue_550_startup_warnings_capped_at_32() {
+        let state = AppCoreState::new_in_memory().expect("in-memory app state");
+        for idx in 0..45 {
+            state.record_startup_warning(format!("测试启动告警 #{idx}"));
+        }
+        let profile = state.get_runtime_profile_info();
+        let warnings = profile.startup_warnings.unwrap_or_default();
+        assert!(
+            warnings.len() <= 32,
+            "startup_warnings must stay capped at <= 32 entries, got {}",
+            warnings.len()
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("#44")),
+            "most recent startup warning must be retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_550_prune_stale_market_prices_and_failed_bar_guard() {
+        let state = AppCoreState::new_in_memory().expect("in-memory app state");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let stale_inst = Instant::now() - Duration::from_secs(MARKET_CACHE_STALE_EVICT_SECS + 60);
+        let fresh_inst = Instant::now();
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            let mut tick_recv = state.latest_tick_received_at.write().await;
+            ticks.insert(
+                "DELISTEDUSDT".into(),
+                TickerTick {
+                    symbol: "DELISTEDUSDT".into(),
+                    last_price: 1.0,
+                    open_price: 1.0,
+                    high_price: 1.0,
+                    low_price: 1.0,
+                    quote_volume: 10.0,
+                    event_time_ms: now_ms - 100_000_000,
+                },
+            );
+            tick_recv.insert("DELISTEDUSDT".into(), stale_inst);
+            ticks.insert(
+                "BTCUSDT".into(),
+                TickerTick {
+                    symbol: "BTCUSDT".into(),
+                    last_price: 95_000.0,
+                    open_price: 94_000.0,
+                    high_price: 96_000.0,
+                    low_price: 93_000.0,
+                    quote_volume: 1_000_000.0,
+                    event_time_ms: now_ms,
+                },
+            );
+            tick_recv.insert("BTCUSDT".into(), fresh_inst);
+        }
+        {
+            let mut marks = state.latest_mark_prices.write().await;
+            let mut mark_recv = state.latest_mark_price_received_at.write().await;
+            marks.insert("DELISTEDUSDT".into(), (1.0, now_ms - 100_000_000));
+            mark_recv.insert("DELISTEDUSDT".into(), stale_inst);
+            marks.insert("BTCUSDT".into(), (95_010.0, now_ms));
+            mark_recv.insert("BTCUSDT".into(), fresh_inst);
+        }
+
+        state
+            .prune_stale_market_prices(Duration::from_secs(MARKET_CACHE_STALE_EVICT_SECS))
+            .await;
+
+        assert!(!state.latest_ticks.read().await.contains_key("DELISTEDUSDT"));
+        assert!(!state.latest_tick_received_at.read().await.contains_key("DELISTEDUSDT"));
+        assert!(state.latest_ticks.read().await.contains_key("BTCUSDT"));
+        assert!(!state.latest_mark_prices.read().await.contains_key("DELISTEDUSDT"));
+        assert!(!state.latest_mark_price_received_at.read().await.contains_key("DELISTEDUSDT"));
+        assert!(state.latest_mark_prices.read().await.contains_key("BTCUSDT"));
+
+        // Verify prune_testnet_failed_bar_guard removes removed symbols while keeping active & open positions
+        {
+            let mut guard = state.testnet_failed_bar_guard.write().await;
+            guard.insert("BTCUSDT:entry".into(), 900_000);
+            guard.insert("ETHUSDT:partial2r".into(), 900_000);
+            guard.insert("REMOVEDUSDT:entry".into(), 900_000);
+        }
+        state
+            .prune_testnet_failed_bar_guard(&["BTCUSDT".to_string()], &["ETHUSDT".to_string()])
+            .await;
+        let guard = state.testnet_failed_bar_guard.read().await;
+        assert!(guard.contains_key("BTCUSDT:entry"));
+        assert!(guard.contains_key("ETHUSDT:partial2r"));
+        assert!(!guard.contains_key("REMOVEDUSDT:entry"));
+        drop(guard);
+
+        // Verify record_ticker_batch automatically triggers periodic stale eviction
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            let mut recv = state.latest_tick_received_at.write().await;
+            ticks.insert(
+                "STALEAUTOUSDT".into(),
+                TickerTick {
+                    symbol: "STALEAUTOUSDT".into(),
+                    last_price: 2.0,
+                    open_price: 2.0,
+                    high_price: 2.0,
+                    low_price: 2.0,
+                    quote_volume: 10.0,
+                    event_time_ms: now_ms - 100_000_000,
+                },
+            );
+            recv.insert("STALEAUTOUSDT".into(), stale_inst);
+        }
+        state.last_tick_prune_ms.store(0, Ordering::Relaxed);
+        state
+            .record_ticker_batch(vec![TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 3_000.0,
+                open_price: 2_950.0,
+                high_price: 3_050.0,
+                low_price: 2_900.0,
+                quote_volume: 500_000.0,
+                event_time_ms: now_ms,
+            }])
+            .await;
+        assert!(!state.latest_ticks.read().await.contains_key("STALEAUTOUSDT"));
+        assert!(state.latest_ticks.read().await.contains_key("ETHUSDT"));
     }
 }
