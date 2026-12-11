@@ -138,6 +138,8 @@ interface SquareViewProps {
   proxyMode?: ProxyMode;
   resetToFeedSeq?: number;
   cacheEpoch?: number;
+  popupEnabled?: boolean;
+  onEnablePopup?: () => void | Promise<void>;
   onOpenNetworkSettings?: () => void;
 }
 
@@ -305,6 +307,8 @@ export const SquareView = memo(function SquareView({
   proxyMode,
   resetToFeedSeq,
   cacheEpoch = 0,
+  popupEnabled = true,
+  onEnablePopup,
   onOpenNetworkSettings,
 }: SquareViewProps) {
   const proxyModeRef = useRef(proxyMode);
@@ -1120,7 +1124,11 @@ export const SquareView = memo(function SquareView({
       onRefreshWatchedCreators(next);
       setManualAuthorInput('');
       setManualNameInput('');
-      setCreatorStatusMsg(`已加入监控：${rawName}（新帖将自动弹窗提醒）`);
+      setCreatorStatusMsg(
+        popupEnabled
+          ? `已加入监控：${rawName}（新帖将自动弹窗提醒）`
+          : `已加入监控：${rawName}（桌面弹窗当前未开启，新帖暂仅写入列表，开启后可自动弹窗）`,
+      );
     } catch (err) {
       if (!squareMountedRef.current) return;
       setCreatorErrorMsg(`添加监控博主失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
@@ -1818,7 +1826,11 @@ export const SquareView = memo(function SquareView({
                     )}
                     onClick={() => void handleToggleWatchFromPost(detailPost)}
                   >
-                    {isPostAuthorWatched(detailPost) ? '已监控新帖弹窗' : '+ 监控博主'}
+                    {isPostAuthorWatched(detailPost)
+                      ? popupEnabled
+                        ? '已监控新帖弹窗'
+                        : '已监控博主（未开弹窗）'
+                      : '+ 监控博主'}
                   </button>
                 </div>
 
@@ -2281,7 +2293,9 @@ export const SquareView = memo(function SquareView({
               </span>
             </div>
             <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', marginTop: 4 }}>
-              添加带单员关联广场号或重点博主，发新帖时触发桌面置顶信号卡与弹窗、语音电话通知。
+              {popupEnabled
+                ? '添加带单员关联广场号或重点博主，发新帖时触发桌面置顶信号卡与弹窗、语音电话通知。'
+                : '添加带单员关联广场号或重点博主（桌面弹窗当前未开启，新帖暂仅写入提醒记录）。'}
             </div>
 
             <form
@@ -2340,6 +2354,36 @@ export const SquareView = memo(function SquareView({
               </button>
             </form>
 
+            {!popupEnabled && watchedCreators.length > 0 && (
+              <div
+                role="status"
+                style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(240, 185, 11, 0.12)',
+                  border: '1px solid var(--color-PrimaryYellow)',
+                  fontSize: 11,
+                  color: 'var(--color-PrimaryText)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>桌面弹窗当前未开启，博主新帖仅写入提醒记录，不会自动弹窗。</span>
+                {onEnablePopup && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void onEnablePopup()}
+                  >
+                    开启桌面弹窗
+                  </button>
+                )}
+              </div>
+            )}
             {creatorStatusMsg && (
               <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)', overflowWrap: 'anywhere' }}>
                 {creatorStatusMsg}
@@ -2422,7 +2466,9 @@ export const SquareView = memo(function SquareView({
                             );
                           }}
                         />
-                        <span>弹窗提醒</span>
+                        <span title={!popupEnabled ? '全局桌面弹窗当前未开启，新帖仅写入提醒列表' : undefined}>
+                          {popupEnabled ? '弹窗提醒' : '站内提醒'}
+                        </span>
                       </label>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                         <input

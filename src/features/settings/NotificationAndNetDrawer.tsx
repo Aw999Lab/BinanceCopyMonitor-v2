@@ -47,6 +47,14 @@ function normalizeEndpointUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+function getEndpointRoleLabel(baseUrl: string): string | null {
+  const norm = normalizeEndpointUrl(baseUrl);
+  if (norm === 'https://fapi.binance.com') return '合约行情 / 盘口 / 只读持仓';
+  if (norm === 'https://www.binance.com') return '跟单大厅 / 广场 / 备用行情';
+  if (norm === 'https://www.binance.info') return '免梯备用镜像（带单 / 广场 / 行情）';
+  return null;
+}
+
 export function sortEndpointsStable(list: EndpointHealth[]): EndpointHealth[] {
   const deduped = new Map<string, EndpointHealth>();
   for (const item of list) {
@@ -119,6 +127,7 @@ interface DrawerProps {
   initialSecretStatus?: SecretStatus | null;
   initialSecretStatusUpdatedAtMs?: number;
   onSecretStatusChange?: (next: SecretStatus) => void;
+  onPersonalReadonlySecretsMutated?: () => void;
 }
 
 function formatBytesMb(bytes: number): string {
@@ -158,6 +167,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   initialSecretStatus = null,
   initialSecretStatusUpdatedAtMs = 0,
   onSecretStatusChange,
+  onPersonalReadonlySecretsMutated,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(() => initialSecretStatus);
@@ -172,6 +182,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [bnReadOnlyKeyInput, setBnReadOnlyKeyInput] = useState('');
   const [bnReadOnlySecretInput, setBnReadOnlySecretInput] = useState('');
   const [testingPersonalApi, setTestingPersonalApi] = useState(false);
+  const [testingCoinGlass, setTestingCoinGlass] = useState(false);
   const [mobileStatus, setMobileStatus] = useState<MobileMonitoringStatus | null>(null);
   const [mobileBusy, setMobileBusy] = useState(false);
   const [customProxyUrl, setCustomProxyUrl] = useState(
@@ -243,6 +254,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const secretActionPendingRef = useRef(false);
   const personalApiTestSeqRef = useRef(0);
   const testingPersonalApiRef = useRef(false);
+  const cgTestSeqRef = useRef(0);
+  const testingCoinGlassRef = useRef(false);
   const testChannelSeqRef = useRef(0);
   const mobileActionSeqRef = useRef(0);
   const mobileActionPendingRef = useRef(false);
@@ -321,9 +334,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     if (open) return;
     setFeedbackMsg(null);
     setTestingPersonalApi(false);
+    setTestingCoinGlass(false);
     setMobileBusy(false);
     secretActionPendingRef.current = false;
     testingPersonalApiRef.current = false;
+    testingCoinGlassRef.current = false;
+    personalApiTestSeqRef.current += 1;
+    cgTestSeqRef.current += 1;
     mobileActionPendingRef.current = false;
     setCustomProxyDraftSelected(false);
     if (latestSettingsRef.current.proxy_mode.kind === 'custom_proxy') {
@@ -429,9 +446,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     key: SecretKey,
     rawValue: string,
     emptyPrompt: string,
-    formatSuccess: (st: SecretStatus) => string,
+    formatSuccess: (st: SecretStatus, autoEnabled: boolean) => string,
     clearInput: () => void,
     errorPrefix = '保存失败',
+    autoEnablePatch?: () => Partial<AppSettings> | null,
   ) => {
     if (secretActionPendingRef.current) return;
     const trimmed = rawValue.trim();
@@ -457,7 +475,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       clearInput();
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
-      setFeedbackMsg(formatSuccess(st));
+      let autoEnabled = false;
+      const patch = autoEnablePatch?.();
+      if (patch && settingsReady) {
+        autoEnabled = await applySettingsSafely(patch);
+        if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
+        if (!autoEnabled) return;
+      }
+      setFeedbackMsg(formatSuccess(st, autoEnabled));
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
@@ -468,7 +493,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
-  const clearSecrets = async (keys: SecretKey[], successText: string) => {
+  const clearSecrets = async (
+    keys: SecretKey[],
+    successText: string,
+    disablePatch?: () => Partial<AppSettings> | null,
+  ) => {
     if (secretActionPendingRef.current) return;
     const epoch = openEpochRef.current;
     const seq = ++secretActionSeqRef.current;
@@ -480,6 +509,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
+      const patch = disablePatch?.();
+      if (patch && settingsReady) {
+        const ok = await applySettingsSafely(patch);
+        if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
+        if (!ok) return;
+      }
       setFeedbackMsg(successText);
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
@@ -496,8 +531,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'pushplus_token',
       pushplusInput,
       '请输入 PushPlus Token 后再保存',
-      (st) => `PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`,
+      (st, autoEnabled) =>
+        `PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存${autoEnabled ? '，并已自动开启个人微信推送（如需语音直呼请手动开启上方语音开关）' : ''}`,
       () => setPushplusInput(''),
+      '保存失败',
+      () => (!latestSettingsRef.current.wechat_pushplus_enabled ? { wechat_pushplus_enabled: true } : null),
     );
 
   const handleSaveFeishu = () =>
@@ -505,9 +543,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'feishu_webhook',
       feishuInput,
       '请输入飞书机器人 Webhook 地址后再保存',
-      () => '飞书机器人 Webhook 已加密保存',
+      (_st, autoEnabled) =>
+        autoEnabled ? '飞书机器人 Webhook 已加密保存，并已自动开启飞书推送' : '飞书机器人 Webhook 已加密保存',
       () => setFeishuInput(''),
       '保存飞书 Webhook 失败',
+      () => (!latestSettingsRef.current.feishu_enabled ? { feishu_enabled: true } : null),
     );
 
   const handleSaveMiaotixing = () =>
@@ -515,8 +555,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'miaotixing_id',
       miaotixingInput,
       '请输入喵提醒码 ID 后再保存',
-      () => '喵提醒 ID 已加密保存',
+      (_st, autoEnabled) =>
+        autoEnabled ? '喵提醒 ID 已加密保存，并已自动开启紧急语音电话呼叫' : '喵提醒 ID 已加密保存',
       () => setMiaotixingInput(''),
+      '保存失败',
+      () => (!latestSettingsRef.current.voice_phone_enabled ? { voice_phone_enabled: true } : null),
     );
 
   const handleSaveNtfy = () =>
@@ -524,9 +567,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       'ntfy_topic_url',
       ntfyInput,
       '请输入 ntfy 私密频道名（如 bcm-my-secret）或完整地址后再保存',
-      () => 'ntfy 安卓免费强提醒频道已加密保存',
+      (_st, autoEnabled) =>
+        autoEnabled ? 'ntfy 安卓免费强提醒频道已加密保存，并已自动开启 ntfy 推送' : 'ntfy 安卓免费强提醒频道已加密保存',
       () => setNtfyInput(''),
       '保存 ntfy 频道失败',
+      () => (!latestSettingsRef.current.ntfy_enabled ? { ntfy_enabled: true } : null),
     );
 
   const handleSaveWxPusher = async () => {
@@ -574,7 +619,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       const st = await refreshSecrets(epoch);
       if (!st || !isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       if (st.has_wxpusher_app_token && st.has_wxpusher_uid) {
-        setFeedbackMsg('WxPusher 配置已加密保存');
+        let autoEnabled = false;
+        if (settingsReady && !latestSettingsRef.current.wxpusher_enabled) {
+          autoEnabled = await applySettingsSafely({ wxpusher_enabled: true });
+          if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
+          if (!autoEnabled) return;
+        }
+        setFeedbackMsg(
+          autoEnabled ? 'WxPusher 配置已加密保存，并已自动开启 WxPusher 推送' : 'WxPusher 配置已加密保存',
+        );
       } else if (!st.has_wxpusher_app_token) {
         setFeedbackMsg('WxPusher UID 已加密保存（请继续补充 AppToken 后即可测试）');
       } else {
@@ -633,17 +686,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     try {
       if (key) {
         await bridge.saveSecret('binance_readonly_api_key', key);
+        savedAny = true;
         if (isDrawerEpochActive(epoch)) {
           setBnReadOnlyKeyInput('');
         }
-        savedAny = true;
       }
       if (sec) {
         await bridge.saveSecret('binance_readonly_api_secret', sec);
+        savedAny = true;
         if (isDrawerEpochActive(epoch)) {
           setBnReadOnlySecretInput('');
         }
-        savedAny = true;
+      }
+      if (savedAny) {
+        onPersonalReadonlySecretsMutated?.();
       }
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       const st = await refreshSecrets(epoch);
@@ -677,9 +733,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     const epoch = openEpochRef.current;
     const seq = ++secretActionSeqRef.current;
     secretActionPendingRef.current = true;
+    let clearedAny = false;
     try {
       await bridge.saveSecret('binance_readonly_api_key', '');
+      clearedAny = true;
       await bridge.saveSecret('binance_readonly_api_secret', '');
+      onPersonalReadonlySecretsMutated?.();
       if (!isDrawerEpochActive(epoch) || seq !== secretActionSeqRef.current) return;
       await refreshSecrets(epoch);
       const ok = await applySettingsSafely({ personal_readonly_api_enabled: false });
@@ -687,6 +746,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
       }
     } catch (err) {
+      if (clearedAny) {
+        onPersonalReadonlySecretsMutated?.();
+      }
       if (isDrawerEpochActive(epoch)) {
         await refreshSecrets(epoch).catch((refreshErr) => {
           console.warn('[bcm] refreshSecrets after clear readonly API error failed:', refreshErr);
@@ -728,6 +790,39 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
+  const handleTestCoinGlass = async () => {
+    if (testingCoinGlassRef.current) return;
+    const epoch = openEpochRef.current;
+    const seq = ++cgTestSeqRef.current;
+    testingCoinGlassRef.current = true;
+    setTestingCoinGlass(true);
+    setFeedbackMsg('正在验证 CoinGlass API 连通性...');
+    try {
+      const res = bridge.testCoinGlassApiKey
+        ? await bridge.testCoinGlassApiKey()
+        : await bridge.getDerivativesOverview('BTCUSDT', '5m').then((ov) => ({
+            ok: ov.coinglass_api_enhanced,
+            message: ov.coinglass_api_enhanced
+              ? 'CoinGlass 接口连通正常（已补充全网 1 小时爆仓数据）'
+              : ov.coinglass_error || 'CoinGlass 暂未生效，请检查 API Key 或网络',
+          }));
+      if (!isDrawerEpochActive(epoch) || seq !== cgTestSeqRef.current) return;
+      setFeedbackMsg(formatUserErrorZh(res.message, { proxyMode: latestSettingsRef.current.proxy_mode }));
+    } catch (err) {
+      if (!isDrawerEpochActive(epoch) || seq !== cgTestSeqRef.current) return;
+      setFeedbackMsg(
+        `CoinGlass 测试失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+      );
+    } finally {
+      if (seq === cgTestSeqRef.current) {
+        testingCoinGlassRef.current = false;
+        if (isMountedRef.current) {
+          setTestingCoinGlass(false);
+        }
+      }
+    }
+  };
+
   const handleTestChannel = async (kind: ChannelKind) => {
     const epoch = openEpochRef.current;
     const seq = ++testChannelSeqRef.current;
@@ -735,7 +830,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     try {
       const res = await bridge.testChannel(kind);
       if (!isDrawerEpochActive(epoch) || seq !== testChannelSeqRef.current) return;
-      setFeedbackMsg(formatUserErrorZh(res.message, { proxyMode: latestSettingsRef.current.proxy_mode }));
+      const s = latestSettingsRef.current;
+      const channelEnabled =
+        kind === 'FeishuWebhook'
+          ? s.feishu_enabled
+          : kind === 'WechatPushPlus'
+            ? s.wechat_pushplus_enabled
+            : kind === 'WechatWxPusher'
+              ? s.wxpusher_enabled
+              : kind === 'NtfyPush'
+                ? s.ntfy_enabled
+                : s.voice_phone_enabled;
+      const msg = formatUserErrorZh(res.message, { proxyMode: s.proxy_mode });
+      setFeedbackMsg(
+        channelEnabled
+          ? msg
+          : `${msg}（提示：当前该通道实盘开关仍处于关闭状态，请开启上方开关后才会接收实盘推送）`,
+      );
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== testChannelSeqRef.current) return;
       setFeedbackMsg(
@@ -1340,7 +1451,21 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       type="button"
                       className="bn-btn-gray"
                       aria-label="清除 PushPlus 密钥"
-                      onClick={() => void clearSecrets(['pushplus_token'], '已清除 PushPlus 密钥')}
+                      onClick={() =>
+                        void clearSecrets(['pushplus_token'], '已清除 PushPlus 密钥', () => {
+                          const patch: Partial<AppSettings> = {};
+                          if (latestSettingsRef.current.wechat_pushplus_enabled) {
+                            patch.wechat_pushplus_enabled = false;
+                          }
+                          if (
+                            latestSettingsRef.current.voice_phone_enabled &&
+                            latestSettingsRef.current.voice_phone_provider === 'PushPlusVoice'
+                          ) {
+                            patch.voice_phone_enabled = false;
+                          }
+                          return Object.keys(patch).length > 0 ? patch : null;
+                        })
+                      }
                     >
                       清除
                     </button>
@@ -1374,7 +1499,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       type="button"
                       className="bn-btn-gray"
                       aria-label="清除喵提醒密钥"
-                      onClick={() => void clearSecrets(['miaotixing_id'], '已清除喵提醒 ID')}
+                      onClick={() =>
+                        void clearSecrets(['miaotixing_id'], '已清除喵提醒 ID', () =>
+                          latestSettingsRef.current.voice_phone_enabled &&
+                          latestSettingsRef.current.voice_phone_provider === 'Miaotixing'
+                            ? { voice_phone_enabled: false }
+                            : null,
+                        )
+                      }
                     >
                       清除
                     </button>
@@ -1415,10 +1547,35 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </button>
               </div>
               {!voiceReady && (
-                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
-                  {!voiceSecretConfigured
-                    ? `前置提示：请先在上方保存 ${settings.voice_phone_provider === 'Miaotixing' ? '喵提醒双保险 ID' : 'PushPlus Token'}，开启开关后即可拨打测试电话。`
-                    : '前置提示：密钥已保存，开启上方「启用紧急语音电话呼叫」开关后即可真实拨号。'}
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    {!voiceSecretConfigured
+                      ? `前置提示：请先在上方保存 ${settings.voice_phone_provider === 'Miaotixing' ? '喵提醒双保险 ID' : 'PushPlus Token'}，即可拨打测试电话；实盘自动呼叫需开启上方「启用紧急语音电话呼叫」开关。`
+                      : '提示：测试拨号已可用；当前「启用紧急语音电话呼叫」开关未开启，实盘异动不会自动拨打电话。'}
+                  </span>
+                  {voiceSecretConfigured && !settings.voice_phone_enabled && (
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      disabled={!settingsReady}
+                      onClick={() => void applySettingsSafely({ voice_phone_enabled: true }, '已开启紧急语音电话呼叫')}
+                    >
+                      立即开启语音呼叫
+                    </button>
+                  )}
+                </div>
+              )}
+              {pushplusConfigured && !settings.wechat_pushplus_enabled && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>PushPlus Token 已保存，但下方「个人微信推送」开关未开启，实盘暂不推送微信消息。</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() => void applySettingsSafely({ wechat_pushplus_enabled: true }, '已开启个人微信推送')}
+                  >
+                    开启微信推送
+                  </button>
                 </div>
               )}
             </div>
@@ -1447,10 +1604,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 />
               </label>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>声音与语音播报（默认清脆提示音 + 自然人声）</span>
+                <span>声音与语音播报（可在下方切换仅提示音或含人声念单）</span>
                 <input
                   type="checkbox"
-                  aria-label="自然语音 TTS 实时念单"
+                  aria-label="声音与语音播报"
                   disabled={!settingsReady}
                   checked={settings.tts_enabled}
                   onChange={(e) => {
@@ -1487,7 +1644,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button
                   type="button"
                   className="bn-btn-gray"
-                  disabled={!settingsReady}
+                  disabled={!settingsReady || !settings.tts_enabled}
+                  title={!settings.tts_enabled ? '请先开启上方「声音与语音播报」开关' : undefined}
+                  style={{
+                    opacity: settingsReady && settings.tts_enabled ? 1 : 0.55,
+                    cursor: settingsReady && settings.tts_enabled ? 'pointer' : 'not-allowed',
+                  }}
                   onClick={() =>
                     playAlertAudio(
                       {
@@ -1653,7 +1815,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     type="button"
                     className="bn-btn-gray"
                     aria-label="清除飞书 Webhook"
-                    onClick={() => void clearSecrets(['feishu_webhook'], '已清除飞书 Webhook')}
+                    onClick={() =>
+                      void clearSecrets(['feishu_webhook'], '已清除飞书 Webhook', () =>
+                        latestSettingsRef.current.feishu_enabled ? { feishu_enabled: false } : null,
+                      )
+                    }
                   >
                     清除
                   </button>
@@ -1672,6 +1838,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   发送飞书测试
                 </button>
               </div>
+              {feishuConfigured && !settings.feishu_enabled && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>飞书 Webhook 已保存，但上方飞书开关未开启，实盘信号不会自动发送卡片。</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() => void applySettingsSafely({ feishu_enabled: true }, '已开启飞书推送')}
+                  >
+                    开启飞书推送
+                  </button>
+                </div>
+              )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 地址。
               </div>
@@ -1722,7 +1901,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       className="bn-btn-gray"
                       aria-label="清除 WxPusher 配置"
                       onClick={() =>
-                        void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置')
+                        void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置', () =>
+                          latestSettingsRef.current.wxpusher_enabled ? { wxpusher_enabled: false } : null,
+                        )
                       }
                     >
                       清除
@@ -1743,6 +1924,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 </div>
               </div>
+              {wxpusherConfigured && !settings.wxpusher_enabled && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>WxPusher 配置已保存，但上方开关未开启，实盘信号暂不推送。</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() => void applySettingsSafely({ wxpusher_enabled: true }, '已开启 WxPusher 推送')}
+                  >
+                    开启 WxPusher 推送
+                  </button>
+                </div>
+              )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
               </div>
@@ -1784,7 +1978,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     type="button"
                     className="bn-btn-gray"
                     aria-label="清除 ntfy 配置"
-                    onClick={() => void clearSecrets(['ntfy_topic_url'], '已清除 ntfy 频道配置')}
+                    onClick={() =>
+                      void clearSecrets(['ntfy_topic_url'], '已清除 ntfy 频道配置', () =>
+                        latestSettingsRef.current.ntfy_enabled ? { ntfy_enabled: false } : null,
+                      )
+                    }
                   >
                     清除
                   </button>
@@ -1803,6 +2001,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   发送安卓强提醒测试
                 </button>
               </div>
+              {ntfyConfigured && !settings.ntfy_enabled && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>ntfy 频道已保存，但上方开关未开启，实盘强提醒暂不触发。</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={!settingsReady}
+                    onClick={() => void applySettingsSafely({ ntfy_enabled: true }, '已开启 ntfy 推送')}
+                  >
+                    开启 ntfy 推送
+                  </button>
+                </div>
+              )}
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 0 元配对方法：安卓安装开源 ntfy App → 订阅同名私密频道（建议随机长串如 bcm-你的暗号）→ 将频道铃声设为强提醒。
               </div>
@@ -1835,6 +2046,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
                   保存 CoinGlass 密钥
+                </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!coinglassConfigured || testingCoinGlass}
+                  title={!coinglassConfigured ? '请先在上方保存 CoinGlass API Key' : undefined}
+                  style={{
+                    opacity: coinglassConfigured && !testingCoinGlass ? 1 : 0.55,
+                    cursor: coinglassConfigured && !testingCoinGlass ? 'pointer' : 'not-allowed',
+                  }}
+                  onClick={() => void handleTestCoinGlass()}
+                >
+                  {testingCoinGlass ? '验证中...' : '测试 CoinGlass 连通'}
                 </button>
                 {coinglassConfigured && (
                   <button
@@ -1915,7 +2139,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>
                   固定自定义代理地址
                   <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                    需手动指定固定 HTTP / SOCKS5 代理端口（如 127.0.0.1:7890）时选此项
+                    需手动指定本地代理端口时选此项（如 Clash 常用 http://127.0.0.1:7890，v2rayN 常用 http://127.0.0.1:10808 或 socks5://127.0.0.1:10808）
                   </span>
                 </span>
               </label>
@@ -1954,7 +2178,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                             void handleApplyCustomProxy();
                           }
                         }}
-                        placeholder="http://127.0.0.1:7890"
+                        placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
                       />
                     </div>
                     <button
@@ -2004,14 +2228,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       <span>测速中...</span>
                     </>
                   ) : (
-                    '立即并发重测'
+                    '立即测速'
                   )}
                 </button>
               </div>
               {probing && (
                 <div className="bn-net-probe-banner" role="status" aria-live="polite">
                   <ProbeSpinnerSvg />
-                  <span>正在并发检测各节点直连与代理延迟，可随时切换策略或关闭抽屉...</span>
+                  <span>正在检测各节点直连与代理延迟，可随时切换策略或关闭抽屉...</span>
                 </div>
               )}
               {!probing && !proxySwitchPending && endpoints.length > 0 && (
@@ -2056,11 +2280,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     </tr>
                   </thead>
                   <tbody>
-                    {endpoints.map((ep) => (
-                      <tr key={ep.base_url}>
-                        <td className="bn-net-col-host" style={{ whiteSpace: 'nowrap' }}>
-                          {ep.base_url}
-                        </td>
+                    {endpoints.map((ep) => {
+                      const roleLabel = getEndpointRoleLabel(ep.base_url);
+                      return (
+                        <tr key={ep.base_url}>
+                          <td className="bn-net-col-host" style={{ whiteSpace: 'nowrap' }}>
+                            <div>{ep.base_url}</div>
+                            {roleLabel && (
+                              <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)', marginTop: 1 }}>
+                                {roleLabel}
+                              </div>
+                            )}
+                          </td>
                         <td
                           className="bn-net-col-status"
                           style={{
@@ -2103,15 +2334,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                               : '--'}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                     {endpoints.length === 0 && (
                       <tr>
                         <td colSpan={3} style={{ color: 'var(--color-TertiaryText)' }}>
                           {proxySwitchPending
-                            ? '切换重测中，正在并发检测全部主备节点延迟...'
+                            ? '切换重测中，正在检测全部主备节点延迟...'
                             : probing
-                              ? '正在并发检测全部主备节点延迟...'
-                              : '点击上方“立即并发重测”测量全部主备节点延迟'}
+                              ? '正在检测全部主备节点延迟...'
+                              : '点击上方“立即测速”测量全部主备节点延迟'}
                         </td>
                       </tr>
                     )}
@@ -2165,13 +2397,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   border: '1px solid var(--color-Line)',
                 }}
               >
-                安全声明：仅在用户主动启用时调用只读 GET 查询接口（账户余额与持仓风险），程序内无任何下单或划转指令。当前系统加密后端：
+                安全声明：仅在用户主动启用时调用只读查询接口（账户余额与持仓风险），程序内无任何下单或划转指令。当前系统加密后端：
                 <b style={{ color: 'var(--color-PrimaryYellow)' }}>
                   {' '}
                   {secretStatus?.secret_storage_backend || '本机密钥保护'}
                 </b>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 4 }}>
                   权限要求：在币安网页端「API 管理」创建系统生成密钥时，仅保留默认勾选的“允许读取（只读）”即可查询合约持仓与余额；切勿勾选“允许合约”、“允许现货及杠杆交易”和“允许提现”。
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 4 }}>
+                  查询范围说明：仅读取您的主 U 本位合约账户，不包含币安官方跟单子账户持仓（自跟单或手动跟单仓位均在主合约账户内）。
                 </div>
               </div>
 

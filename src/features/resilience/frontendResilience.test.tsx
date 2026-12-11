@@ -120,7 +120,7 @@ describe('Frontend resilience (#339 & #341)', () => {
     );
 
     // Open settings drawer while getSettings failed
-    fireEvent.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    fireEvent.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const drawer = await screen.findByRole('dialog');
     expect(within(drawer).getByText(/本地配置读取失败/)).toBeInTheDocument();
     const drawerRetryBtn = within(drawer).getByRole('button', { name: '重试读取' });
@@ -142,7 +142,7 @@ describe('Frontend resilience (#339 & #341)', () => {
     const bridge = makeMockBridge({ getSettings });
     render(<App bridge={bridge} />);
 
-    fireEvent.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    fireEvent.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     const unlockBtn = await screen.findByRole('button', { name: '使用默认配置恢复解锁' });
     fireEvent.click(unlockBtn);
 

@@ -2,4 +2,4 @@
 import type { DeviationStatus } from "./DeviationStatus";
 import type { PositionSideLabel } from "./PositionSideLabel";
 
-export type PositionDeviationRow = { symbol: string, side: PositionSideLabel, status: DeviationStatus, trader_qty: number, trader_notional_usdt: number, trader_weight_pct: number, trader_entry_price: number | null, personal_qty: number, personal_notional_usdt: number, personal_weight_pct: number, personal_entry_price: number | null, weight_diff_pct: number, entry_slippage_pct: number | null, summary: string, };
+export type PositionDeviationRow = { symbol: string, side: PositionSideLabel, status: DeviationStatus, trader_qty: number, trader_notional_usdt: number, trader_weight_pct: number, trader_entry_price: number | null, personal_qty: number, personal_notional_usdt: number, personal_weight_pct: number, personal_entry_price: number | null, weight_diff_pct: number, entry_slippage_pct: number | null, summary: string, personal_isolated?: boolean, personal_liquidation_price?: number, };

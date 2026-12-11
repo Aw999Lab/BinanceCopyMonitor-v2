@@ -190,7 +190,7 @@ describe('AnomalyRadarView OI trend scales & 1H liquidation scope (#139)', () =>
       coinglass_api_enhanced: true,
     });
     renderRadar(enhanced);
-    expect(await screen.findAllByText('CG增强')).toHaveLength(2);
+    expect(await screen.findAllByText('CoinGlass 汇总')).toHaveLength(2);
     expect(screen.getAllByText(/当前币种跨所 1H 汇总/)).toHaveLength(2);
   });
 });

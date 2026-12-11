@@ -186,19 +186,11 @@ fn val_to_id_string(v: Option<&Value>) -> Option<String> {
 }
 
 fn num_u64(v: Option<&Value>) -> u64 {
-    match v {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
-        _ => 0,
-    }
+    crate::futures_api::parse_u64_val(v).unwrap_or(0)
 }
 
 fn num_i64(v: Option<&Value>) -> i64 {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    }
+    crate::futures_api::parse_i64_val(v).unwrap_or(0)
 }
 
 fn num_f64_opt(v: Option<&Value>) -> Option<f64> {
@@ -560,10 +552,8 @@ fn parse_futures_share(item: &Value) -> Option<SquareFuturesShare> {
     }
     let symbol = non_empty_str(ft.get("symbol"))?;
     let side = non_empty_str(ft.get("positionSide")).unwrap_or_else(|| "LONG".to_string());
-    let lev = ft
-        .get("leverage")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
+    let lev = crate::futures_api::parse_u64_val(ft.get("leverage"))
+        .map(|v| v.min(u32::MAX as u64) as u32);
     let return_rate_pct = num_f64_opt(ft.get("returnRate")).map(|r| r * 100.0);
 
     Some(SquareFuturesShare {
@@ -603,7 +593,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
     let id = val_to_id_string(item.get("id"))?;
     let card_type =
         non_empty_str(item.get("cardType")).unwrap_or_else(|| "BUZZ_SHORT".to_string());
-    let content_type = item.get("contentType").and_then(|v| v.as_i64()).unwrap_or(1);
+    let content_type = crate::futures_api::parse_i64_val(item.get("contentType")).unwrap_or(1);
     let title = non_empty_str(item.get("title"));
     let is_long_article = card_type == "BUZZ_LONG" || content_type == 2 || title.is_some();
 
@@ -625,10 +615,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         .or_else(|| (!username.is_empty()).then(|| username.clone()))
         .unwrap_or_else(|| "Binance Square".to_string());
 
-    let verification_type = item
-        .get("authorVerificationType")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
+    let verification_type = num_i64(item.get("authorVerificationType")) as i32;
     let author_verified = item
         .get("authorIsVerified")
         .and_then(|v| v.as_bool())
@@ -780,10 +767,7 @@ pub fn parse_comments_response(
                 nickname,
                 username,
                 avatar_url: crate::parse_square_media_url(row.get("userIcon")),
-                verified_type: row
-                    .get("userVerificationType")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32,
+                verified_type: num_i64(row.get("userVerificationType")) as i32,
                 comment,
                 like_count: num_u64(row.get("likeCount")),
                 reply_count: num_u64(row.get("replyCount")),

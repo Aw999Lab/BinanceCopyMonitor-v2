@@ -634,7 +634,7 @@ async function run() {
           }
 
           if (pg.id === 'futures') {
-            const settingsBtn = ourPage.getByRole('button', { name: '通知与语音电话配置', exact: true }).first();
+            const settingsBtn = ourPage.getByRole('button', { name: /系统设置.*网络|通知与语音电话配置/ }).first();
             await settingsBtn.click({ timeout: 5000 });
             await ourPage.waitForSelector('[role="dialog"]', { timeout: 5000 });
             const drawerProbe = await extractPageProbe(ourPage, selectedThemes.includes('light') ? LIGHT_BRAND_TOKENS : BRAND_TOKENS);

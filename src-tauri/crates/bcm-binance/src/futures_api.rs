@@ -60,11 +60,61 @@ pub fn parse_f64_val(v: Option<&Value>) -> Option<f64> {
     parsed.is_finite().then_some(parsed)
 }
 
+fn finite_f64_to_i64(f: f64) -> Option<i64> {
+    if !f.is_finite() {
+        return None;
+    }
+    let trunc = f.trunc();
+    if trunc >= (i64::MIN as f64) && trunc < (i64::MAX as f64) {
+        Some(trunc as i64)
+    } else {
+        None
+    }
+}
+
+fn finite_f64_to_u64(f: f64) -> Option<u64> {
+    if !f.is_finite() {
+        return None;
+    }
+    let trunc = f.trunc();
+    if trunc >= 0.0 && trunc < (u64::MAX as f64) {
+        Some(trunc as u64)
+    } else {
+        None
+    }
+}
+
 pub fn parse_i64_val(v: Option<&Value>) -> Option<i64> {
     let raw = v?;
     match raw {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().and_then(finite_f64_to_i64)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(finite_f64_to_i64))
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_u64_val(v: Option<&Value>) -> Option<u64> {
+    let raw = v?;
+    match raw {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().and_then(finite_f64_to_u64)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<u64>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(finite_f64_to_u64))
+        }
         _ => None,
     }
 }
@@ -220,14 +270,12 @@ impl FuturesMarketClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("USDT")
                 .to_string();
-            let mut price_precision = item
-                .get("pricePrecision")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(2) as u32;
-            let mut quantity_precision = item
-                .get("quantityPrecision")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3) as u32;
+            let mut price_precision = parse_u64_val(item.get("pricePrecision"))
+                .map(|v| v.min(u32::MAX as u64) as u32)
+                .unwrap_or(2);
+            let mut quantity_precision = parse_u64_val(item.get("quantityPrecision"))
+                .map(|v| v.min(u32::MAX as u64) as u32)
+                .unwrap_or(3);
 
             let mut tick_size = 0.01;
             let mut step_size = 0.001;
@@ -783,5 +831,27 @@ mod tests {
         let sci_spec = map.get("SCIUSDT").expect("SCIUSDT");
         assert_eq!(sci_spec.price_precision, 7, "tickSize='1.0e-7' must set price_precision=7");
         assert_eq!(sci_spec.quantity_precision, 0, "integer stepSize='10' must set quantity_precision=0");
+    }
+
+    #[test]
+    fn test_issue_478_parse_i64_val_handles_floats_and_scientific_notation() {
+        assert_eq!(
+            parse_i64_val(Some(&serde_json::json!(1_700_000_000_000.0_f64))),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            parse_i64_val(Some(&serde_json::json!("1700000000000.0"))),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            parse_i64_val(Some(&serde_json::json!("1.7e12"))),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            parse_i64_val(Some(&serde_json::json!("9223372036854775807"))),
+            Some(i64::MAX)
+        );
+        assert_eq!(parse_i64_val(Some(&serde_json::json!("1e30"))), None);
+        assert_eq!(parse_i64_val(Some(&serde_json::json!("NaN"))), None);
     }
 }

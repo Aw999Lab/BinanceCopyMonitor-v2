@@ -120,7 +120,7 @@ export function analyzeNetworkHealth(
       bestHealthy: null,
       hasRegionRestriction: false,
       systemProxyMissing: false,
-      headline: `正在切换至「${proxyModeLabel}」并并发重测全部节点...`,
+      headline: `正在切换至「${proxyModeLabel}」并重测全部节点...`,
       guidance: null,
       quickActions: [],
     };
@@ -137,7 +137,7 @@ export function analyzeNetworkHealth(
       bestHealthy: null,
       hasRegionRestriction: false,
       systemProxyMissing: false,
-      headline: `正在并发检测「${proxyModeLabel}」下的主备节点延迟...`,
+      headline: `正在检测「${proxyModeLabel}」下的主备节点延迟...`,
       guidance: null,
       quickActions: [],
     };
@@ -159,8 +159,8 @@ export function analyzeNetworkHealth(
       hasRegionRestriction: false,
       systemProxyMissing: false,
       headline: allUnprobedStartup
-        ? `当前策略：${proxyModeDetail}，后台节点测速初始化中（可点击「立即并发重测」立即检测）`
-        : `当前策略：${proxyModeDetail}，点击「立即并发重测」检测各节点连通性`,
+        ? `当前策略：${proxyModeDetail}，后台节点测速初始化中（可点击「立即测速」立即检测）`
+        : `当前策略：${proxyModeDetail}，点击「立即测速」检测各节点连通性`,
       guidance: null,
       quickActions: [],
     };
@@ -234,7 +234,7 @@ export function analyzeNetworkHealth(
       }
     } else if (proxyMode.kind === 'system_proxy' && systemProxyMissing) {
       guidance =
-        '当前选择「跟随本机系统代理」，但未检测到已开启的系统代理（非 Windows 需设置 HTTP_PROXY/HTTPS_PROXY 环境变量），当前已按直连模式探测且部分节点受限；请开启代理软件后重测，或配置「固定自定义代理地址」。';
+        '当前选择「跟随本机系统代理」，但未检测到已开启的系统代理（macOS / Linux 请确认代理软件已开启「系统代理」接管），当前已按直连模式探测且部分节点受限；请开启代理软件后重测，或配置「固定自定义代理地址」。';
       quickActions = [
         { kind: 'open_custom', label: '配置自定义代理' },
         { kind: 'switch_direct', label: '切回免梯直连优先' },

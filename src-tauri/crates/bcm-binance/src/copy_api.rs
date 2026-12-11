@@ -216,19 +216,13 @@ fn opt_f64(v: Option<&Value>) -> Option<f64> {
 }
 
 fn num_u32(v: Option<&Value>) -> u32 {
-    match v {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
-        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
-        _ => 0,
-    }
+    crate::futures_api::parse_u64_val(v)
+        .map(|u| u.min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
 }
 
 fn num_i64(v: Option<&Value>) -> i64 {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    }
+    crate::futures_api::parse_i64_val(v).unwrap_or(0)
 }
 
 fn is_closed_portfolio_code(code: Option<&str>) -> bool {
@@ -514,8 +508,7 @@ impl CopyTradeClient {
         ensure_bapi_ok(&hist_root, "position-history")?;
         let total = hist_root
             .get("data")
-            .and_then(|d| d.get("total"))
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse::<u64>().ok()))
+            .and_then(|d| crate::futures_api::parse_u64_val(d.get("total")))
             .map(|t| t as usize);
         let items = Self::parse_position_history(Some(&hist_root))?;
         Ok((items, total))

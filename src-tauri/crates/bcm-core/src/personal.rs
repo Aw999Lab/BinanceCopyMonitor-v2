@@ -35,6 +35,8 @@ pub struct PersonalAccountSnapshot {
     pub fetched_at_ms: i64,
 }
 
+pub const MIN_EFFECTIVE_MARGIN_USDT: f64 = 0.01;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
@@ -45,6 +47,7 @@ pub enum DeviationStatus {
     MissingCopy,
     ExtraPersonal,
     DirectionConflict,
+    MarginUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,12 @@ pub struct PositionDeviationRow {
     pub weight_diff_pct: f64,
     pub entry_slippage_pct: Option<f64>,
     pub summary: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub personal_isolated: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub personal_liquidation_price: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +110,8 @@ struct AggLeg {
     notional_usdt: f64,
     entry_weighted_sum: f64,
     entry_qty: f64,
+    isolated: bool,
+    liquidation_price: Option<f64>,
 }
 
 impl AggLeg {
@@ -117,6 +128,15 @@ impl AggLeg {
             if weighted.is_finite() {
                 self.entry_weighted_sum += weighted;
                 self.entry_qty += qty;
+            }
+        }
+    }
+
+    fn record_risk(&mut self, isolated: bool, liquidation_price: Option<f64>) {
+        self.isolated |= isolated;
+        if let Some(liq) = liquidation_price.filter(|v| v.is_finite() && *v > 0.0) {
+            if self.liquidation_price.is_none() {
+                self.liquidation_price = Some(liq);
             }
         }
     }
@@ -143,9 +163,10 @@ fn status_rank(status: DeviationStatus) -> u8 {
         DeviationStatus::DirectionConflict => 0,
         DeviationStatus::MissingCopy => 1,
         DeviationStatus::ExtraPersonal => 2,
-        DeviationStatus::OverAllocated => 3,
-        DeviationStatus::UnderAllocated => 4,
-        DeviationStatus::Matched => 5,
+        DeviationStatus::MarginUnavailable => 3,
+        DeviationStatus::OverAllocated => 4,
+        DeviationStatus::UnderAllocated => 5,
+        DeviationStatus::Matched => 6,
     }
 }
 
@@ -204,10 +225,9 @@ pub fn compare_personal_vs_trader(
         } else {
             qty * ref_px
         };
-        personal_map
-            .entry((sym.clone(), pos.side))
-            .or_default()
-            .add(qty, pos.entry_price, notional);
+        let leg = personal_map.entry((sym.clone(), pos.side)).or_default();
+        leg.add(qty, pos.entry_price, notional);
+        leg.record_risk(pos.isolated, pos.liquidation_price);
         personal_symbols_sides.insert((sym, pos.side));
     }
 
@@ -280,10 +300,12 @@ pub fn compare_personal_vs_trader(
 
         let (status, summary) = match (has_trader, has_personal) {
             (true, true) => {
-                if trader_margin <= 0.0 || personal_margin <= 0.0 {
+                if trader_margin <= MIN_EFFECTIVE_MARGIN_USDT
+                    || personal_margin <= MIN_EFFECTIVE_MARGIN_USDT
+                {
                     (
-                        DeviationStatus::OverAllocated,
-                        if trader_margin <= 0.0 {
+                        DeviationStatus::MarginUnavailable,
+                        if trader_margin <= MIN_EFFECTIVE_MARGIN_USDT {
                             "带单员保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
                         } else {
                             "我方保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
@@ -363,6 +385,12 @@ pub fn compare_personal_vs_trader(
             weight_diff_pct,
             entry_slippage_pct,
             summary,
+            personal_isolated: has_personal.then_some(p_leg.isolated),
+            personal_liquidation_price: if has_personal {
+                p_leg.liquidation_price
+            } else {
+                None
+            },
         });
     }
 
@@ -381,7 +409,10 @@ pub fn compare_personal_vs_trader(
         .iter()
         .filter(|r| r.status == DeviationStatus::Matched)
         .count();
-    let warning_count = rows.len().saturating_sub(matched_count);
+    let warning_count = rows
+        .iter()
+        .filter(|r| !matches!(r.status, DeviationStatus::Matched | DeviationStatus::MarginUnavailable))
+        .count();
 
     PositionComparisonReport {
         trader_portfolio_id: trader.portfolio_id.to_string(),
@@ -534,6 +565,8 @@ mod tests {
             .find(|r| r.symbol == "BTCUSDT")
             .expect("BTC row");
         assert_eq!(btc.status, DeviationStatus::Matched);
+        assert_eq!(btc.personal_isolated, Some(false));
+        assert_eq!(btc.personal_liquidation_price, Some(91_000.0));
         assert!((btc.weight_diff_pct - 0.0).abs() < 1e-6);
         let slip = btc.entry_slippage_pct.expect("slippage");
         assert!((slip - ((96_500.0 - 95_000.0) / 95_000.0 * 100.0)).abs() < 1e-4);
@@ -552,6 +585,8 @@ mod tests {
             .find(|r| r.symbol == "SOLUSDT")
             .expect("SOL row");
         assert_eq!(sol.status, DeviationStatus::MissingCopy);
+        assert_eq!(sol.personal_isolated, None);
+        assert_eq!(sol.personal_liquidation_price, None);
     }
 
     #[test]
@@ -619,7 +654,7 @@ mod tests {
             "Short selling at 98 vs trader 100 is worse fill (+2.0% slippage), got {slip}"
         );
 
-        // Zero trader margin balance must NOT report Matched
+        // Zero trader margin balance must NOT report Matched or OverAllocated
         let report_zero_margin = compare_personal_vs_trader(
             &personal,
             &TraderComparisonInput {
@@ -633,5 +668,38 @@ mod tests {
             3_000,
         );
         assert_ne!(report_zero_margin.rows[0].status, DeviationStatus::Matched);
+        assert_ne!(
+            report_zero_margin.rows[0].status,
+            DeviationStatus::OverAllocated,
+            "zero trader margin must not be misclassified as OverAllocated"
+        );
+        assert_eq!(
+            report_zero_margin.warning_count, 0,
+            "zero trader margin unverifiable row must not inflate warning_count"
+        );
+
+        // #478: ultra-micro margin (0 < margin <= MIN_EFFECTIVE_MARGIN_USDT = 0.01) must align with personal_api.rs
+        let micro_personal = PersonalAccountSnapshot {
+            margin_balance_usdt: 0.005,
+            effective_leverage: None,
+            ..personal
+        };
+        let report_micro_margin = compare_personal_vs_trader(
+            &micro_personal,
+            &TraderComparisonInput {
+                portfolio_id: "p1",
+                nickname: "n1",
+                margin_balance_usdt: 10_000.0,
+                effective_leverage: Some(0.2),
+                positions: &trader_pos,
+            },
+            1.0,
+            3_001,
+        );
+        assert_eq!(
+            report_micro_margin.rows[0].status,
+            DeviationStatus::MarginUnavailable,
+            "0.005 USDT personal margin must yield MarginUnavailable, not OverAllocated"
+        );
     }
 }
