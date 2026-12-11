@@ -15,6 +15,9 @@ members = [
 version = "0.5.36"
 edition = "2021"
 license = "MIT"
+authors = ["Aw999Lab <Aw999Lab@users.noreply.github.com>"]
+description = "BCM Terminal：币安跟单穿透、衍生品清算雷达与确定性量化策略终端"
+homepage = "https://github.com/Aw999Lab/bcm-terminal"
 
 [profile.dev]
 debug = "line-tables-only"

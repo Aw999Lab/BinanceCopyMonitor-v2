@@ -68,7 +68,7 @@ function Assert-ReleaseManifestVersions {
         throw "Refusing release tag: missing src-tauri/Cargo.lock at $cargoLockPath"
     }
     $cargoLock = Get-Content -LiteralPath $cargoLockPath -Raw -Encoding UTF8
-    foreach ($crateName in @("bcm-core", "bcm-anomaly", "bcm-storage", "bcm-binance", "bcm-notify", "bcm-strategy", "bcm-app")) {
+    foreach ($crateName in @("bcm-core", "bcm-anomaly", "bcm-storage", "bcm-binance", "bcm-notify", "bcm-strategy", "bcm-app", "tauri-plugin-bcm-android")) {
         $pat = '(?ms)\[\[package\]\]\s+name\s*=\s*"' + [regex]::Escape($crateName) + '"\s+version\s*=\s*"([^"]+)"'
         if ($cargoLock -notmatch $pat) {
             throw "Refusing release tag: missing $crateName entry in src-tauri/Cargo.lock."

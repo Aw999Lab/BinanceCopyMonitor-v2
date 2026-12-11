@@ -57,7 +57,16 @@ function writeVersionManifests(repoDir, version) {
     `[workspace]\nmembers = ["crates/bcm-app"]\n\n[workspace.package]\nversion = "${version}"\n`,
     'utf8',
   );
-  const crates = ['bcm-core', 'bcm-anomaly', 'bcm-storage', 'bcm-binance', 'bcm-notify', 'bcm-strategy', 'bcm-app'];
+  const crates = [
+    'bcm-core',
+    'bcm-anomaly',
+    'bcm-storage',
+    'bcm-binance',
+    'bcm-notify',
+    'bcm-strategy',
+    'bcm-app',
+    'tauri-plugin-bcm-android',
+  ];
   fs.writeFileSync(
     path.join(srcTauri, 'Cargo.lock'),
     crates.map((name) => `[[package]]\nname = "${name}"\nversion = "${version}"\n`).join('\n'),
@@ -225,6 +234,22 @@ describe.skipIf(!PWSH_BIN)('scripts/release.ps1 branch, detached HEAD, worktree,
       const missingCrateRes = runReleaseScript(mainRepo, 'v0.9.1', stubBin);
       expect(missingCrateRes.status).not.toBe(0);
       expect(normalizePsOutput(missingCrateRes)).toContain('bcm-binance');
+
+      // 4) Restore all crates and drop tauri-plugin-bcm-android from Cargo.lock -> must also be rejected (#587)
+      writeVersionManifests(mainRepo, '0.9.1');
+      const fullCargoLockText = fs.readFileSync(cargoLockPath, 'utf8');
+      fs.writeFileSync(
+        cargoLockPath,
+        fullCargoLockText.replace(/\[\[package\]\]\nname = "tauri-plugin-bcm-android"\nversion = "0\.9\.1"\n?/, ''),
+        'utf8',
+      );
+      runGit(mainRepo, ['add', '.']);
+      runGit(mainRepo, ['commit', '-m', 'drop tauri-plugin-bcm-android from Cargo.lock']);
+      runGit(mainRepo, ['push', 'origin', 'main']);
+
+      const missingAndroidPluginRes = runReleaseScript(mainRepo, 'v0.9.1', stubBin);
+      expect(missingAndroidPluginRes.status).not.toBe(0);
+      expect(normalizePsOutput(missingAndroidPluginRes)).toContain('tauri-plugin-bcm-android');
       expect(runGit(bareOrigin, ['tag', '-l'])).toBe('');
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });

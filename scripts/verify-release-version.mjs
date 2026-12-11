@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const WORKSPACE_CRATES = [
+export const WORKSPACE_CRATES = [
   'bcm-core',
   'bcm-anomaly',
   'bcm-storage',
@@ -11,6 +11,7 @@ const WORKSPACE_CRATES = [
   'bcm-notify',
   'bcm-strategy',
   'bcm-app',
+  'tauri-plugin-bcm-android',
 ];
 
 export function compareSemver(a, b) {
