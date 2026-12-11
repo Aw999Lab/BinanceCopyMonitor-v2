@@ -1,6 +1,6 @@
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
-import { formatUserErrorZh } from './bridge/formatZh';
+import { formatUserErrorZh, sanitizeUiErrorText } from './bridge/formatZh';
 import { createCoalescedBridge, invalidateCoalescedBridge } from './bridge/requestCoalescer';
 import { summarizeUndecryptableKeys } from './bridge/secretFormat';
 import { snapshotPositionsFetchedAt } from './features/copy-trading/traderDisplay';
@@ -444,6 +444,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [retryingDb, setRetryingDb] = useState(false);
   const [dismissedStartupBanner, setDismissedStartupBanner] = useState(false);
   const [themePersistWarning, setThemePersistWarning] = useState<string | null>(null);
+  const [actionPersistWarning, setActionPersistWarning] = useState<string | null>(null);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
   const [personalApiEpoch, setPersonalApiEpoch] = useState(0);
   const secretStatusUpdatedAtMsRef = useRef(0);
@@ -1664,6 +1665,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         await bridge.saveSettings(next);
         hasPersistedUserSaveRef.current = true;
         setThemePersistWarning(null);
+        setActionPersistWarning(null);
         if (seq > lastPersistedSeqRef.current) {
           lastPersistedSeqRef.current = seq;
           lastPersistedSettingsRef.current = next;
@@ -2050,14 +2052,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleEnablePopup = useCallback(async () => {
     const cur = settingsRef.current;
     if (cur.popup_enabled) return;
+    setActionPersistWarning(null);
     try {
       await handleSaveSettings({ ...cur, popup_enabled: true });
     } catch (err) {
-      console.warn('[bcm] enable popup failed:', err);
-      if (!isMountedRef.current) return;
-      setThemePersistWarning(
-        `开启桌面信号弹窗失败：${formatUserErrorZh(err, { proxyMode: cur.proxy_mode })}`,
-      );
+      const safeMsg = sanitizeUiErrorText(err instanceof Error ? err.message : String(err ?? ''));
+      console.warn('[bcm] enable popup failed:', safeMsg);
+      if (isMountedRef.current) {
+        setActionPersistWarning(
+          `开启桌面信号弹窗失败：${formatUserErrorZh(err, { proxyMode: cur.proxy_mode })}`,
+        );
+      }
     }
   }, [handleSaveSettings]);
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
@@ -2507,6 +2512,34 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             type="button"
             className="bn-tiny-btn"
             onClick={() => setThemePersistWarning(null)}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
+      {actionPersistWarning && (
+        <div
+          role="alert"
+          data-testid="action-persist-warning"
+          style={{
+            padding: '8px 16px',
+            background: 'rgba(246, 70, 93, 0.12)',
+            borderBottom: '1px solid var(--color-Line)',
+            color: 'var(--color-Sell)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{actionPersistWarning}</span>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => setActionPersistWarning(null)}
           >
             知道了
           </button>

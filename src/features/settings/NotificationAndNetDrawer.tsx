@@ -8,7 +8,7 @@ import {
   trapFocusKeyDown,
 } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
-import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
+import { formatLocaleNumber, isFiniteNumber, parseDecimalOrScientificInput } from '../../utils/priceFormat';
 import {
   isSpeechSynthesisSupported,
   normalizeAlertSoundMode,
@@ -972,6 +972,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const showingCustomProxy =
     settings.proxy_mode.kind === 'custom_proxy' || customProxyDraftSelected;
+  const customProxyValidation =
+    showingCustomProxy && customProxyUrl.trim()
+      ? validateCustomProxyUrl(customProxyUrl)
+      : null;
+  const customProxySecurityWarning =
+    customProxyValidation?.ok && customProxyValidation.warning
+      ? customProxyValidation.warning
+      : null;
   const hasUnappliedCustomProxy =
     (customProxyDraftSelected && settings.proxy_mode.kind !== 'custom_proxy') ||
     (settings.proxy_mode.kind === 'custom_proxy' &&
@@ -1845,7 +1853,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     onChange={(e) => setCooldownText(e.target.value)}
                     onBlur={() => {
                       const trimmed = cooldownText.trim();
-                      const parsed = Number(trimmed);
+                      const parsed = parseDecimalOrScientificInput(cooldownText);
                       const nextSecs =
                         Number.isFinite(parsed) && trimmed !== ''
                           ? Math.min(86400, Math.max(60, Math.round(parsed)))
@@ -2559,6 +2567,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   {hasUnappliedCustomProxy && (
                     <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px' }}>
                       待应用草稿：点击「应用」后保存并自动测速；未应用前测速与请求仍沿用当前有效策略（{activeProxyLabel}）
+                    </div>
+                  )}
+                  {customProxySecurityWarning && (
+                    <div
+                      data-testid="custom-proxy-socks-warning"
+                      style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px' }}
+                    >
+                      {customProxySecurityWarning}
                     </div>
                   )}
                 </div>

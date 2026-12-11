@@ -357,14 +357,43 @@ export function formatSmartQty(
   );
 }
 
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
 /**
  * Strips standard US-style thousand-separator commas (e.g. "15,000" -> "15000")
  * while leaving malformed comma groupings (e.g. "15,0") untouched so strict parsers reject them.
  */
 export function stripThousandCommas(raw: string): string {
   const trimmed = raw.trim();
-  if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(trimmed)) {
+  if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d*)?$/.test(trimmed)) {
     return trimmed.replace(/,/g, '');
   }
   return trimmed;
+}
+
+/**
+ * Parses decimal or scientific numeric inputs after stripping valid US thousand separators,
+ * while rejecting malformed comma groupings (`"100,5"`) and non-decimal radix literals (`"0x10"`).
+ */
+export function parseDecimalOrScientificInput(raw: string): number {
+  const normalized = stripThousandCommas(raw);
+  if (!normalized || /^[+-]?0[xbo]/i.test(normalized)) {
+    return Number.NaN;
+  }
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+/**
+ * Strictly parses a decimal input string after stripping valid US thousand separators,
+ * returning `NaN` for malformed commas (e.g. `"100,5"`), hex/octal/binary literals (`"0x10"`),
+ * scientific notation, or non-finite values.
+ */
+export function parseStrictDecimal(raw: string): number {
+  const normalized = stripThousandCommas(raw);
+  if (!normalized || !STRICT_DECIMAL_RE.test(normalized)) {
+    return Number.NaN;
+  }
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
 }

@@ -4,6 +4,7 @@ import type {
   SymbolTradeSpec,
   TraderPosition,
 } from '../../bridge/types';
+import { parseStrictDecimal } from '../../utils/priceFormat';
 import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
 
 const KNOWN_SYMBOL_SPEC_SYMBOLS = new Set([
@@ -611,9 +612,7 @@ export const DEFAULT_COPY_SIZER_PREFS: CopySizerPrefs = {
 
 function isValidCapitalInput(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const parsed = Number(trimmed.replace(/,/g, ''));
+  const parsed = parseStrictDecimal(raw);
   return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_COPY_CAPITAL_USDT;
 }
 
@@ -623,9 +622,7 @@ function isValidCopyRatio(raw: unknown): raw is number {
 
 function isValidStopLossInput(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const parsed = Number(trimmed);
+  const parsed = parseStrictDecimal(raw);
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100;
 }
 

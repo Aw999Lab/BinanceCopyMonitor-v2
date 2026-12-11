@@ -16,7 +16,7 @@ import {
   isDisplayNonNegative,
   isDisplayZero,
   isFiniteNumber,
-  stripThousandCommas,
+  parseDecimalOrScientificInput,
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -180,9 +180,8 @@ type BoundedParseResult =
   | { ok: false; reason: 'empty' | 'nonfinite' | 'range'; clampedValue?: number; isPositive?: boolean };
 
 function parseBoundedNumber(raw: string, spec: NumericBoundSpec): BoundedParseResult {
-  const trimmed = stripThousandCommas(raw);
-  if (!trimmed) return { ok: false, reason: 'empty' };
-  const parsed = Number(trimmed);
+  if (!raw.trim()) return { ok: false, reason: 'empty' };
+  const parsed = parseDecimalOrScientificInput(raw);
   if (!Number.isFinite(parsed)) return { ok: false, reason: 'nonfinite' };
   const normalized = spec.integer ? Math.round(parsed) : parsed;
   if (normalized < spec.min || normalized > spec.max) {
@@ -817,6 +816,16 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       showLocalError('AI 模型名称长度不得超过 128 个字符且不可包含控制字符');
       return;
     }
+    const rawCatalystNote = draftConfig.event_catalyst.catalyst_note;
+    if (/[\u0000-\u001f\u007f]/.test(rawCatalystNote)) {
+      setErrorMessage('事件催化备注不得包含换行或控制字符');
+      return;
+    }
+    const trimmedCatalystNote = rawCatalystNote.trim();
+    if (trimmedCatalystNote.length > 400) {
+      setErrorMessage('事件催化备注长度不得超过 400 个字符');
+      return;
+    }
     const pendingAiKey = aiKeyInput.trim();
     const aiSecretEntries = pendingAiKey
       ? [
@@ -846,6 +855,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
+        event_catalyst: {
+          ...draftConfig.event_catalyst,
+          catalyst_note: trimmedCatalystNote,
+        },
         symbols: parsedSyms.symbols,
         risk: nextRisk,
         auto_enabled: autoEnabled,
@@ -2244,8 +2257,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 历史已平仓复盘 ({portfolio?.closed_trades.length ?? 0})
               </h4>
               {portfolio && portfolio.closed_trades.length > 0 && (() => {
-                const totalPnl = portfolio.closed_trades.reduce((acc, t) => acc + t.pnl_usdt, 0);
-                const wins = portfolio.closed_trades.filter((t) => t.pnl_usdt > 0).length;
+                const totalPnl = portfolio.closed_trades.reduce(
+                  (acc, t) => acc + (isFiniteNumber(t.pnl_usdt) ? t.pnl_usdt : 0),
+                  0,
+                );
+                const wins = portfolio.closed_trades.filter(
+                  (t) => isFiniteNumber(t.pnl_usdt) && t.pnl_usdt > 0,
+                ).length;
                 return (
                   <span className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
                     胜 {wins}/{portfolio.closed_trades.length} · 累计净盈亏{' '}

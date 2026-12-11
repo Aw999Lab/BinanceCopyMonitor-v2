@@ -139,7 +139,9 @@ import {
   isDisplayNonNegative,
   isDisplayZero,
   isFiniteNumber,
+  parseStrictDecimal,
   smartPriceDecimals,
+  stripThousandCommas,
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -5921,8 +5923,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   );
   const benchmarkEffLev = isFiniteNumber(rawBenchEffLev) ? rawBenchEffLev : 0;
   const sizingTraderEffLev = isBenchInfiniteLev ? 1 : benchmarkEffLev;
-  const trimmedCapitalInput = capitalInput.replace(/,/g, '').trim();
-  const rawCapitalParsed = Number(trimmedCapitalInput);
+  const trimmedCapitalInput = stripThousandCommas(capitalInput);
+  const rawCapitalParsed = parseStrictDecimal(capitalInput);
   const capitalValidationError =
     trimmedCapitalInput !== '' &&
     (!Number.isFinite(rawCapitalParsed) ||
@@ -5933,7 +5935,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const capitalNum = capitalValidationError ? 0 : Math.max(0, rawCapitalParsed || 0);
 
   const trimmedStopLossInput = stopLossPctInput.trim();
-  const rawStopLossParsed = Number(trimmedStopLossInput);
+  const rawStopLossParsed = parseStrictDecimal(trimmedStopLossInput);
   const stopLossValidationError =
     trimmedStopLossInput !== '' &&
     (!Number.isFinite(rawStopLossParsed) ||

@@ -115,4 +115,29 @@ describe('ErrorBoundary (#266)', () => {
     expect(alert.textContent).toContain('页面模块加载失败');
     expect(alert.textContent).not.toContain('Failed to fetch dynamically imported module');
   });
+
+  it('redacts local paths and embedded proxy credentials in console.error logs (#544)', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const winDir = 'Users';
+    function SecretLeakBomb(): null {
+      throw new Error(
+        `open C:\\${winDir}\\alice\\token.txt failed via https://bob:s3cr3t@proxy.example.com:8443`,
+      );
+    }
+    render(
+      <ErrorBoundary scope="page" pageLabel="脱敏测试">
+        <SecretLeakBomb />
+      </ErrorBoundary>,
+    );
+    const boundaryLogs = errSpy.mock.calls
+      .filter((args) => args[0] === '[BCM ErrorBoundary]')
+      .map((args) => args.map((v) => String(v ?? '')).join(' '))
+      .join('\n');
+    expect(boundaryLogs).toContain('[BCM ErrorBoundary]');
+    expect(boundaryLogs).not.toContain('alice');
+    expect(boundaryLogs).not.toContain('bob');
+    expect(boundaryLogs).not.toContain('s3cr3t');
+    expect(boundaryLogs).toContain('https://***@proxy.example.com:8443');
+    expect(boundaryLogs).toContain('[本地路径已脱敏]');
+  });
 });

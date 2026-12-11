@@ -60,6 +60,19 @@ describe('URL sanitization utilities (#273)', () => {
       normalizeSafeHttpUrl('data:image/svg+xml;base64,PHN2Zz4=', { allowDataImage: true }),
     ).toBeNull();
   });
+
+  it('rejects IPv4/IPv6 loopback hosts in normalizeSafeHttpUrl even when allowHttp is true (#544)', () => {
+    for (const loopbackUrl of [
+      'https://127.0.0.1/a.png',
+      'http://127.0.0.1:8080/a.png',
+      'http://127.1.2.3/a.png',
+      'http://[::1]:8080/a.png',
+      'https://[0:0:0:0:0:0:0:1]/a.png',
+      'http://sub.localhost:3000/a.png',
+    ]) {
+      expect(normalizeSafeHttpUrl(loopbackUrl, { allowHttp: true }), loopbackUrl).toBeNull();
+    }
+  });
 });
 
 describe('Issue #412 URL & secret validation utilities', () => {
@@ -107,6 +120,13 @@ describe('Issue #412 URL & secret validation utilities', () => {
     expect(validateCustomProxyUrl('https://proxy.example.com:443').ok).toBe(true);
     expect(validateCustomProxyUrl('socks5h://alice:pw@127.0.0.1:1080').ok).toBe(true);
     expect(validateCustomProxyUrl('socks5h://alice:p@ss:123@[::1]:1080').ok).toBe(true);
+    const localSocks = validateCustomProxyUrl('socks5h://alice:pw@127.0.0.1:1080');
+    expect(localSocks.ok && localSocks.warning).toBeFalsy();
+    const remoteSocks = validateCustomProxyUrl('socks5h://alice:pw@proxy.example.com:1080');
+    expect(remoteSocks.ok).toBe(true);
+    if (remoteSocks.ok) {
+      expect(remoteSocks.warning).toMatch(/明文|SOCKS5/);
+    }
 
     for (const bad of [
       'http://127.0.0.1',
@@ -118,6 +138,7 @@ describe('Issue #412 URL & secret validation utilities', () => {
       'http://127.0.0.1:7890?a=1',
       'http://127.0.0.1:7890#frag',
       'http://alice:pw@proxy.example.com:8080',
+      'http://:@proxy.example.com:8080',
     ]) {
       expect(validateCustomProxyUrl(bad).ok, bad).toBe(false);
     }

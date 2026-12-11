@@ -10,6 +10,7 @@ import {
   loadCopySizerPrefs,
   parseCopySizerStorageRaw,
   quantizeToStep,
+  sanitizeCopySizerPrefs,
   saveCopySizerPrefs,
 } from './copySizing';
 
@@ -527,5 +528,15 @@ describe('copySizerPrefs persistence (#133)', () => {
     );
     expect(shortBelow!).toBeCloseTo((50_000 * 1.1) / 1.004, 2);
     expect(shortBelow!).toBeLessThan(100_000);
+  });
+
+  it('(#544) rejects comma-decimal and non-decimal literals in sanitizeCopySizerPrefs while preserving US thousands', () => {
+    const fallback = { capitalInput: '10000', copyRatio: 0.5, stopLossPctInput: '2.0' };
+    expect(sanitizeCopySizerPrefs({ capitalInput: '100,5' }, fallback).capitalInput).toBe('10000');
+    expect(sanitizeCopySizerPrefs({ capitalInput: '0x10' }, fallback).capitalInput).toBe('10000');
+    expect(sanitizeCopySizerPrefs({ capitalInput: '1e3' }, fallback).capitalInput).toBe('10000');
+    expect(sanitizeCopySizerPrefs({ capitalInput: '15,000' }, fallback).capitalInput).toBe('15,000');
+    expect(sanitizeCopySizerPrefs({ stopLossPctInput: '0x10' }, fallback).stopLossPctInput).toBe('2.0');
+    expect(sanitizeCopySizerPrefs({ stopLossPctInput: '10,5' }, fallback).stopLossPctInput).toBe('2.0');
   });
 });

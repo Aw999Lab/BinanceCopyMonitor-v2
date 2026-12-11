@@ -6,7 +6,7 @@ export interface SafeUrlOptions {
 }
 
 export type UrlValidationResult =
-  | { ok: true; url: string }
+  | { ok: true; url: string; warning?: string }
   | { ok: false; error: string };
 
 const SAFE_DATA_IMAGE_RE =
@@ -23,6 +23,16 @@ export function isLoopbackHost(host: string): boolean {
   if (normalized === 'localhost') return true;
   if (IPV4_LOOPBACK_RE.test(normalized)) return true;
   return normalized === '::1' || normalized === '0:0:0:0:0:0:0:1';
+}
+
+function hasAuthorityUserinfo(rawUrl: string, parsed: URL): boolean {
+  if (parsed.username || parsed.password) return true;
+  const schemeIdx = rawUrl.indexOf('://');
+  if (schemeIdx < 0) return false;
+  const afterScheme = rawUrl.slice(schemeIdx + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  return authority.includes('@');
 }
 
 function hasExplicitValidPort(rawUrl: string): boolean {
@@ -90,7 +100,7 @@ export function normalizeSafeHttpUrl(
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.localhost')) {
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || isLoopbackHost(host)) {
     return null;
   }
 
@@ -361,14 +371,27 @@ export function validateCustomProxyUrl(raw: string): UrlValidationResult {
       error: '自定义代理地址必须明确指定端口号（1–65535，例如 http://127.0.0.1:7890）',
     };
   }
+  const hasUserinfo = hasAuthorityUserinfo(trimmed, parsed);
   if (
     parsed.protocol === 'http:' &&
-    (parsed.username || parsed.password) &&
+    hasUserinfo &&
     !isLoopbackHost(parsed.hostname)
   ) {
     return {
       ok: false,
       error: '远程明文 http:// 代理不允许携带用户名或密码凭据，请改用 https:// 代理或移除凭据',
+    };
+  }
+  if (
+    (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:') &&
+    hasUserinfo &&
+    !isLoopbackHost(parsed.hostname)
+  ) {
+    return {
+      ok: true,
+      url: trimmed,
+      warning:
+        '提示：远程 SOCKS5 账号密码在代理握手阶段以明文传输（RFC 1929），仅建议在可信内网或加密隧道中使用；本地配置会加密保存。',
     };
   }
   return { ok: true, url: trimmed };

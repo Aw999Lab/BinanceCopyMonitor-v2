@@ -51,6 +51,7 @@ import {
   isDisplayNegative,
   isDisplayNonNegative,
   isFiniteNumber,
+  parseStrictDecimal,
   smartPriceDecimals,
 } from '../../utils/priceFormat';
 import {
@@ -222,8 +223,8 @@ function parseAnomalyNumericField(
   raw: string,
   field: { min: number; max: number; fallback: number; isInteger?: boolean },
 ): number {
-  const num = Number(raw.replace(/,/g, '').trim());
-  if (!Number.isFinite(num) || raw.trim() === '') {
+  const num = parseStrictDecimal(raw);
+  if (!Number.isFinite(num)) {
     return field.fallback;
   }
   const normalized = field.isInteger ? Math.round(num) : num;
@@ -1498,7 +1499,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   const handleAddPriceRule = async () => {
     if (busyRuleId || addingRuleRef.current) return;
-    const target = Number(rulePrice.replace(/,/g, '').trim());
+    const target = parseStrictDecimal(rulePrice);
     if (!Number.isFinite(target) || target <= 0 || target > 10_000_000) {
       setRuleStatusMsg('请输入 0 至 10,000,000 之间的有效预警目标价格');
       return;

@@ -1,11 +1,16 @@
 import { StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
+import { sanitizeUiErrorText } from './bridge/formatZh';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
 import { lazyWithRetry } from './design-system/lazyWithRetry';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('unhandledrejection', (event) => {
-    console.error('[BCM unhandledrejection]', event.reason);
+    const raw =
+      event.reason instanceof Error
+        ? event.reason.stack || event.reason.message
+        : String(event.reason ?? '');
+    console.error('[BCM unhandledrejection]', sanitizeUiErrorText(raw));
   });
 }
 

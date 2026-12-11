@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { formatUserErrorZh } from '../bridge/formatZh';
+import { formatUserErrorZh, sanitizeUiErrorText } from '../bridge/formatZh';
 import {
   getActiveRuntimeStorageProfile,
   getProfileScopedStorageKey,
@@ -76,7 +76,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
-    console.error('[BCM ErrorBoundary]', error, info.componentStack);
+    const rawErr =
+      error instanceof Error ? error.stack || error.message : String(error ?? '');
+    const safeErr = sanitizeUiErrorText(rawErr);
+    const safeStack = info.componentStack ? sanitizeUiErrorText(info.componentStack) : '';
+    console.error('[BCM ErrorBoundary]', safeErr, safeStack);
   }
 
   private handleRetry = (): void => {

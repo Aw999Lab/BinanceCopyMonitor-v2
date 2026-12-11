@@ -11,7 +11,7 @@ import {
   formatTimeZh,
   getSignedDisplayTone,
   isFiniteNumber,
-  stripThousandCommas,
+  parseDecimalOrScientificInput,
 } from '../../utils/priceFormat';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { normalizeAllowedExternalUrl } from '../../utils/url';
@@ -75,9 +75,8 @@ const MEME_RESET_CAP_SPEC: MemeNumericSpec = {
 };
 
 function parseMemeBoundedNumber(raw: string, spec: MemeNumericSpec): number | string {
-  const normalized = stripThousandCommas(raw);
-  const parsed = Number(normalized);
-  if (!normalized || !Number.isFinite(parsed)) {
+  const parsed = parseDecimalOrScientificInput(raw);
+  if (!Number.isFinite(parsed)) {
     return `「${spec.label}」请输入有效数字（允许范围 ${spec.min} ~ ${spec.max}）`;
   }
   if (spec.integer && !Number.isInteger(parsed)) {

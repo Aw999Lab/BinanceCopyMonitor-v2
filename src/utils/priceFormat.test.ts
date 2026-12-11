@@ -15,6 +15,8 @@ import {
   formatTimeZh,
   isDisplayNegative,
   isFiniteNumber,
+  parseDecimalOrScientificInput,
+  parseStrictDecimal,
   smartPriceDecimals,
   toFiniteNumber,
 } from './priceFormat';
@@ -173,5 +175,22 @@ describe('priceFormat', () => {
       dateToTimeSpy.mockRestore();
       dateToLocaleSpy.mockRestore();
     }
+  });
+
+  it('strictly parses decimal inputs while rejecting comma decimals and hex/scientific literals (#544)', () => {
+    expect(parseStrictDecimal('15,000')).toBe(15000);
+    expect(parseStrictDecimal('15,000.')).toBe(15000);
+    expect(parseStrictDecimal(' 1,234.56 ')).toBe(1234.56);
+    expect(parseStrictDecimal('0.0001')).toBe(0.0001);
+    expect(parseStrictDecimal('.5')).toBe(0.5);
+
+    for (const bad of ['100,5', '0x10', '0b10', '0o10', '1e3', 'Infinity', '', '   ', '12px']) {
+      expect(Number.isNaN(parseStrictDecimal(bad)), bad).toBe(true);
+    }
+
+    expect(parseDecimalOrScientificInput('1,000')).toBe(1000);
+    expect(parseDecimalOrScientificInput('1e20')).toBe(1e20);
+    expect(Number.isNaN(parseDecimalOrScientificInput('100,5'))).toBe(true);
+    expect(Number.isNaN(parseDecimalOrScientificInput('0x10'))).toBe(true);
   });
 });
