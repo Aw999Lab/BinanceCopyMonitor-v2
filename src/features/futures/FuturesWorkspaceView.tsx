@@ -602,13 +602,10 @@ function syncCanvasSize(
       : Math.max(1, Math.round(height * safeDpr));
   if (cvs.width !== targetW) cvs.width = targetW;
   if (cvs.height !== targetH) cvs.height = targetH;
-  const hasExplicitPixels =
-    Boolean(pixelWidth && Number.isFinite(pixelWidth) && pixelWidth > 0 && width > 0) &&
-    Boolean(pixelHeight && Number.isFinite(pixelHeight) && pixelHeight > 0 && height > 0);
   return {
     safeDpr,
-    scaleX: hasExplicitPixels ? cvs.width / width : safeDpr,
-    scaleY: hasExplicitPixels ? cvs.height / height : safeDpr,
+    scaleX: width > 0 ? cvs.width / width : safeDpr,
+    scaleY: height > 0 ? cvs.height / height : safeDpr,
   };
 }
 
@@ -620,17 +617,18 @@ function prepareHiDpiCanvas(
   dpr: number,
   pixelWidth?: number,
   pixelHeight?: number,
-) {
-  const { scaleX, scaleY } = syncCanvasSize(cvs, width, height, dpr, pixelWidth, pixelHeight);
+): { safeDpr: number; scaleX: number; scaleY: number } {
+  const dims = syncCanvasSize(cvs, width, height, dpr, pixelWidth, pixelHeight);
   if (typeof ctx.setTransform === 'function') {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (typeof ctx.clearRect === 'function') {
       ctx.clearRect(0, 0, cvs.width, cvs.height);
     }
-    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+    ctx.setTransform(dims.scaleX, 0, 0, dims.scaleY, 0, 0);
   } else if (typeof ctx.clearRect === 'function') {
     ctx.clearRect(0, 0, width, height);
   }
+  return dims;
 }
 
 function drawRoundedPillFrame(
@@ -642,18 +640,41 @@ function drawRoundedPillFrame(
   r: number,
   bg: string,
   border: string,
+  scaleX = 1,
+  scaleY = 1,
 ) {
+  const safeScaleX = Number.isFinite(scaleX) && scaleX > 0 ? scaleX : 1;
+  const safeScaleY = Number.isFinite(scaleY) && scaleY > 0 ? scaleY : 1;
+  const bx = snapToDevicePixel(x, safeScaleX);
+  const by = snapToDevicePixel(y, safeScaleY);
+  const bw = Math.max(1 / safeScaleX, snapToDevicePixel(x + w, safeScaleX) - bx);
+  const bh = Math.max(1 / safeScaleY, snapToDevicePixel(y + h, safeScaleY) - by);
+  const oddStrokeX = Math.round(safeScaleX) % 2 === 1;
+  const oddStrokeY = Math.round(safeScaleY) % 2 === 1;
+  const sx = oddStrokeX ? bx + 0.5 / safeScaleX : bx;
+  const sy = oddStrokeY ? by + 0.5 / safeScaleY : by;
+  const sw = oddStrokeX ? Math.max(1 / safeScaleX, bw - 1 / safeScaleX) : bw;
+  const sh = oddStrokeY ? Math.max(1 / safeScaleY, bh - 1 / safeScaleY) : bh;
   ctx.fillStyle = bg;
   ctx.strokeStyle = border;
   ctx.lineWidth = 1;
   if (typeof ctx.roundRect === 'function') {
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, h, r);
-    ctx.fill();
-    ctx.stroke();
+    if (!oddStrokeX && !oddStrokeY) {
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, r);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, r);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.roundRect(sx, sy, sw, sh, r);
+      ctx.stroke();
+    }
   } else {
-    ctx.fillRect(x, y, w, h);
-    ctx.strokeRect(x, y, w, h);
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeRect(sx, sy, sw, sh);
   }
 }
 
@@ -2595,6 +2616,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
   const touchDragRef = useRef<{
     active: boolean;
+    source: 'touch' | 'pointer';
     mode: 'pan' | 'pinch' | 'crosshair';
     startX: number;
     startY: number;
@@ -2604,6 +2626,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     moved: boolean;
   }>({
     active: false,
+    source: 'touch',
     mode: 'pan',
     startX: 0,
     startY: 0,
@@ -2613,6 +2636,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     moved: false,
   });
   const touchLongPressTimerRef = useRef<number | null>(null);
+  const lastTouchInteractionAtRef = useRef<number>(0);
+  const activeTouchPointersRef = useRef<Map<number, { clientX: number; clientY: number }>>(new Map());
   const [fontReadySeq, setFontReadySeq] = useState(0);
   const [ohlcHudHeight, setOhlcHudHeight] = useState<number>(0);
   const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
@@ -2631,6 +2656,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   panOffsetRef.current = panOffset;
   const hoverIdxRef = useRef<number | null>(hoverIdx);
   hoverIdxRef.current = hoverIdx;
+  const hoverYRef = useRef<number | null>(hoverY);
+  hoverYRef.current = hoverY;
+  const crosshairEnabledRef = useRef<boolean>(crosshairEnabled);
+  crosshairEnabledRef.current = crosshairEnabled;
+  const hoveringPriceAxisRef = useRef<boolean>(hoveringPriceAxis);
+  hoveringPriceAxisRef.current = hoveringPriceAxis;
   const hoverSourceRef = useRef<'mouse' | 'keyboard'>('mouse');
   const priceScaleFactorRef = useRef<number>(priceScaleFactor);
   priceScaleFactorRef.current = priceScaleFactor;
@@ -2647,6 +2678,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     startY: number;
     startOffset: number;
     startYScale: number;
+    pointerId: number | null;
   }>({
     dragging: false,
     mode: 'pan',
@@ -2654,6 +2686,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     startY: 0,
     startOffset: 0,
     startYScale: 1,
+    pointerId: null,
   });
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
@@ -4050,7 +4083,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           updateSize(nextW, nextH, pixW, pixH);
         });
       });
-      observer.observe(cvs);
+      try {
+        observer.observe(cvs, { box: 'device-pixel-content-box' });
+      } catch {
+        observer.observe(cvs);
+      }
       const rect = cvs.getBoundingClientRect?.();
       updateSize(rect?.width || cvs.clientWidth || 0, rect?.height || cvs.clientHeight || 0);
       return () => {
@@ -4080,6 +4117,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let rafId: number | null = null;
     const measure = () => {
       const h = Math.round(hud.getBoundingClientRect().height || hud.clientHeight || 0);
+      if (h <= 0) return;
       setOhlcHudHeight((prev) => (prev === h ? prev : h));
     };
     measure();
@@ -4107,11 +4145,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let removeMediaListeners: Array<() => void> = [];
+    let subscribedRawDpr: number | null = null;
 
-    const syncDpr = () => {
-      const next = getClampedDevicePixelRatio();
-      setDevicePixelRatio((prev) => (prev === next ? prev : next));
-    };
+    const readRawDpr = () =>
+      Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
 
     const addMqlListener = (query: string, onChange: () => void): MediaQueryList | null => {
       const mql = window.matchMedia(query);
@@ -4129,22 +4168,30 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const subscribeCurrentDpr = () => {
       for (const cleanup of removeMediaListeners) cleanup();
       removeMediaListeners = [];
+      const rawDpr = readRawDpr();
+      subscribedRawDpr = rawDpr;
       if (typeof window.matchMedia !== 'function') return;
-      const rawDpr =
-        Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-          ? window.devicePixelRatio
-          : 1;
       const handleDprChange = () => {
         syncDpr();
-        subscribeCurrentDpr();
       };
       const exactMql = addMqlListener(`(resolution: ${rawDpr}dppx)`, handleDprChange);
-      // Fractional Windows DPI (125%/150%/175%) can cause float64 vs CSS float32 mismatch where
-      // exact `(resolution: ...dppx)` initializes with `matches === false` and never fires change.
+      // Fractional Windows DPI (125%/150%/175%) or sub-0.5x browser zoom can cause float64 vs CSS float32
+      // mismatch where exact `(resolution: ...dppx)` initializes with `matches === false` and never fires change.
       if (exactMql && !exactMql.matches) {
-        const lo = Math.max(0.5, rawDpr - 0.01).toFixed(3);
-        const hi = (rawDpr + 0.01).toFixed(3);
+        const loVal = Math.max(0.05, rawDpr - 0.01);
+        const hiVal = Math.max(loVal + 0.005, rawDpr + 0.01);
+        const lo = loVal.toFixed(3);
+        const hi = hiVal.toFixed(3);
         addMqlListener(`(min-resolution: ${lo}dppx) and (max-resolution: ${hi}dppx)`, handleDprChange);
+      }
+    };
+
+    const syncDpr = () => {
+      const next = getClampedDevicePixelRatio();
+      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+      const rawDpr = readRawDpr();
+      if (subscribedRawDpr === null || Math.abs(rawDpr - subscribedRawDpr) > 1e-6) {
+        subscribeCurrentDpr();
       }
     };
 
@@ -4399,7 +4446,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const height = chartViewportSize?.height || cvs.clientHeight || getDefaultChartHeight();
       const dpr = devicePixelRatio;
       const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
-      prepareHiDpiCanvas(
+      const { scaleX, scaleY } = prepareHiDpiCanvas(
         cvs,
         ctx,
         width,
@@ -4422,13 +4469,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
-        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, dpr, 1);
+        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, scaleY, 1);
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(plotW, y);
         ctx.stroke();
       }
-      const plotWStroke = snapStrokeToDevicePixel(plotW, dpr, 1);
+      const plotWStroke = snapStrokeToDevicePixel(plotW, scaleX, 1);
       ctx.beginPath();
       ctx.moveTo(plotWStroke, 0);
       ctx.lineTo(plotWStroke, height);
@@ -4458,7 +4505,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const totalSlots = Math.max(1, drawBars.length);
       const slotW = candlePlotW / totalSlots;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, dpr);
+      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, scaleY);
 
       // Volume bars
       const maxVol = Math.max(1e-9, baseMaxVol);
@@ -4467,9 +4514,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bull = b.close >= b.open;
         const cx = i * slotW + slotW * 0.5;
         const vh = (b.volume / maxVol) * (volH - 8);
-        const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
-        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
-        const by = snapToDevicePixel(volBaseY - vh, dpr);
+        const bx = snapToDevicePixel(cx - bodyW / 2, scaleX);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, scaleX) - bx));
+        const by = snapToDevicePixel(volBaseY - vh, scaleY);
         const bh = Math.max(0, volBaseY - by);
         ctx.fillStyle = bull ? 'rgba(14, 203, 129,0.38)' : 'rgba(246,70,93,0.38)';
         ctx.fillRect(bx, by, bw, bh);
@@ -4505,9 +4552,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bull = b.close >= b.open;
         const color = bull ? '#0ECB81' : '#F6465D';
         const cx = i * slotW + slotW * 0.5;
-        const cxStroke = snapStrokeToDevicePixel(cx, dpr, 1);
-        const yHigh = snapToDevicePixel(priceToY(b.high), dpr);
-        const yLow = snapToDevicePixel(priceToY(b.low), dpr);
+        const cxStroke = snapStrokeToDevicePixel(cx, scaleX, 1);
+        const yHigh = snapToDevicePixel(priceToY(b.high), scaleY);
+        const yLow = snapToDevicePixel(priceToY(b.low), scaleY);
         const yOpen = priceToY(b.open);
         const yClose = priceToY(b.close);
         ctx.strokeStyle = color;
@@ -4519,10 +4566,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.stroke();
         const rawTop = Math.min(yOpen, yClose);
         const rawBot = Math.max(yOpen, yClose);
-        const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
-        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
-        const by = snapToDevicePixel(rawTop, dpr);
-        const bh = Math.max(1.5, snapToDevicePixel(rawBot, dpr) - by);
+        const bx = snapToDevicePixel(cx - bodyW / 2, scaleX);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, scaleX) - bx));
+        const by = snapToDevicePixel(rawTop, scaleY);
+        const bh = Math.max(1.5, snapToDevicePixel(rawBot, scaleY) - by);
         ctx.fillRect(bx, by, bw, bh);
         obstacles.push({
           x1: bx - 2,
@@ -4626,7 +4673,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
             const clampedEntryY = snapStrokeToDevicePixel(
               Math.min(plotBot, Math.max(topPad, entryY)),
-              dpr,
+              scaleY,
               1.5,
             );
             const entryLineColor = line.isBenchmark
@@ -4684,7 +4731,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
               const clampedLiqY = snapStrokeToDevicePixel(
                 Math.min(plotBot, Math.max(topPad, liqY)),
-                dpr,
+                scaleY,
                 1.25,
               );
               const liqColor = isLight ? '#D9381E' : '#FF693D';
@@ -4747,16 +4794,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           for (const pill of pills) {
             ctx.save();
             if (pill.leaderX !== null) {
+              const lx = snapStrokeToDevicePixel(pill.leaderX, scaleX, 1);
               ctx.setLineDash([2, 2]);
               ctx.strokeStyle = pill.borderColor;
               ctx.lineWidth = 1;
               ctx.beginPath();
-              ctx.moveTo(pill.leaderX, pill.leaderFromY);
-              ctx.lineTo(pill.leaderX, pill.leaderToY);
+              ctx.moveTo(lx, snapToDevicePixel(pill.leaderFromY, scaleY));
+              ctx.lineTo(lx, snapToDevicePixel(pill.leaderToY, scaleY));
               ctx.stroke();
               ctx.setLineDash([]);
             }
-            drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
+            drawRoundedPillFrame(
+              ctx,
+              pill.x,
+              pill.y,
+              pill.w,
+              pill.h,
+              4,
+              pill.bgColor,
+              pill.borderColor,
+              scaleX,
+              scaleY,
+            );
             ctx.font = canvasFont(11);
             ctx.fillStyle = pill.textColor;
             ctx.fillText(pill.text, pill.textX, pill.textY);
@@ -4812,25 +4871,34 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const isLight = settings.theme === 'Light';
       const dpr = devicePixelRatio;
+      const width = chartViewportSize?.width || cvs.clientWidth || 760;
+      const height = chartViewportSize?.height || cvs.clientHeight || getDefaultChartHeight();
+      const scaleX = width > 0 && cvs.width > 0 ? cvs.width / width : dpr;
+      const scaleY = height > 0 && cvs.height > 0 ? cvs.height / height : dpr;
       const { plotW, candlePlotW, topPad, volH, plotH, plotBot, bottomBadgePad, priceToY } =
         chartScale;
       const slotW = candlePlotW / visibleBarsCount;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, dpr);
+      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, scaleY);
+      const plotWStroke = snapStrokeToDevicePixel(plotW, scaleX, 1);
       const idx = visibleBarsCount - 1;
       const cx = idx * slotW + slotW * 0.5;
       const prevIdx = idx > 0 ? idx - 1 : idx;
       const prevCx = prevIdx * slotW + slotW * 0.5;
-      // Include previous bar slot when idx > 0 so [prevCx, cx] MA tail segments never clip mid-line
-      const slotLeft = Math.max(0, Math.floor((prevCx - bodyW / 2 - 1) * dpr) / dpr);
+      // Include previous bar slot when idx > 0 so [prevCx, cx] MA tail segments never clip mid-line,
+      // and snap clip bounds to the exact active canvas transform scale with margin for stroke widths.
+      const slotLeft = Math.max(0, Math.floor((prevCx - bodyW / 2 - 1.5) * scaleX) / scaleX);
       const slotRight = Math.min(
-        Math.floor(plotW * dpr) / dpr,
-        Math.ceil((cx + bodyW / 2 + 1) * dpr) / dpr,
+        Math.floor((plotWStroke - 0.5) * scaleX) / scaleX,
+        Math.ceil((cx + bodyW / 2 + 1.5) * scaleX) / scaleX,
       );
-      const slotClearW = Math.max(2 / dpr, slotRight - slotLeft);
-      const clipTop = Math.floor(topPad * dpr) / dpr;
-      const clipBot = Math.ceil((plotBot + bottomBadgePad + volH) * dpr) / dpr;
-      const clipH = Math.max(1 / dpr, clipBot - clipTop);
+      const slotClearW = Math.max(2 / scaleX, slotRight - slotLeft);
+      const clipTop = Math.max(0, Math.floor((topPad - 2) * scaleY) / scaleY);
+      const clipBot = Math.min(
+        Math.ceil(height * scaleY) / scaleY,
+        Math.ceil((plotBot + bottomBadgePad + volH + 2) * scaleY) / scaleY,
+      );
+      const clipH = Math.max(1 / scaleY, clipBot - clipTop);
 
       ctx.save();
       if (typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
@@ -4849,7 +4917,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
-        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, dpr, 1);
+        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, scaleY, 1);
         ctx.beginPath();
         ctx.moveTo(slotLeft, y);
         ctx.lineTo(slotLeft + slotClearW, y);
@@ -4863,7 +4931,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
             const clampedEntryY = snapStrokeToDevicePixel(
               Math.min(plotBot, Math.max(topPad, entryY)),
-              dpr,
+              scaleY,
               1.5,
             );
             ctx.save();
@@ -4883,7 +4951,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
               const clampedLiqY = snapStrokeToDevicePixel(
                 Math.min(plotBot, Math.max(topPad, liqY)),
-                dpr,
+                scaleY,
                 1.25,
               );
               ctx.save();
@@ -4905,7 +4973,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       let startBarIdx = prevIdx;
       while (
         startBarIdx > 0 &&
-        (startBarIdx - 0.5) * slotW + bodyW / 2 >= slotLeft - 0.5
+        (startBarIdx - 0.5) * slotW + bodyW / 2 >= slotLeft - 0.5 / scaleX
       ) {
         startBarIdx -= 1;
       }
@@ -4916,16 +4984,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bull = bar.close >= bar.open;
         const color = bull ? '#0ECB81' : '#F6465D';
         const vh = (bar.volume / safeMaxVol) * (volH - 8);
-        const bx = snapToDevicePixel(barCx - bodyW / 2, dpr);
-        const bw = Math.min(14, Math.max(2, snapToDevicePixel(barCx + bodyW / 2, dpr) - bx));
-        const vby = snapToDevicePixel(volBaseY - vh, dpr);
+        const bx = snapToDevicePixel(barCx - bodyW / 2, scaleX);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(barCx + bodyW / 2, scaleX) - bx));
+        const vby = snapToDevicePixel(volBaseY - vh, scaleY);
         const vbh = Math.max(0, volBaseY - vby);
         ctx.fillStyle = bull ? 'rgba(14, 203, 129,0.38)' : 'rgba(246,70,93,0.38)';
         ctx.fillRect(bx, vby, bw, vbh);
 
-        const barCxStroke = snapStrokeToDevicePixel(barCx, dpr, 1);
-        const yHigh = snapToDevicePixel(priceToY(bar.high), dpr);
-        const yLow = snapToDevicePixel(priceToY(bar.low), dpr);
+        const barCxStroke = snapStrokeToDevicePixel(barCx, scaleX, 1);
+        const yHigh = snapToDevicePixel(priceToY(bar.high), scaleY);
+        const yLow = snapToDevicePixel(priceToY(bar.low), scaleY);
         const yOpen = priceToY(bar.open);
         const yClose = priceToY(bar.close);
         ctx.strokeStyle = color;
@@ -4935,8 +5003,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.moveTo(barCxStroke, yHigh);
         ctx.lineTo(barCxStroke, yLow);
         ctx.stroke();
-        const bodyTop = snapToDevicePixel(Math.min(yOpen, yClose), dpr);
-        const bodyBot = snapToDevicePixel(Math.max(yOpen, yClose), dpr);
+        const bodyTop = snapToDevicePixel(Math.min(yOpen, yClose), scaleY);
+        const bodyBot = snapToDevicePixel(Math.max(yOpen, yClose), scaleY);
         ctx.fillRect(bx, bodyTop, bw, Math.max(1.5, bodyBot - bodyTop));
       }
 
@@ -4987,16 +5055,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (pill.x - 2 <= slotLeft + slotClearW && pill.x + pill.w + 2 >= slotLeft) {
             ctx.save();
             if (pill.leaderX !== null) {
+              const lx = snapStrokeToDevicePixel(pill.leaderX, scaleX, 1);
               ctx.setLineDash([2, 2]);
               ctx.strokeStyle = pill.borderColor;
               ctx.lineWidth = 1;
               ctx.beginPath();
-              ctx.moveTo(pill.leaderX, pill.leaderFromY);
-              ctx.lineTo(pill.leaderX, pill.leaderToY);
+              ctx.moveTo(lx, snapToDevicePixel(pill.leaderFromY, scaleY));
+              ctx.lineTo(lx, snapToDevicePixel(pill.leaderToY, scaleY));
               ctx.stroke();
               ctx.setLineDash([]);
             }
-            drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
+            drawRoundedPillFrame(
+              ctx,
+              pill.x,
+              pill.y,
+              pill.w,
+              pill.h,
+              4,
+              pill.bgColor,
+              pill.borderColor,
+              scaleX,
+              scaleY,
+            );
             ctx.font = canvasFont(11);
             ctx.fillStyle = pill.textColor;
             ctx.fillText(pill.text, pill.textX, pill.textY);
@@ -5076,7 +5156,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         getDefaultChartHeight();
       const dpr = devicePixelRatio;
       const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
-      prepareHiDpiCanvas(
+      const { scaleX, scaleY } = prepareHiDpiCanvas(
         cvs,
         ctx,
         width,
@@ -5108,17 +5188,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         measureTextWidth: (text) => ctx.measureText(text).width,
       });
 
+      const snappedPlotW = snapToDevicePixel(plotW, scaleX);
+      const snappedCandlePlotW = snapToDevicePixel(candlePlotW, scaleX);
       for (const rect of underlayLiq.bandRects) {
+        const bandTop = snapToDevicePixel(rect.clampedTop, scaleY);
+        const bandBot = snapToDevicePixel(rect.clampedBot, scaleY);
+        const bandH = Math.max(1 / scaleY, bandBot - bandTop);
         ctx.fillStyle = rect.fillStyle;
-        ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
+        ctx.fillRect(0, bandTop, snappedPlotW, bandH);
 
+        const lineW = rect.isHovered ? 1.25 : 1;
+        const centerYStroke = snapStrokeToDevicePixel(rect.centerY, scaleY, lineW);
         ctx.save();
         ctx.setLineDash([3, 3]);
         ctx.strokeStyle = rect.guideColor;
-        ctx.lineWidth = rect.isHovered ? 1.25 : 1;
+        ctx.lineWidth = lineW;
         ctx.beginPath();
-        ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
-        ctx.lineTo(plotW, rect.centerY);
+        ctx.moveTo(rect.isHovered ? 0 : snappedCandlePlotW, centerYStroke);
+        ctx.lineTo(snappedPlotW, centerYStroke);
         ctx.stroke();
         ctx.restore();
       }
@@ -5157,7 +5244,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         getDefaultChartHeight();
       const dpr = devicePixelRatio;
       const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
-      prepareHiDpiCanvas(
+      const { scaleX, scaleY } = prepareHiDpiCanvas(
         cvs,
         ctx,
         width,
@@ -5190,7 +5277,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
       if (livePriceY !== null) {
-        const livePriceYStroke = snapStrokeToDevicePixel(livePriceY, dpr, 1);
+        const livePriceYStroke = snapStrokeToDevicePixel(livePriceY, scaleY, 1);
         ctx.save();
         ctx.setLineDash([2, 3]);
         ctx.strokeStyle = livePriceColor;
@@ -5219,16 +5306,31 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           measureTextWidth: (text) => ctx.measureText(text).width,
         });
         // Draw right-gutter pills on overlay layer (band rectangles live on underlayCanvasRef behind candles)
+        const snappedGuideLeft = snapToDevicePixel(candlePlotW, scaleX);
         for (const pill of overlayLiq.pills) {
           ctx.save();
           ctx.strokeStyle = pill.borderColor;
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.moveTo(candlePlotW, pill.guideY);
-          ctx.lineTo(pill.x, pill.y + pill.h / 2);
+          ctx.moveTo(snappedGuideLeft, snapStrokeToDevicePixel(pill.guideY, scaleY, 1));
+          ctx.lineTo(
+            snapStrokeToDevicePixel(pill.x, scaleX, 1),
+            snapStrokeToDevicePixel(pill.y + pill.h / 2, scaleY, 1),
+          );
           ctx.stroke();
 
-          drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
+          drawRoundedPillFrame(
+            ctx,
+            pill.x,
+            pill.y,
+            pill.w,
+            pill.h,
+            4,
+            pill.bgColor,
+            pill.borderColor,
+            scaleX,
+            scaleY,
+          );
           ctx.fillStyle = pill.textColor;
           ctx.fillText(pill.text, pill.textX, pill.textY, Math.max(20, pill.w - 6));
           ctx.restore();
@@ -5267,7 +5369,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       for (const tag of adjustedAxisTags) {
         ctx.save();
-        drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
+        drawRoundedPillFrame(
+          ctx,
+          tag.x,
+          tag.y,
+          tag.w,
+          tag.h,
+          3,
+          tag.bgColor,
+          tag.borderColor,
+          scaleX,
+          scaleY,
+        );
         ctx.font = canvasFont(10);
         ctx.fillStyle = tag.textColor;
         ctx.fillText(tag.text, tag.textX, tag.textY, Math.max(20, tag.w - 4));
@@ -5276,8 +5389,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Last price right-axis badge (WCAG AA >= 4.5:1 text contrast on both dark & light badges)
       if (livePriceY !== null) {
+        const badgeLeft = snapToDevicePixel(plotW + 2, scaleX);
+        const badgeRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
+        const badgeTop = snapToDevicePixel(livePriceY - 9, scaleY);
+        const badgeBot = snapToDevicePixel(livePriceY + 9, scaleY);
         ctx.fillStyle = livePriceColor;
-        ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
+        ctx.fillRect(
+          badgeLeft,
+          badgeTop,
+          Math.max(1, badgeRight - badgeLeft),
+          Math.max(1, badgeBot - badgeTop),
+        );
         ctx.fillStyle = '#0B0E11';
         drawFittedAxisText(
           ctx,
@@ -5299,8 +5421,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         hoverY !== null
       ) {
         const slotW = candlePlotW / visibleBarsCount;
-        const cx = snapStrokeToDevicePixel(hoverIdx * slotW + slotW * 0.5, dpr, 1);
-        const cy = snapStrokeToDevicePixel(Math.min(plotBot, Math.max(topPad, hoverY)), dpr, 1);
+        const cx = snapStrokeToDevicePixel(hoverIdx * slotW + slotW * 0.5, scaleX, 1);
+        const cy = snapStrokeToDevicePixel(Math.min(plotBot, Math.max(topPad, hoverY)), scaleY, 1);
         ctx.save();
         ctx.setLineDash([4, 4]);
         ctx.strokeStyle = 'rgba(146,154,165,0.6)';
@@ -5316,8 +5438,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const hoverPrice = maxP - ((cy - topPad) / Math.max(1, plotH)) * (maxP - minP);
         if (Number.isFinite(hoverPrice) && hoverPrice > 0) {
           const pillY = Math.min(plotBot - 9, Math.max(topPad + 9, cy));
+          const pLeft = snapToDevicePixel(plotW + 2, scaleX);
+          const pRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
+          const pTop = snapToDevicePixel(pillY - 9, scaleY);
+          const pBot = snapToDevicePixel(pillY + 9, scaleY);
           ctx.fillStyle = isLight ? '#474D57' : '#363C47';
-          ctx.fillRect(plotW + 2, pillY - 9, axisW - 4, 18);
+          ctx.fillRect(pLeft, pTop, Math.max(1, pRight - pLeft), Math.max(1, pBot - pTop));
           ctx.fillStyle = '#FFFFFF';
           drawFittedAxisText(
             ctx,
@@ -5337,10 +5463,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
           const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
           const ty = plotBot + bottomBadgePad + volH + 1;
+          const tLeft = snapToDevicePixel(tx, scaleX);
+          const tRight = snapToDevicePixel(tx + tw, scaleX);
+          const tTop = snapToDevicePixel(ty, scaleY);
+          const tBot = snapToDevicePixel(ty + 15, scaleY);
           ctx.fillStyle = isLight ? '#474D57' : '#363C47';
-          ctx.fillRect(tx, ty, tw, 15);
+          ctx.fillRect(tLeft, tTop, Math.max(1, tRight - tLeft), Math.max(1, tBot - tTop));
           ctx.fillStyle = '#FFFFFF';
-          ctx.fillText(timeText, tx + 5, ty + 11);
+          ctx.fillText(timeText, tLeft + 5, tTop + 11);
         }
         ctx.restore();
       }
@@ -5653,6 +5783,247 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       cleanupDragRef.current?.();
     };
   }, []);
+
+  const updateChartHover = (clientX: number, clientY: number, el: HTMLElement) => {
+    hoverSourceRef.current = 'mouse';
+    const rect = (canvasRef.current ?? el).getBoundingClientRect();
+    const plotW = Math.max(120, rect.width - 72);
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const relX = clientX - rect.left;
+    const relY = Number.isFinite(clientY) ? clientY - rect.top : rect.height * 0.5;
+    const onAxis = relX > plotW;
+    if (onAxis !== hoveringPriceAxisRef.current) {
+      setHoveringPriceAxis(onAxis);
+    }
+    const barsLen = visibleBarsRef.current.length;
+    if (relX >= 0 && relX <= candlePlotW && barsLen > 0) {
+      const idx = Math.min(barsLen - 1, Math.max(0, Math.floor((relX / candlePlotW) * barsLen)));
+      if (idx !== hoverIdxRef.current) {
+        setHoverIdx(idx);
+      }
+      if (hoverYRef.current === null || Math.abs(hoverYRef.current - relY) >= 2) {
+        setHoverY(relY);
+      }
+    } else if (hoverIdxRef.current !== null || hoverYRef.current !== null) {
+      setHoverIdx(null);
+      setHoverY(null);
+    }
+  };
+
+  const applyChartDragMove = (clientX: number, clientY: number) => {
+    if (!dragRef.current.dragging) return;
+    if (dragRef.current.mode === 'y-zoom') {
+      const dy = dragRef.current.startY - clientY;
+      const nextScale = dragRef.current.startYScale * Math.exp(dy / 140);
+      setPriceScaleFactor(Math.min(4, Math.max(0.25, Number(nextScale.toFixed(3)))));
+      return;
+    }
+    const barLen = Math.min(klinesLengthRef.current, visibleCountRef.current);
+    if (barLen <= 0) return;
+    const rect = (canvasRef.current ?? chartContainerRef.current)?.getBoundingClientRect();
+    const plotW = Math.max(120, (rect?.width ?? 760) - 72);
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const dx = clientX - dragRef.current.startX;
+    const barShift = Math.round((dx / candlePlotW) * barLen);
+    const maxOff = Math.max(0, klinesLengthRef.current - visibleCountRef.current);
+    setPanOffset(Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)));
+  };
+
+  const startChartDrag = (
+    clientX: number,
+    clientY: number,
+    targetEl: HTMLElement,
+    pointerId: number | null,
+  ) => {
+    cleanupDragRef.current?.();
+    const initRect = (canvasRef.current ?? targetEl).getBoundingClientRect();
+    const initPlotW = Math.max(120, initRect.width - 72);
+    const isPriceAxisDrag = clientX - initRect.left > initPlotW;
+    if (pointerId !== null) {
+      try {
+        targetEl.setPointerCapture?.(pointerId);
+      } catch {
+        // Ignore environments without pointer capture support
+      }
+    }
+    dragRef.current = {
+      dragging: true,
+      mode: isPriceAxisDrag ? 'y-zoom' : 'pan',
+      startX: clientX,
+      startY: clientY,
+      startOffset: panOffsetRef.current,
+      startYScale: priceScaleFactorRef.current,
+      pointerId,
+    };
+    const handleWinMove = (ev: MouseEvent) => {
+      applyChartDragMove(ev.clientX, ev.clientY);
+    };
+    const handleWinPointerUp = (ev: PointerEvent) => {
+      if (pointerId === null || ev.pointerId === pointerId) {
+        stopDrag();
+      }
+    };
+    const stopDrag = () => {
+      dragRef.current.dragging = false;
+      dragRef.current.pointerId = null;
+      if (pointerId !== null) {
+        try {
+          if (targetEl.hasPointerCapture?.(pointerId)) {
+            targetEl.releasePointerCapture?.(pointerId);
+          }
+        } catch {
+          // Ignore release errors when pointer already detached
+        }
+      }
+      window.removeEventListener('mousemove', handleWinMove);
+      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('pointerup', handleWinPointerUp);
+      window.removeEventListener('pointercancel', handleWinPointerUp);
+      window.removeEventListener('blur', stopDrag);
+      window.removeEventListener('contextmenu', stopDrag);
+      if (cleanupDragRef.current === stopDrag) {
+        cleanupDragRef.current = null;
+      }
+    };
+    cleanupDragRef.current = stopDrag;
+    if (pointerId === null) {
+      window.addEventListener('mousemove', handleWinMove);
+      window.addEventListener('mouseup', stopDrag);
+    } else {
+      window.addEventListener('pointerup', handleWinPointerUp);
+      window.addEventListener('pointercancel', handleWinPointerUp);
+    }
+    window.addEventListener('blur', stopDrag);
+    window.addEventListener('contextmenu', stopDrag);
+  };
+
+  const handleTouchLikeStart = (
+    points: ReadonlyArray<{ clientX: number; clientY?: number }>,
+    targetEl: HTMLElement,
+    source: 'touch' | 'pointer',
+  ) => {
+    if (touchLongPressTimerRef.current !== null) {
+      window.clearTimeout(touchLongPressTimerRef.current);
+      touchLongPressTimerRef.current = null;
+    }
+    if (points.length === 2) {
+      const dx = points[0].clientX - points[1].clientX;
+      const dy = (points[0].clientY ?? 0) - (points[1].clientY ?? 0);
+      setHoverIdx(null);
+      setHoverY(null);
+      touchDragRef.current = {
+        active: true,
+        source,
+        mode: 'pinch',
+        startX: 0,
+        startY: 0,
+        startOffset: panOffsetRef.current,
+        startDist: Math.max(10, Math.hypot(dx, dy)),
+        startVisibleCount: visibleCountRef.current,
+        moved: false,
+      };
+      return;
+    }
+    if (points.length !== 1) {
+      touchDragRef.current.active = false;
+      return;
+    }
+    const touch = points[0];
+    const rect = (canvasRef.current ?? targetEl).getBoundingClientRect();
+    const plotW = Math.max(120, rect.width - 72);
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const relX = touch.clientX - rect.left;
+    const touchY = Number.isFinite(touch.clientY) ? (touch.clientY as number) : rect.height * 0.5;
+    const relY = Number.isFinite(touch.clientY) ? touchY - rect.top : rect.height * 0.5;
+    const barsLen = visibleBarsRef.current.length;
+    if (crosshairEnabledRef.current && relX >= 0 && relX <= candlePlotW && barsLen > 0) {
+      hoverSourceRef.current = 'mouse';
+      const idx = Math.min(barsLen - 1, Math.max(0, Math.floor((relX / candlePlotW) * barsLen)));
+      setHoverIdx(idx);
+      setHoverY(relY);
+    }
+    touchDragRef.current = {
+      active: true,
+      source,
+      mode: 'pan',
+      startX: touch.clientX,
+      startY: Number.isFinite(touch.clientY) ? (touch.clientY as number) : 0,
+      startOffset: panOffsetRef.current,
+      startDist: 0,
+      startVisibleCount: visibleCountRef.current,
+      moved: false,
+    };
+    if (typeof window !== 'undefined') {
+      touchLongPressTimerRef.current = window.setTimeout(() => {
+        touchLongPressTimerRef.current = null;
+        if (touchDragRef.current.active && !touchDragRef.current.moved) {
+          touchDragRef.current.mode = 'crosshair';
+        }
+      }, 250);
+    }
+  };
+
+  const handleTouchLikeMove = (
+    points: ReadonlyArray<{ clientX: number; clientY?: number }>,
+    targetEl: HTMLElement,
+  ) => {
+    if (!touchDragRef.current.active) return;
+    if (touchDragRef.current.mode === 'pinch') {
+      if (points.length !== 2) return;
+      const dx = points[0].clientX - points[1].clientX;
+      const dy = (points[0].clientY ?? 0) - (points[1].clientY ?? 0);
+      const dist = Math.max(10, Math.hypot(dx, dy));
+      const ratio = touchDragRef.current.startDist / dist;
+      setVisibleCount(
+        Math.min(500, Math.max(8, Math.round(touchDragRef.current.startVisibleCount * ratio))),
+      );
+      return;
+    }
+    const barsLen = visibleBarsRef.current.length;
+    if (points.length !== 1 || barsLen === 0) return;
+    const touch = points[0];
+    const rect = (canvasRef.current ?? targetEl).getBoundingClientRect();
+    const plotW = Math.max(120, rect.width - 72);
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const relX = touch.clientX - rect.left;
+    const relY = Number.isFinite(touch.clientY) ? (touch.clientY as number) - rect.top : rect.height * 0.5;
+    if (crosshairEnabledRef.current && relX >= 0 && relX <= candlePlotW) {
+      hoverSourceRef.current = 'mouse';
+      const idx = Math.min(barsLen - 1, Math.max(0, Math.floor((relX / candlePlotW) * barsLen)));
+      setHoverIdx(idx);
+      setHoverY(relY);
+    }
+    const dx = touch.clientX - touchDragRef.current.startX;
+    const dy = (Number.isFinite(touch.clientY) ? (touch.clientY as number) : 0) - touchDragRef.current.startY;
+    if (!touchDragRef.current.moved && Math.hypot(dx, dy) > 6) {
+      touchDragRef.current.moved = true;
+      if (touchLongPressTimerRef.current !== null) {
+        window.clearTimeout(touchLongPressTimerRef.current);
+        touchLongPressTimerRef.current = null;
+      }
+    }
+    if (touchDragRef.current.mode === 'crosshair') {
+      return;
+    }
+    const barShift = Math.round((dx / candlePlotW) * barsLen);
+    const maxOff = Math.max(0, klinesLengthRef.current - visibleCountRef.current);
+    setPanOffset(Math.min(maxOff, Math.max(0, touchDragRef.current.startOffset + barShift)));
+  };
+
+  const handleTouchLikeEnd = (remainingCount: number, isCancel: boolean) => {
+    if (touchLongPressTimerRef.current !== null) {
+      window.clearTimeout(touchLongPressTimerRef.current);
+      touchLongPressTimerRef.current = null;
+    }
+    if (touchDragRef.current.mode === 'pinch' && remainingCount < 2) {
+      touchDragRef.current.active = false;
+    }
+    if (isCancel || remainingCount === 0) {
+      touchDragRef.current.active = false;
+      setHoverIdx(null);
+      setHoverY(null);
+    }
+  };
 
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -6110,9 +6481,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               className="futures-chart-interactive"
               onBlur={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  setHoverIdx(null);
-                  setHoverY(null);
+                  cleanupDragRef.current?.();
+                  activeTouchPointersRef.current.clear();
+                  handleTouchLikeEnd(0, true);
                 }
+              }}
+              onContextMenu={() => {
+                cleanupDragRef.current?.();
               }}
               style={{
                 position: 'relative',
@@ -6132,53 +6507,150 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   setPriceScaleFactor(1);
                 }
               }}
+              onPointerDown={(e) => {
+                const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+                if (e.pointerType === 'touch') {
+                  lastTouchInteractionAtRef.current = Date.now();
+                  if (pid !== null) {
+                    activeTouchPointersRef.current.set(pid, {
+                      clientX: e.clientX,
+                      clientY: e.clientY,
+                    });
+                    try {
+                      e.currentTarget.setPointerCapture?.(pid);
+                    } catch {
+                      // Ignore environments without pointer capture support
+                    }
+                  }
+                  const pts =
+                    activeTouchPointersRef.current.size > 0
+                      ? Array.from(activeTouchPointersRef.current.values())
+                      : [{ clientX: e.clientX, clientY: e.clientY }];
+                  handleTouchLikeStart(pts, e.currentTarget, 'pointer');
+                  return;
+                }
+                if (e.button !== 0) {
+                  cleanupDragRef.current?.();
+                  return;
+                }
+                startChartDrag(e.clientX, e.clientY, e.currentTarget, pid);
+              }}
+              onPointerMove={(e) => {
+                const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+                if (e.pointerType === 'touch') {
+                  if (pid !== null && !activeTouchPointersRef.current.has(pid)) return;
+                  if (pid === null && !touchDragRef.current.active) return;
+                  lastTouchInteractionAtRef.current = Date.now();
+                  if (pid !== null) {
+                    activeTouchPointersRef.current.set(pid, {
+                      clientX: e.clientX,
+                      clientY: e.clientY,
+                    });
+                  }
+                  if (touchDragRef.current.source === 'pointer') {
+                    const pts =
+                      activeTouchPointersRef.current.size > 0
+                        ? Array.from(activeTouchPointersRef.current.values())
+                        : [{ clientX: e.clientX, clientY: e.clientY }];
+                    handleTouchLikeMove(pts, e.currentTarget);
+                  }
+                  return;
+                }
+                if (
+                  dragRef.current.dragging &&
+                  (dragRef.current.pointerId === null || dragRef.current.pointerId === pid)
+                ) {
+                  applyChartDragMove(e.clientX, e.clientY);
+                }
+                updateChartHover(e.clientX, e.clientY, e.currentTarget);
+              }}
+              onPointerUp={(e) => {
+                const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+                if (
+                  e.pointerType === 'touch' ||
+                  (pid !== null && activeTouchPointersRef.current.has(pid))
+                ) {
+                  lastTouchInteractionAtRef.current = Date.now();
+                  if (pid !== null) {
+                    activeTouchPointersRef.current.delete(pid);
+                    try {
+                      if (e.currentTarget.hasPointerCapture?.(pid)) {
+                        e.currentTarget.releasePointerCapture?.(pid);
+                      }
+                    } catch {
+                      // Ignore release errors
+                    }
+                  }
+                  if (touchDragRef.current.source === 'pointer') {
+                    handleTouchLikeEnd(activeTouchPointersRef.current.size, false);
+                  }
+                  return;
+                }
+                if (dragRef.current.pointerId === pid) {
+                  cleanupDragRef.current?.();
+                }
+              }}
+              onPointerCancel={(e) => {
+                const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+                if (
+                  e.pointerType === 'touch' ||
+                  (pid !== null && activeTouchPointersRef.current.has(pid))
+                ) {
+                  lastTouchInteractionAtRef.current = Date.now();
+                  if (pid !== null) {
+                    activeTouchPointersRef.current.delete(pid);
+                    try {
+                      if (e.currentTarget.hasPointerCapture?.(pid)) {
+                        e.currentTarget.releasePointerCapture?.(pid);
+                      }
+                    } catch {
+                      // Ignore release errors
+                    }
+                  }
+                  handleTouchLikeEnd(activeTouchPointersRef.current.size, true);
+                  return;
+                }
+                if (dragRef.current.pointerId === pid) {
+                  cleanupDragRef.current?.();
+                }
+                setHoverIdx(null);
+                setHoverY(null);
+                setHoveringPriceAxis(false);
+              }}
+              onLostPointerCapture={(e) => {
+                const rawPid = (e as unknown as { pointerId?: number }).pointerId;
+                const pid = typeof rawPid === 'number' ? rawPid : undefined;
+                if (pid !== undefined && activeTouchPointersRef.current.has(pid)) {
+                  lastTouchInteractionAtRef.current = Date.now();
+                  activeTouchPointersRef.current.delete(pid);
+                  handleTouchLikeEnd(activeTouchPointersRef.current.size, true);
+                } else if (pid === undefined && activeTouchPointersRef.current.size > 0) {
+                  lastTouchInteractionAtRef.current = Date.now();
+                  activeTouchPointersRef.current.clear();
+                  handleTouchLikeEnd(0, true);
+                }
+                if (
+                  dragRef.current.dragging &&
+                  (pid === undefined || dragRef.current.pointerId === pid)
+                ) {
+                  cleanupDragRef.current?.();
+                }
+              }}
+              onPointerLeave={(e) => {
+                if (e.pointerType === 'touch') return;
+                if (dragRef.current.dragging) return;
+                setHoverIdx(null);
+                setHoverY(null);
+                setHoveringPriceAxis(false);
+              }}
               onMouseDown={(e) => {
-                if (e.button !== 0) return;
-                cleanupDragRef.current?.();
-                const initRect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
-                const initPlotW = Math.max(120, initRect.width - 72);
-                const isPriceAxisDrag = e.clientX - initRect.left > initPlotW;
-                dragRef.current = {
-                  dragging: true,
-                  mode: isPriceAxisDrag ? 'y-zoom' : 'pan',
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  startOffset: panOffset,
-                  startYScale: priceScaleFactorRef.current,
-                };
-                const handleWinMove = (ev: MouseEvent) => {
-                  if (!dragRef.current.dragging) return;
-                  if (dragRef.current.mode === 'y-zoom') {
-                    const dy = dragRef.current.startY - ev.clientY;
-                    const nextScale = dragRef.current.startYScale * Math.exp(dy / 140);
-                    setPriceScaleFactor(Math.min(4, Math.max(0.25, Number(nextScale.toFixed(3)))));
-                    return;
-                  }
-                  const barLen = Math.min(klinesLengthRef.current, visibleCountRef.current);
-                  if (barLen <= 0) return;
-                  const rect = (canvasRef.current ?? chartContainerRef.current)?.getBoundingClientRect();
-                  const plotW = Math.max(120, (rect?.width ?? 760) - 72);
-                  const { candlePlotW } = computeChartPlotGeometry(plotW);
-                  const dx = ev.clientX - dragRef.current.startX;
-                  const barShift = Math.round((dx / candlePlotW) * barLen);
-                  const maxOff = Math.max(0, klinesLengthRef.current - visibleCountRef.current);
-                  setPanOffset(
-                    Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
-                  );
-                };
-                const stopDrag = () => {
-                  dragRef.current.dragging = false;
-                  window.removeEventListener('mousemove', handleWinMove);
-                  window.removeEventListener('mouseup', stopDrag);
-                  window.removeEventListener('blur', stopDrag);
-                  if (cleanupDragRef.current === stopDrag) {
-                    cleanupDragRef.current = null;
-                  }
-                };
-                cleanupDragRef.current = stopDrag;
-                window.addEventListener('mousemove', handleWinMove);
-                window.addEventListener('mouseup', stopDrag);
-                window.addEventListener('blur', stopDrag);
+                if (Date.now() - lastTouchInteractionAtRef.current < 800) return;
+                if (e.button !== 0) {
+                  cleanupDragRef.current?.();
+                  return;
+                }
+                if (dragRef.current.dragging && dragRef.current.pointerId !== null) return;
+                startChartDrag(e.clientX, e.clientY, e.currentTarget, null);
               }}
               onMouseUp={() => {
                 cleanupDragRef.current?.();
@@ -6189,159 +6661,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 setHoveringPriceAxis(false);
               }}
               onMouseMove={(e) => {
-                hoverSourceRef.current = 'mouse';
-                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
-                const plotW = Math.max(120, rect.width - 72);
-                const { candlePlotW } = computeChartPlotGeometry(plotW);
-                const relX = e.clientX - rect.left;
-                const relY = e.clientY - rect.top;
-                const onAxis = relX > plotW;
-                if (onAxis !== hoveringPriceAxis) {
-                  setHoveringPriceAxis(onAxis);
-                }
-                if (relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
-                  const idx = Math.min(
-                    visibleBars.length - 1,
-                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
-                  );
-                  if (idx !== hoverIdx) {
-                    setHoverIdx(idx);
-                  }
-                  if (hoverY === null || Math.abs(hoverY - relY) >= 2) {
-                    setHoverY(relY);
-                  }
-                } else if (hoverIdx !== null || hoverY !== null) {
-                  setHoverIdx(null);
-                  setHoverY(null);
-                }
+                if (Date.now() - lastTouchInteractionAtRef.current < 800) return;
+                if (dragRef.current.dragging && dragRef.current.pointerId !== null) return;
+                updateChartHover(e.clientX, e.clientY, e.currentTarget);
               }}
               onTouchStart={(e) => {
-                if (touchLongPressTimerRef.current !== null) {
-                  window.clearTimeout(touchLongPressTimerRef.current);
-                  touchLongPressTimerRef.current = null;
-                }
-                if (e.touches.length === 2) {
-                  const dx = e.touches[0].clientX - e.touches[1].clientX;
-                  const dy = e.touches[0].clientY - e.touches[1].clientY;
-                  setHoverIdx(null);
-                  setHoverY(null);
-                  touchDragRef.current = {
-                    active: true,
-                    mode: 'pinch',
-                    startX: 0,
-                    startY: 0,
-                    startOffset: panOffset,
-                    startDist: Math.max(10, Math.hypot(dx, dy)),
-                    startVisibleCount: visibleCountRef.current,
-                    moved: false,
-                  };
-                  return;
-                }
-                if (e.touches.length !== 1) {
-                  touchDragRef.current.active = false;
-                  return;
-                }
-                const touch = e.touches[0];
-                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
-                const plotW = Math.max(120, rect.width - 72);
-                const { candlePlotW } = computeChartPlotGeometry(plotW);
-                const relX = touch.clientX - rect.left;
-                const relY = Number.isFinite(touch.clientY) ? touch.clientY - rect.top : rect.height * 0.5;
-                if (crosshairEnabled && relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
-                  const idx = Math.min(
-                    visibleBars.length - 1,
-                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
-                  );
-                  setHoverIdx(idx);
-                  setHoverY(relY);
-                }
-                touchDragRef.current = {
-                  active: true,
-                  mode: 'pan',
-                  startX: touch.clientX,
-                  startY: Number.isFinite(touch.clientY) ? touch.clientY : 0,
-                  startOffset: panOffset,
-                  startDist: 0,
-                  startVisibleCount: visibleCountRef.current,
-                  moved: false,
-                };
-                if (typeof window !== 'undefined') {
-                  touchLongPressTimerRef.current = window.setTimeout(() => {
-                    touchLongPressTimerRef.current = null;
-                    if (touchDragRef.current.active && !touchDragRef.current.moved) {
-                      touchDragRef.current.mode = 'crosshair';
-                    }
-                  }, 250);
-                }
+                lastTouchInteractionAtRef.current = Date.now();
+                if (activeTouchPointersRef.current.size > 0) return;
+                handleTouchLikeStart(Array.from(e.touches), e.currentTarget, 'touch');
               }}
               onTouchMove={(e) => {
-                if (!touchDragRef.current.active) return;
-                if (touchDragRef.current.mode === 'pinch') {
-                  if (e.touches.length !== 2) return;
-                  const dx = e.touches[0].clientX - e.touches[1].clientX;
-                  const dy = e.touches[0].clientY - e.touches[1].clientY;
-                  const dist = Math.max(10, Math.hypot(dx, dy));
-                  const ratio = touchDragRef.current.startDist / dist;
-                  setVisibleCount(
-                    Math.min(500, Math.max(8, Math.round(touchDragRef.current.startVisibleCount * ratio))),
-                  );
-                  return;
-                }
-                if (e.touches.length !== 1 || visibleBars.length === 0) return;
-                const touch = e.touches[0];
-                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
-                const plotW = Math.max(120, rect.width - 72);
-                const { candlePlotW } = computeChartPlotGeometry(plotW);
-                const relX = touch.clientX - rect.left;
-                const relY = Number.isFinite(touch.clientY) ? touch.clientY - rect.top : rect.height * 0.5;
-                if (crosshairEnabled && relX >= 0 && relX <= candlePlotW) {
-                  const idx = Math.min(
-                    visibleBars.length - 1,
-                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
-                  );
-                  setHoverIdx(idx);
-                  setHoverY(relY);
-                }
-                const dx = touch.clientX - touchDragRef.current.startX;
-                const dy = (Number.isFinite(touch.clientY) ? touch.clientY : 0) - touchDragRef.current.startY;
-                if (!touchDragRef.current.moved && Math.hypot(dx, dy) > 6) {
-                  touchDragRef.current.moved = true;
-                  if (touchLongPressTimerRef.current !== null) {
-                    window.clearTimeout(touchLongPressTimerRef.current);
-                    touchLongPressTimerRef.current = null;
-                  }
-                }
-                if (touchDragRef.current.mode === 'crosshair') {
-                  return;
-                }
-                const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
-                const maxOff = Math.max(0, klines.length - visibleCount);
-                setPanOffset(
-                  Math.min(maxOff, Math.max(0, touchDragRef.current.startOffset + barShift)),
-                );
+                lastTouchInteractionAtRef.current = Date.now();
+                if (activeTouchPointersRef.current.size > 0) return;
+                handleTouchLikeMove(Array.from(e.touches), e.currentTarget);
               }}
               onTouchEnd={(e) => {
-                if (touchLongPressTimerRef.current !== null) {
-                  window.clearTimeout(touchLongPressTimerRef.current);
-                  touchLongPressTimerRef.current = null;
-                }
-                if (touchDragRef.current.mode === 'pinch' && e.touches.length < 2) {
-                  touchDragRef.current.active = false;
-                }
-                if (e.touches.length === 0) {
-                  touchDragRef.current.active = false;
-                  setHoverIdx(null);
-                  setHoverY(null);
-                }
+                lastTouchInteractionAtRef.current = Date.now();
+                if (activeTouchPointersRef.current.size > 0) return;
+                handleTouchLikeEnd(e.touches.length, false);
               }}
               onTouchCancel={() => {
-                if (touchLongPressTimerRef.current !== null) {
-                  window.clearTimeout(touchLongPressTimerRef.current);
-                  touchLongPressTimerRef.current = null;
-                }
-                touchDragRef.current.active = false;
-                setHoverIdx(null);
-                setHoverY(null);
+                lastTouchInteractionAtRef.current = Date.now();
+                if (activeTouchPointersRef.current.size > 0) return;
+                handleTouchLikeEnd(0, true);
               }}
             >
               <canvas
@@ -6412,6 +6754,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       <button
                         type="button"
                         className="bn-tiny-btn"
+                        onPointerDown={(e) => e.stopPropagation()}
                         onMouseDown={(e) => e.stopPropagation()}
                         onTouchStart={(e) => e.stopPropagation()}
                         onClick={() => {
@@ -6441,6 +6784,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       >
                         <div
                           className="num"
+                          onPointerDown={(e) => e.stopPropagation()}
                           onMouseDown={(e) => e.stopPropagation()}
                           onTouchStart={(e) => e.stopPropagation()}
                           style={{
@@ -6606,6 +6950,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     >
                       <div
                         className="num"
+                        onPointerDown={(e) => e.stopPropagation()}
                         onMouseDown={(e) => e.stopPropagation()}
                         onTouchStart={(e) => e.stopPropagation()}
                         style={{

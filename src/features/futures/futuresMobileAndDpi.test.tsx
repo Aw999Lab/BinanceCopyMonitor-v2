@@ -289,10 +289,13 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
         expect(baseCtx.rectCalls.length).toBeGreaterThan(0);
       });
       const clipRect = baseCtx.rectCalls[baseCtx.rectCalls.length - 1];
-      // Both left & right edges of clipRect must fall on exact 1.5x physical pixel integers
-      expect(Number.isInteger(Math.round(clipRect.x * 1.5))).toBe(true);
-      expect(Math.abs(clipRect.x * 1.5 - Math.round(clipRect.x * 1.5))).toBeLessThan(1e-6);
-      expect(Math.abs((clipRect.x + clipRect.w) * 1.5 - Math.round((clipRect.x + clipRect.w) * 1.5))).toBeLessThan(1e-6);
+      const actualScaleX = 1219 / 812.5;
+      // Both left & right edges of clipRect must fall on exact physical pixel integers for 1219 / 812.5
+      expect(Number.isInteger(Math.round(clipRect.x * actualScaleX))).toBe(true);
+      expect(Math.abs(clipRect.x * actualScaleX - Math.round(clipRect.x * actualScaleX))).toBeLessThan(1e-6);
+      expect(
+        Math.abs((clipRect.x + clipRect.w) * actualScaleX - Math.round((clipRect.x + clipRect.w) * actualScaleX)),
+      ).toBeLessThan(1e-6);
 
       // Trigger overlay crosshair while livePrice has lineWidth explicitly set to 1
       overlayCtx.strokeCalls.length = 0;
@@ -855,6 +858,446 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
       } else {
         delete (document as unknown as { fonts?: unknown }).fonts;
       }
+    }
+  }, 15000);
+
+  it('scales fractional non-integer containers without edge seam, aligns tail-bar clipTop/slotLeft to canvas transform scale, and snaps pill borders (#488)', async () => {
+    const origDprDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    const origResizeObserver = window.ResizeObserver;
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: () => 1.5 });
+
+    const observedOptions: Array<ResizeObserverOptions | undefined> = [];
+    const resizeCallbacks = new Map<Element, ResizeObserverCallback>();
+    class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element, options?: ResizeObserverOptions) {
+        observedOptions.push(options);
+        resizeCallbacks.set(target, this.cb);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    window.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    const baseCtx = createSpy2dContext();
+    const overlayCtx = createSpy2dContext();
+    let baseCanvasEl: HTMLCanvasElement | null = null;
+    let klineCb: ((upd: FuturesKlineUpdate) => void) | null = null;
+
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!baseCanvasEl || baseCanvasEl === this) {
+          baseCanvasEl = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    // Non-integer physical dimensions without devicePixelContentBoxSize: 761 * 1.5 = 1141.5 -> 1142, 401 * 1.5 = 601.5 -> 602
+    const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 761,
+      bottom: 401,
+      width: 761,
+      height: 401,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    try {
+      const bars = makeBars(80, 95000);
+      bars[79] = { ...bars[79], is_closed: false };
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives, baseTrader] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+        defaultBridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const traderSnap: TraderFullSnapshot = {
+        ...baseTrader,
+        portfolio_id: 'p-488',
+        nickname: 'Alpha',
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long',
+            qty: 1,
+            entry_price: 96500, // within 15% of 95000, near topPad
+            mark_price: 95050,
+            unrealized_pnl: -1450,
+            roe_pct: -15,
+            leverage: 10,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({ ...baseSnap, klines: bars }),
+        onFuturesKlineUpdate: vi.fn().mockImplementation((cb) => {
+          klineCb = cb;
+          return Promise.resolve(() => {});
+        }),
+      };
+
+      const { unmount } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={{ ...settings, theme: 'Light' }}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          initialViewPrefs={{ showTraderOverlay: true }}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'p-488': traderSnap }}
+          benchmarkTraderId="p-488"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(baseCtx.setTransformCalls.length).toBeGreaterThan(0);
+      });
+
+      // ResizeObserver must request device-pixel-content-box for cross-monitor DPI awareness
+      expect(observedOptions.some((o) => o?.box === 'device-pixel-content-box')).toBe(true);
+
+      // Without devicePixelContentBoxSize, scaleX = 1142 / 761 and scaleY = 602 / 401 (exact buffer coverage)
+      const lastTransform = baseCtx.setTransformCalls[baseCtx.setTransformCalls.length - 1];
+      expect(lastTransform[0]).toBeCloseTo(1142 / 761, 6);
+      expect(lastTransform[3]).toBeCloseTo(602 / 401, 6);
+
+      // Simulate ResizeObserver reporting fractional devicePixelContentBoxSize (812.5 -> 1219px, scaleX = 1219 / 812.5)
+      baseCtx.ctx.roundRect.mockClear();
+      overlayCtx.ctx.roundRect.mockClear();
+      rectSpy.mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 812.5,
+        bottom: 400,
+        width: 812.5,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const canvasObserverCb = resizeCallbacks.get(baseCanvasEl!);
+      await act(async () => {
+        canvasObserverCb!(
+          [
+            {
+              target: baseCanvasEl!,
+              contentRect: { width: 812.5, height: 400 } as DOMRectReadOnly,
+              devicePixelContentBoxSize: [{ inlineSize: 1219, blockSize: 600 }],
+            } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver,
+        );
+      });
+      await waitFor(() => {
+        expect(baseCanvasEl!.width).toBe(1219);
+      });
+
+      // Tail-bar patch clip rect must align to exact canvas scaleX = 1219 / 812.5 and reserve top margin for 1.5px strokes at topPad
+      baseCtx.rectCalls.length = 0;
+      await act(async () => {
+        klineCb?.({
+          symbol: 'BTCUSDT',
+          interval: '15m',
+          bar: { ...bars[79], close: bars[79].open + 40 },
+        });
+      });
+      await waitFor(() => {
+        expect(baseCtx.rectCalls.length).toBeGreaterThan(0);
+      });
+      const tailClip = baseCtx.rectCalls[baseCtx.rectCalls.length - 1];
+      const actualScaleX = 1219 / 812.5;
+      expect(Math.abs(tailClip.x * actualScaleX - Math.round(tailClip.x * actualScaleX))).toBeLessThan(1e-6);
+      expect(
+        Math.abs((tailClip.x + tailClip.w) * actualScaleX - Math.round((tailClip.x + tailClip.w) * actualScaleX)),
+      ).toBeLessThan(1e-6);
+      const expectedFrame = computeChartFrame(812.5, 400, 0);
+      expect(tailClip.y).toBeLessThan(expectedFrame.topPad - 0.75);
+
+      // Pill frame borders on overlay/base canvas must snap to physical pixel grid
+      const pillCalls = [
+        ...baseCtx.ctx.roundRect.mock.calls,
+        ...overlayCtx.ctx.roundRect.mock.calls,
+      ];
+      expect(pillCalls.length).toBeGreaterThan(0);
+      for (const [rx, ry, rw, rh] of pillCalls) {
+        expect(Math.abs(rx * actualScaleX - Math.round(rx * actualScaleX))).toBeLessThan(1e-6);
+        expect(Math.abs(ry * 1.5 - Math.round(ry * 1.5))).toBeLessThan(1e-6);
+        expect(Math.abs((rx + rw) * actualScaleX - Math.round((rx + rw) * actualScaleX))).toBeLessThan(1e-6);
+        expect(Math.abs((ry + rh) * 1.5 - Math.round((ry + rh) * 1.5))).toBeLessThan(1e-6);
+      }
+
+      unmount();
+    } finally {
+      if (origDprDesc) Object.defineProperty(window, 'devicePixelRatio', origDprDesc);
+      window.ResizeObserver = origResizeObserver;
+      rectSpy.mockRestore();
+      getContextSpy.mockRestore();
+    }
+  }, 15000);
+
+  it('resubscribes matchMedia on focus/resize when DPI changes, fixes <0.49x range query, ignores hidden OHLC HUD h<=0, and isolates touch pointer capture (#488)', async () => {
+    const origDprDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    const origMatchMedia = window.matchMedia;
+    const origResizeObserver = window.ResizeObserver;
+    let currentDpr = 0.25; // < 0.49x zoom
+    const queries: string[] = [];
+    const resizeCallbacks = new Map<Element, ResizeObserverCallback>();
+
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: () => currentDpr });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => {
+      queries.push(query);
+      const isExact = query.startsWith('(resolution:');
+      return {
+        matches: !isExact,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      };
+    });
+
+    class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        resizeCallbacks.set(target, this.cb);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    window.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    const spyCtx = createSpy2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (spyCtx.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+    const canvasRectSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 760,
+      bottom: 400,
+      width: 760,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    try {
+      const bars = makeBars(120, 95000);
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({ ...baseSnap, klines: bars }),
+      };
+
+      const { container, unmount } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(spyCtx.fillRectCalls.length).toBeGreaterThan(10);
+      });
+
+      // Range query at 0.25x DPR must have lo < hi
+      const rangeQuery = queries.find((q) => q.includes('min-resolution:') && q.includes('max-resolution:'));
+      expect(rangeQuery).toBeDefined();
+      const match = rangeQuery!.match(/min-resolution:\s*([\d.]+)dppx.*max-resolution:\s*([\d.]+)dppx/);
+      expect(match).not.toBeNull();
+      expect(Number(match![1])).toBeLessThan(Number(match![2]));
+
+      // Changing DPR and firing focus must re-subscribe matchMedia with new 2dppx query and redraw at 2x
+      queries.length = 0;
+      const fillsBeforeDprChange = spyCtx.fillRectCalls.length;
+      currentDpr = 2;
+      await act(async () => {
+        fireEvent.focus(window);
+      });
+      expect(queries.some((q) => q.includes('2dppx'))).toBe(true);
+      await waitFor(() => {
+        expect(spyCtx.fillRectCalls.length).toBeGreaterThan(fillsBeforeDprChange);
+      });
+
+      // OHLC HUD hidden state (height = 0) must not reset previously measured non-zero ohlcHudHeight
+      const hudEl = container.querySelector('.ohlc-overlay') as HTMLElement;
+      expect(hudEl).not.toBeNull();
+      const hudRectSpy = vi.spyOn(hudEl, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 300,
+        bottom: 64,
+        width: 300,
+        height: 64,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const fillsBeforeMeasure = spyCtx.fillRectCalls.length;
+      const hudObserverCb = resizeCallbacks.get(hudEl);
+      expect(hudObserverCb).toBeDefined();
+      await act(async () => {
+        hudObserverCb!([], {} as ResizeObserver);
+      });
+      await waitFor(() => {
+        expect(spyCtx.fillRectCalls.length).toBeGreaterThan(fillsBeforeMeasure);
+      });
+      const fillsAfterMeasure = spyCtx.fillRectCalls.length;
+      hudRectSpy.mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      await act(async () => {
+        hudObserverCb!([], {} as ResizeObserver);
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(spyCtx.fillRectCalls.length).toBe(fillsAfterMeasure);
+      hudRectSpy.mockRestore();
+
+      // Pointer capture + lostpointercapture cleanup + synthetic mousemove suppression after touch
+      const chartBox = container.querySelector('.futures-chart-interactive') as HTMLElement;
+      const setCapture = vi.fn();
+      const releaseCapture = vi.fn();
+      let captured = false;
+      chartBox.setPointerCapture = (id: number) => {
+        captured = true;
+        setCapture(id);
+      };
+      chartBox.hasPointerCapture = () => captured;
+      chartBox.releasePointerCapture = (id: number) => {
+        captured = false;
+        releaseCapture(id);
+      };
+      const dispatchPointer = (
+        type: string,
+        init: { pointerId: number; pointerType: string; button?: number; clientX: number; clientY: number },
+      ) => {
+        const ev = new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          button: init.button ?? 0,
+          clientX: init.clientX,
+          clientY: init.clientY,
+        });
+        Object.assign(ev, { pointerId: init.pointerId, pointerType: init.pointerType });
+        act(() => {
+          chartBox.dispatchEvent(ev);
+        });
+      };
+
+      dispatchPointer('pointerdown', { pointerId: 11, pointerType: 'mouse', button: 0, clientX: 100, clientY: 160 });
+      expect(setCapture).toHaveBeenCalledWith(11);
+      dispatchPointer('pointermove', { pointerId: 11, pointerType: 'mouse', clientX: 280, clientY: 160 });
+      expect(await screen.findByText('回到最新')).toBeInTheDocument();
+      act(() => {
+        chartBox.dispatchEvent(new Event('lostpointercapture', { bubbles: true }));
+      });
+      // After lostpointercapture, dragging must be cleaned up (subsequent pointerMove without down must not pan further)
+      fireEvent.keyDown(window, { key: '0' });
+      await waitFor(() => {
+        expect(screen.queryByText('回到最新')).not.toBeInTheDocument();
+      });
+      dispatchPointer('pointermove', { pointerId: 11, pointerType: 'mouse', clientX: 400, clientY: 160 });
+      expect(screen.queryByText('回到最新')).not.toBeInTheDocument();
+
+      // Right-click / contextmenu during active drag cancels drag cleanly
+      dispatchPointer('pointerdown', { pointerId: 12, pointerType: 'mouse', button: 0, clientX: 100, clientY: 160 });
+      act(() => {
+        chartBox.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      });
+      dispatchPointer('pointermove', { pointerId: 12, pointerType: 'mouse', clientX: 300, clientY: 160 });
+      expect(screen.queryByText('回到最新')).not.toBeInTheDocument();
+
+      // Touch pointerUp clears crosshair and blocks immediate synthetic mouseMove
+      dispatchPointer('pointerdown', { pointerId: 22, pointerType: 'touch', button: 0, clientX: 160, clientY: 160 });
+      dispatchPointer('pointerup', { pointerId: 22, pointerType: 'touch', button: 0, clientX: 160, clientY: 160 });
+      expect(releaseCapture).toHaveBeenCalledWith(22);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      const beforeSynthMoveClears = spyCtx.ctx.clearRect.mock.calls.length;
+      const beforeCrosshairStrokes = spyCtx.strokeCalls.filter(
+        (s) => s.dash.length === 2 && s.dash[0] === 4,
+      ).length;
+      fireEvent.mouseMove(chartBox, { clientX: 220, clientY: 160 });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(spyCtx.ctx.clearRect.mock.calls.length).toBe(beforeSynthMoveClears);
+      expect(
+        spyCtx.strokeCalls.filter((s) => s.dash.length === 2 && s.dash[0] === 4).length,
+      ).toBe(beforeCrosshairStrokes);
+
+      unmount();
+    } finally {
+      if (origDprDesc) Object.defineProperty(window, 'devicePixelRatio', origDprDesc);
+      window.matchMedia = origMatchMedia;
+      window.ResizeObserver = origResizeObserver;
+      canvasRectSpy.mockRestore();
+      getContextSpy.mockRestore();
     }
   }, 15000);
 });

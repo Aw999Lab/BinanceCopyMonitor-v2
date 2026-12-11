@@ -633,6 +633,8 @@ function matchesFilter(kind: AnomalyKind, filter: ElfFilter): boolean {
 
 function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const lastTouchEndAtRef = useRef<number>(0);
 
   useEffect(() => {
     setHoverIdx((prev) => {
@@ -676,6 +678,19 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
     const idx = pickNearestOiPointIndex(clientX, rect.left, rect.width, model.points.length);
     setHoverIdx(idx);
   };
+  const releaseOiPointer = (el: HTMLDivElement, pointerId: number | null) => {
+    if (pointerId === null) return;
+    if (activePointerIdRef.current === pointerId) {
+      activePointerIdRef.current = null;
+    }
+    try {
+      if (el.hasPointerCapture?.(pointerId)) {
+        el.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors when already detached
+    }
+  };
 
   return (
     <div style={{ display: 'flex', gap: 6, alignItems: 'stretch' }}>
@@ -705,9 +720,80 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
           aria-label="合约持仓量 (OI) 趋势图"
           aria-roledescription="交互式趋势图"
           style={{ position: 'relative', height: h, cursor: 'crosshair', touchAction: 'none' }}
-          onMouseMove={(e) => updateHoverByClientX(e.clientX, e.currentTarget)}
-          onMouseLeave={() => setHoverIdx(null)}
-          onBlur={() => setHoverIdx(null)}
+          onPointerDown={(e) => {
+            const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+            if (e.pointerType === 'touch') {
+              lastTouchEndAtRef.current = 0;
+            }
+            if ((e.button === 0 || e.pointerType !== 'mouse') && pid !== null) {
+              activePointerIdRef.current = pid;
+              try {
+                e.currentTarget.setPointerCapture?.(pid);
+              } catch {
+                // Ignore environments without pointer capture support
+              }
+            }
+            updateHoverByClientX(e.clientX, e.currentTarget);
+          }}
+          onPointerMove={(e) => {
+            const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+            if (e.pointerType === 'touch') {
+              if (
+                (pid === null || activePointerIdRef.current !== pid) &&
+                e.buttons === 0
+              ) {
+                return;
+              }
+              lastTouchEndAtRef.current = 0;
+            }
+            updateHoverByClientX(e.clientX, e.currentTarget);
+          }}
+          onPointerUp={(e) => {
+            const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+            releaseOiPointer(e.currentTarget, pid);
+            if (e.pointerType === 'touch') {
+              lastTouchEndAtRef.current = Date.now();
+              setHoverIdx(null);
+            }
+          }}
+          onPointerCancel={(e) => {
+            const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+            releaseOiPointer(e.currentTarget, pid);
+            if (e.pointerType === 'touch') {
+              lastTouchEndAtRef.current = Date.now();
+            }
+            setHoverIdx(null);
+          }}
+          onLostPointerCapture={(e) => {
+            const rawPid = (e as unknown as { pointerId?: number }).pointerId;
+            const pid = typeof rawPid === 'number' ? rawPid : undefined;
+            if (
+              activePointerIdRef.current !== null &&
+              (pid === undefined || activePointerIdRef.current === pid)
+            ) {
+              activePointerIdRef.current = null;
+              setHoverIdx(null);
+            }
+          }}
+          onPointerLeave={(e) => {
+            if (e.pointerType === 'touch') return;
+            if (activePointerIdRef.current === null) {
+              setHoverIdx(null);
+            }
+          }}
+          onMouseMove={(e) => {
+            if (Date.now() - lastTouchEndAtRef.current < 800) return;
+            updateHoverByClientX(e.clientX, e.currentTarget);
+          }}
+          onMouseLeave={() => {
+            if (activePointerIdRef.current === null) {
+              setHoverIdx(null);
+            }
+          }}
+          onBlur={() => {
+            activePointerIdRef.current = null;
+            setHoverIdx(null);
+          }}
           onKeyDown={(e) => {
             if (isImeComposing(e) || hasModifierKey(e)) return;
             if (model.points.length === 0) return;
@@ -732,15 +818,25 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
             }
           }}
           onTouchStart={(e) => {
+            lastTouchEndAtRef.current = 0;
+            if (activePointerIdRef.current !== null) return;
             if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
           }}
           onTouchMove={(e) => {
+            lastTouchEndAtRef.current = 0;
+            if (activePointerIdRef.current !== null) return;
             if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
           }}
           onTouchEnd={(e) => {
+            lastTouchEndAtRef.current = Date.now();
+            if (activePointerIdRef.current !== null) return;
             if (e.touches.length === 0) setHoverIdx(null);
           }}
-          onTouchCancel={() => setHoverIdx(null)}
+          onTouchCancel={() => {
+            lastTouchEndAtRef.current = Date.now();
+            if (activePointerIdRef.current !== null) return;
+            setHoverIdx(null);
+          }}
         >
           <svg
             viewBox={`0 0 ${w} ${h}`}

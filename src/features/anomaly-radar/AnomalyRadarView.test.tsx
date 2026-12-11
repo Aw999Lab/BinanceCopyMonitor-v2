@@ -1201,4 +1201,81 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     await user.keyboard('/');
     expect(input).toHaveFocus();
   }, 15000);
+
+  it('supports PointerEvent capture/lostpointercapture on OiMiniAreaChart and blocks synthetic mouseMove after touch (#488)', async () => {
+    const overview = makeOverview();
+    renderRadar(overview);
+
+    const chartRegion = await screen.findByLabelText('合约持仓量 (OI) 趋势图');
+    vi.spyOn(chartRegion, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 300,
+      height: 112,
+      right: 300,
+      bottom: 112,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const setCapture = vi.fn();
+    const releaseCapture = vi.fn();
+    let captured = false;
+    chartRegion.setPointerCapture = (id: number) => {
+      captured = true;
+      setCapture(id);
+    };
+    chartRegion.hasPointerCapture = () => captured;
+    chartRegion.releasePointerCapture = (id: number) => {
+      captured = false;
+      releaseCapture(id);
+    };
+
+    const dispatchPointer = (
+      type: string,
+      init: { pointerId: number; pointerType: string; button?: number; clientX: number; clientY: number },
+    ) => {
+      const ev = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: init.button ?? 0,
+        clientX: init.clientX,
+        clientY: init.clientY,
+      });
+      Object.assign(ev, { pointerId: init.pointerId, pointerType: init.pointerType });
+      act(() => {
+        chartRegion.dispatchEvent(ev);
+      });
+    };
+
+    dispatchPointer('pointerdown', { pointerId: 7, pointerType: 'touch', clientX: 150, clientY: 56 });
+    expect(setCapture).toHaveBeenCalledWith(7);
+    expect(screen.getByRole('status')).toHaveTextContent('$19.60B');
+
+    dispatchPointer('pointerup', { pointerId: 7, pointerType: 'touch', clientX: 150, clientY: 56 });
+    expect(releaseCapture).toHaveBeenCalledWith(7);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    // Synthetic mouseMove right after touch end must NOT re-open tooltip
+    fireEvent.mouseMove(chartRegion, { clientX: 150, clientY: 56 });
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    // Normal mouse pointerUp (which triggers browser lostpointercapture after release) preserves tooltip while over chart
+    dispatchPointer('pointerdown', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: 150, clientY: 56 });
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    dispatchPointer('pointerup', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: 150, clientY: 56 });
+    act(() => {
+      chartRegion.dispatchEvent(new Event('lostpointercapture', { bubbles: true }));
+    });
+    expect(screen.getByRole('status')).toBeInTheDocument();
+
+    // Mouse pointerDown + unexpected lostpointercapture (without pointerUp) clears tooltip cleanly
+    dispatchPointer('pointerdown', { pointerId: 8, pointerType: 'mouse', button: 0, clientX: 150, clientY: 56 });
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    act(() => {
+      chartRegion.dispatchEvent(new Event('lostpointercapture', { bubbles: true }));
+    });
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
 });
