@@ -63,6 +63,97 @@ async fn emit_strategy_state_if_present(app: Option<&AppHandle>, state: &Arc<App
     }
 }
 
+async fn persist_strategy_state_with_log(
+    state: &Arc<AppCoreState>,
+    sym: &str,
+    err_prefix: &str,
+) {
+    if let Err(err) = state.persist_strategy_state().await {
+        eprintln!("[bcm-app] strategy_worker failed to persist state ({sym}): {err}");
+        state
+            .append_strategy_log("ERROR", sym, format!("{err_prefix}: {err}"))
+            .await;
+    }
+}
+
+async fn retry_pending_testnet_closes_with_exec(
+    state: &Arc<AppCoreState>,
+    exec: &TestnetExecutor,
+    api_key: &str,
+    api_secret: &str,
+    untracked_tn_syms: &mut HashSet<String>,
+    expected_epoch: Option<u64>,
+) -> bool {
+    let pending_closes = state
+        .paper_portfolio
+        .read()
+        .await
+        .pending_testnet_closes
+        .clone();
+    if pending_closes.is_empty() {
+        return false;
+    }
+    let specs = state.get_futures_specs_snapshot().await;
+    match exec
+        .close_symbols_detailed(api_key, api_secret, &pending_closes, &specs)
+        .await
+    {
+        Ok(actions) => {
+            for act in actions {
+                state.append_strategy_log("INFO", "TESTNET", act).await;
+            }
+            if !epoch_stale(state, expected_epoch) {
+                let mut paper = state.paper_portfolio.write().await;
+                if !epoch_stale(state, expected_epoch) {
+                    paper.remove_pending_testnet_closes(&pending_closes);
+                    untracked_tn_syms.retain(|s| {
+                        !pending_closes
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(s))
+                    });
+                    return true;
+                }
+            }
+            false
+        }
+        Err(err) => {
+            for act in err.actions {
+                state.append_strategy_log("INFO", "TESTNET", act).await;
+            }
+            state
+                .append_strategy_log(
+                    "ERROR",
+                    "TESTNET",
+                    format!("重试 Testnet 待平仓队列失败: {}", err.message),
+                )
+                .await;
+            if !err.failed_symbols.is_empty() && !epoch_stale(state, expected_epoch) {
+                let failed_set: HashSet<String> = err
+                    .failed_symbols
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .collect();
+                let succeeded: Vec<String> = pending_closes
+                    .iter()
+                    .filter(|s| !failed_set.contains(&s.trim().to_ascii_uppercase()))
+                    .cloned()
+                    .collect();
+                if !succeeded.is_empty() {
+                    let mut paper = state.paper_portfolio.write().await;
+                    if !epoch_stale(state, expected_epoch) {
+                        let removed = paper.remove_pending_testnet_closes(&succeeded);
+                        untracked_tn_syms.retain(|s| {
+                            !succeeded.iter().any(|c| c.eq_ignore_ascii_case(s))
+                        });
+                        return removed;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
 async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
     run_strategy_cycle_inner(Some(app), state).await;
 }
@@ -176,82 +267,61 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
             match TestnetExecutor::new_with_proxy_async(None, &proxy_mode).await {
-                Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
-                    state,
-                    &exec,
-                    &k,
-                    &s,
-                    now_ms,
-                    Some(start_epoch),
-                )
-                .await
-                {
-                    Ok((rec_changed, untracked)) => {
-                        if rec_changed {
-                            if let Err(err) = state.persist_strategy_state().await {
-                                eprintln!("[bcm-app] strategy_worker failed to persist reconciled state: {err}");
-                                state
-                                    .append_strategy_log(
-                                        "ERROR",
-                                        "SYSTEM",
-                                        format!("策略对账状态写盘失败: {err}"),
-                                    )
-                                    .await;
-                            }
-                        }
-                        untracked_tn_syms = untracked;
-                        let pending_closes = state
-                            .paper_portfolio
-                            .read()
-                            .await
-                            .pending_testnet_closes
-                            .clone();
-                        if !pending_closes.is_empty() {
-                            let specs = state.get_futures_specs_snapshot().await;
-                            match exec.close_symbols(&k, &s, &pending_closes, &specs).await {
-                                Ok(actions) => {
-                                    for act in actions {
-                                        state.append_strategy_log("INFO", "TESTNET", act).await;
-                                    }
-                                    if !epoch_stale(state, Some(start_epoch)) {
-                                        state
-                                            .paper_portfolio
-                                            .write()
-                                            .await
-                                            .pending_testnet_closes
-                                            .clear();
-                                        untracked_tn_syms.retain(|s| {
-                                            !pending_closes
-                                                .iter()
-                                                .any(|c| c.eq_ignore_ascii_case(s))
-                                        });
-                                        changed = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    state
-                                        .append_strategy_log(
-                                            "ERROR",
-                                            "TESTNET",
-                                            format!("重试 Testnet 待平仓队列失败: {err}"),
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        state
-                            .append_strategy_log(
-                                "ERROR",
+                Ok(exec) => {
+                    if retry_pending_testnet_closes_with_exec(
+                        state,
+                        &exec,
+                        &k,
+                        &s,
+                        &mut untracked_tn_syms,
+                        Some(start_epoch),
+                    )
+                    .await
+                    {
+                        changed = true;
+                        if !epoch_stale(state, Some(start_epoch)) {
+                            persist_strategy_state_with_log(
+                                state,
                                 "TESTNET",
-                                format!("Testnet 账户/持仓对账失败，本轮跳过托管执行以防失步: {err}"),
+                                "Testnet 待平仓队列更新落盘失败",
                             )
                             .await;
-                        emit_strategy_state_if_present(app, state).await;
-                        return;
+                        }
                     }
-                },
+                    match reconcile_testnet_portfolio_with_epoch(
+                        state,
+                        &exec,
+                        &k,
+                        &s,
+                        now_ms,
+                        Some(start_epoch),
+                    )
+                    .await
+                    {
+                        Ok((rec_changed, untracked)) => {
+                            if rec_changed {
+                                persist_strategy_state_with_log(
+                                    state,
+                                    "SYSTEM",
+                                    "策略对账状态写盘失败",
+                                )
+                                .await;
+                            }
+                            untracked_tn_syms = untracked;
+                        }
+                        Err(err) => {
+                            state
+                                .append_strategy_log(
+                                    "ERROR",
+                                    "TESTNET",
+                                    format!("Testnet 账户/持仓对账失败，本轮跳过托管执行以防失步: {err}"),
+                                )
+                                .await;
+                            emit_strategy_state_if_present(app, state).await;
+                            return;
+                        }
+                    }
+                }
                 Err(err) => {
                     state
                         .append_strategy_log(
@@ -339,6 +409,14 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 .await;
                 if sym_changed {
                     changed = true;
+                    if !epoch_stale(state, Some(start_epoch)) {
+                        persist_strategy_state_with_log(
+                            state,
+                            sym,
+                            "盘中实时风控状态即时写盘失败",
+                        )
+                        .await;
+                    }
                     if state.paper_portfolio.read().await.kill_switch_triggered {
                         break;
                     }
@@ -405,16 +483,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         if sym_changed {
             changed = true;
             if !epoch_stale(state, Some(start_epoch)) {
-                if let Err(err) = state.persist_strategy_state().await {
-                    eprintln!("[bcm-app] strategy_worker failed to persist per-symbol state for {sym}: {err}");
-                    state
-                        .append_strategy_log(
-                            "ERROR",
-                            sym,
-                            format!("单标的策略状态即时写盘失败: {err}"),
-                        )
-                        .await;
-                }
+                persist_strategy_state_with_log(state, sym, "单标的策略状态即时写盘失败").await;
             }
             if state.paper_portfolio.read().await.kill_switch_triggered {
                 break;
@@ -426,16 +495,12 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         return;
     }
     if changed {
-        if let Err(err) = state.persist_strategy_state().await {
-            eprintln!("[bcm-app] strategy_worker failed to persist strategy state: {err}");
-            state
-                .append_strategy_log(
-                    "ERROR",
-                    "SYSTEM",
-                    format!("策略状态写盘失败（重启后可能丢失最新状态）: {err}"),
-                )
-                .await;
-        }
+        persist_strategy_state_with_log(
+            state,
+            "SYSTEM",
+            "策略状态写盘失败（重启后可能丢失最新状态）",
+        )
+        .await;
         emit_strategy_state_if_present(app, state).await;
     }
 }
@@ -655,6 +720,17 @@ async fn maybe_sync_testnet(
                     format!("Testnet 执行器初始化失败: {err}"),
                 )
                 .await;
+            if prev_pos.is_some() && !epoch_stale(state, expected_epoch) {
+                let mut paper = state.paper_portfolio.write().await;
+                if !epoch_stale(state, expected_epoch)
+                    && !paper
+                        .open_positions
+                        .iter()
+                        .any(|p| p.symbol.eq_ignore_ascii_case(sym))
+                {
+                    paper.queue_pending_testnet_closes([sym]);
+                }
+            }
         }
     }
 }
@@ -707,14 +783,18 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
         if epoch_stale(state, expected_epoch) {
             return Ok((false, HashSet::new()));
         }
-        let (changed, logs) = paper.sync_testnet_account_with_info(tn_balance, &tn_positions, now_ms);
+        let (mut changed, logs) = paper.sync_testnet_account_with_info(tn_balance, &tn_positions, now_ms);
         let open_tn_syms: HashSet<String> = tn_positions
             .iter()
             .map(|tp| tp.symbol.to_ascii_uppercase())
             .collect();
+        let before_pending_len = paper.pending_testnet_closes.len();
         paper
             .pending_testnet_closes
             .retain(|s| open_tn_syms.contains(&s.to_ascii_uppercase()));
+        if paper.pending_testnet_closes.len() != before_pending_len {
+            changed = true;
+        }
         let tracked: HashSet<String> = paper
             .open_positions
             .iter()
@@ -1100,18 +1180,7 @@ pub(crate) async fn process_symbol_bars_with_options(
             && !state.is_sandbox()
             && !epoch_stale(state, expected_epoch)
         {
-            if let Err(err) = state.persist_strategy_state().await {
-                eprintln!(
-                    "[bcm-app] strategy_worker failed to persist post-testnet state for {sym}: {err}"
-                );
-                state
-                    .append_strategy_log(
-                        "ERROR",
-                        sym,
-                        format!("Testnet 同步后策略状态写盘失败: {err}"),
-                    )
-                    .await;
-            }
+            persist_strategy_state_with_log(state, sym, "Testnet 同步后策略状态写盘失败").await;
         }
     }
     if !step_other_closed.is_empty() {
@@ -1272,25 +1341,54 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
     match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
-        Ok(exec) => match exec.close_symbols(k, s, other_syms, &specs).await {
+        Ok(exec) => match exec
+            .close_symbols_detailed(k, s, other_syms, &specs)
+            .await
+        {
             Ok(actions) => {
                 for act in actions {
                     state.append_strategy_log("INFO", "SYSTEM", act).await;
                 }
+                if !epoch_stale(state, expected_epoch) {
+                    let mut paper = state.paper_portfolio.write().await;
+                    if !epoch_stale(state, expected_epoch) {
+                        paper.remove_pending_testnet_closes(other_syms);
+                    }
+                }
             }
             Err(err) => {
+                for act in err.actions {
+                    state.append_strategy_log("INFO", "SYSTEM", act).await;
+                }
                 state
                     .append_strategy_log(
                         "ERROR",
                         "SYSTEM",
-                        format!("Testnet 组合熔断联动平仓同步失败: {err}"),
+                        format!("Testnet 组合熔断联动平仓同步失败: {}", err.message),
                     )
                     .await;
                 if !epoch_stale(state, expected_epoch) {
                     let mut paper = state.paper_portfolio.write().await;
                     if !epoch_stale(state, expected_epoch) {
-                        paper.trigger_circuit_breaker(format!(
-                            "Testnet 组合平仓同步失败，请核对测试网持仓: {err}"
+                        let failed_syms: Vec<String> = if err.failed_symbols.is_empty() {
+                            other_syms.to_vec()
+                        } else {
+                            err.failed_symbols
+                        };
+                        let failed_set: HashSet<String> = failed_syms
+                            .iter()
+                            .map(|sym| sym.trim().to_ascii_uppercase())
+                            .collect();
+                        let succeeded_syms: Vec<String> = other_syms
+                            .iter()
+                            .filter(|sym| !failed_set.contains(&sym.trim().to_ascii_uppercase()))
+                            .cloned()
+                            .collect();
+                        paper.remove_pending_testnet_closes(&succeeded_syms);
+                        paper.queue_pending_testnet_closes(&failed_syms);
+                        paper.trigger_persistent_circuit_breaker(format!(
+                            "Testnet 组合平仓同步失败，请核对测试网持仓: {}",
+                            err.message
                         ));
                     }
                 }
@@ -1304,6 +1402,15 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
                     format!("Testnet 执行器初始化失败（组合联动平仓）: {err}"),
                 )
                 .await;
+            if !epoch_stale(state, expected_epoch) {
+                let mut paper = state.paper_portfolio.write().await;
+                if !epoch_stale(state, expected_epoch) {
+                    paper.queue_pending_testnet_closes(other_syms);
+                    paper.trigger_persistent_circuit_breaker(format!(
+                        "Testnet 组合平仓同步失败，请核对测试网持仓: {err}"
+                    ));
+                }
+            }
         }
     }
 }
@@ -1443,7 +1550,7 @@ async fn handle_testnet_order_failure_inner(
                     return;
                 }
                 paper.kill_switch_triggered = true;
-                paper.trigger_circuit_breaker(format!(
+                paper.trigger_persistent_circuit_breaker(format!(
                     "Testnet {sym} 止损挂单与补偿平仓均失败，已紧急熔断停止自动托管"
                 ));
                 cfg_w.auto_enabled = false;
@@ -4197,5 +4304,280 @@ mod tests {
             "1000PEPEUSDT Testnet stopPrice log must preserve 7-decimal precision, got: {:?}",
             logs.iter().map(|l| &l.message).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn test_portfolio_breaker_sync_partial_failure_queues_failed_only_and_locks_across_midnight_483() {
+        use std::sync::atomic::AtomicBool;
+
+        let fail_sol = Arc::new(AtomicBool::new(true));
+        let fail_sol_srv = fail_sol.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let fail_flag = fail_sol_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let req_all = format!("{line}\n{body_str}");
+
+                    let (status, body) = if line.contains("/fapi/v2/balance") {
+                        ("200 OK", r#"[{"asset":"USDT","balance":"1000.0","availableBalance":"900.0","crossUnPnl":"0.0"}]"#.to_string())
+                    } else if line.contains("/fapi/v2/positionRisk") {
+                        if fail_flag.load(Ordering::SeqCst) {
+                            ("200 OK", r#"[
+                                {"symbol":"ETHUSDT","positionAmt":"0.5","entryPrice":"2500","markPrice":"2480","unRealizedProfit":"-10.0","leverage":"5"},
+                                {"symbol":"SOLUSDT","positionAmt":"2.0","entryPrice":"150","markPrice":"145","unRealizedProfit":"-10.0","leverage":"5"}
+                            ]"#.to_string())
+                        } else {
+                            ("200 OK", r#"[
+                                {"symbol":"SOLUSDT","positionAmt":"2.0","entryPrice":"150","markPrice":"145","unRealizedProfit":"-10.0","leverage":"5"}
+                            ]"#.to_string())
+                        }
+                    } else if line.contains("/fapi/v1/positionSide/dual") {
+                        ("200 OK", r#"{"dualSidePosition":false}"#.to_string())
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#.to_string())
+                    } else if line.contains("POST /fapi/v1/order") {
+                        if req_all.contains("symbol=SOLUSDT") && fail_flag.load(Ordering::SeqCst) {
+                            ("500 Internal Server Error", r#"{"code":-1000,"msg":"sol close failed"}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"orderId":7101,"executedQty":"1.0","avgPrice":"145"}"#.to_string())
+                        }
+                    } else {
+                        ("200 OK", "[]".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        let fc = state.futures_client().await;
+        let cfg = StrategyConfig {
+            auto_enabled: true,
+            mode: ExecutionMode::BinanceTestnet,
+            symbols: vec!["BTCUSDT".into()],
+            ..Default::default()
+        };
+        *state.strategy_config.write().await = cfg.clone();
+
+        let base = format!("http://{addr}");
+        let other_syms = vec!["ETHUSDT".to_string(), "SOLUSDT".to_string()];
+        maybe_sync_closed_other_symbols_to_testnet(
+            &state,
+            &fc,
+            &cfg,
+            Some(("k", "s")),
+            Some(&base),
+            &other_syms,
+            None,
+        )
+        .await;
+
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            assert_eq!(
+                paper.pending_testnet_closes,
+                vec!["SOLUSDT".to_string()],
+                "only failed symbol SOLUSDT must be queued for retry; ETHUSDT succeeded"
+            );
+            assert!(
+                paper.circuit_breaker_reason.is_some(),
+                "must trigger persistent fault circuit breaker"
+            );
+            // Cross UTC midnight: fault breaker must remain locked
+            let next_day_ms = (paper.last_day_bucket + 1) * 86_400_000 + 5_000;
+            let _ = paper.check_realtime_risk("BTCUSDT", 50_000.0, &cfg, next_day_ms);
+            assert!(
+                paper.circuit_breaker_reason.is_some(),
+                "fault breaker must remain locked across UTC midnight"
+            );
+        }
+
+        // Now allow SOLUSDT close to succeed and verify retry_pending_testnet_closes_with_exec clears SOLUSDT
+        // followed by reconcile_testnet_portfolio_with_epoch.
+        fail_sol.store(false, Ordering::SeqCst);
+        let exec = TestnetExecutor::new(Some(&base)).expect("exec");
+        let mut untracked = HashSet::from(["SOLUSDT".to_string(), "BTCUSDT".to_string()]);
+        let retried = retry_pending_testnet_closes_with_exec(
+            &state,
+            &exec,
+            "k",
+            "s",
+            &mut untracked,
+            None,
+        )
+        .await;
+        assert!(retried, "retry helper must report queue update on success");
+        assert!(
+            !untracked.contains("SOLUSDT") && untracked.contains("BTCUSDT"),
+            "retry helper must clear only closed symbol from untracked_tn_syms: {untracked:?}"
+        );
+        let (_, post_retry_untracked) = reconcile_testnet_portfolio_with_epoch(
+            &state,
+            &exec,
+            "k",
+            "s",
+            10_000,
+            None,
+        )
+        .await
+        .expect("reconcile after retry");
+        assert!(post_retry_untracked.contains("SOLUSDT") || !post_retry_untracked.contains("ETHUSDT"));
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            assert!(
+                paper.pending_testnet_closes.is_empty(),
+                "retry helper must remove SOLUSDT after close succeeds: {:?}",
+                paper.pending_testnet_closes
+            );
+            let day2_ms = (paper.last_day_bucket + 2) * 86_400_000 + 5_000;
+            let _ = paper.check_realtime_risk("BTCUSDT", 50_000.0, &cfg, day2_ms);
+            assert!(
+                paper.circuit_breaker_reason.is_some(),
+                "manual-check fault breaker must stay locked across midnight even after queue drains"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bar_still_forming_2r_partial_persists_immediately_on_mid_loop_abort_483() {
+        use bcm_binance::EndpointPool;
+        use bcm_core::ProxyMode;
+        use bcm_storage::{platform_cipher_for_db, Storage};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("forming_2r_abort.sqlite3");
+        let storage = Arc::new(
+            Storage::open(&db_path, platform_cipher_for_db(&db_path).expect("cipher"))
+                .expect("open disk storage"),
+        );
+        let state = Arc::new(AppCoreState::from_storage(storage.clone()).expect("from_storage"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state_hook = state.clone();
+        let abort_eth = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let abort_eth_srv = abort_eth.clone();
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_700_000_000_000);
+        let bar_open_ms = now_ms - 60_000;
+        let bar_close_ms = bar_open_ms + 899_999;
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let st = state_hook.clone();
+                let abort_flag = abort_eth_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("exchangeInfo") {
+                        r#"{"symbols":[{"symbol":"BTCUSDT","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","stepSize":"0.001"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}"#.to_string()
+                    } else if first_line.contains("symbol=ETHUSDT") {
+                        if abort_flag.load(Ordering::SeqCst) {
+                            st.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "[]".to_string()
+                    } else {
+                        // Latest forming candle price = 52500 (>= 2R target 52000 for entry=50000, stop=49000)
+                        format!(
+                            r#"[[{bar_open_ms},"50100.00","52600.00","50000.00","52500.00","1000.0",{bar_close_ms},"50000000.0",10,"500.0","25000000.0","0"]]"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("mock pool"),
+        );
+        *state.endpoint_pool.write().await = mock_pool;
+        {
+            let mut c = state.strategy_config.write().await;
+            c.auto_enabled = true;
+            c.interval = "15m".into();
+            c.symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        }
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.last_day_bucket = now_ms / 86_400_000;
+            let mut pos = sample_position("BTCUSDT");
+            pos.qty = 0.04;
+            pos.margin_used_usdt = 400.0;
+            pos.opened_at_ms = now_ms - 120_000;
+            pos.last_funding_bucket = Some(now_ms / (8 * 3_600_000));
+            paper.available_margin_usdt = 600.0;
+            paper.open_positions.push(pos);
+            paper.last_bar_open_time_ms.insert("BTCUSDT".into(), bar_open_ms);
+            paper.refresh_equity();
+        }
+
+        run_strategy_cycle_inner(None, &state).await;
+
+        let persisted = storage
+            .load_strategy_state()
+            .expect("load after forming 2R")
+            .expect("bar_still_forming 2R partial must persist immediately before ETHUSDT aborts loop");
+        let saved_paper: bcm_strategy::PaperPortfolio =
+            serde_json::from_str(&persisted.1).expect("deserialize persisted paper");
+        assert_eq!(saved_paper.open_positions.len(), 1);
+        assert!(saved_paper.open_positions[0].partial_taken, "partial_taken must be persisted");
+        assert!(
+            (saved_paper.open_positions[0].qty - 0.02).abs() < 1e-9,
+            "qty must be halved once to 0.02, got {}",
+            saved_paper.open_positions[0].qty
+        );
+        assert_eq!(saved_paper.closed_trades.len(), 1);
+
+        // Simulate restart from disk and run another forming-bar cycle: must NOT double-halve
+        abort_eth.store(false, Ordering::SeqCst);
+        let storage2 = Arc::new(
+            Storage::open(&db_path, platform_cipher_for_db(&db_path).expect("cipher2"))
+                .expect("reopen storage"),
+        );
+        let state2 = Arc::new(AppCoreState::from_storage(storage2).expect("rehydrate state"));
+        *state2.endpoint_pool.write().await = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("mock pool2"),
+        );
+        run_strategy_cycle_inner(None, &state2).await;
+
+        let paper2 = state2.paper_portfolio.read().await;
+        assert_eq!(paper2.open_positions.len(), 1);
+        assert!(
+            (paper2.open_positions[0].qty - 0.02).abs() < 1e-9,
+            "restarted cycle must NOT halve 2R position a second time, got {}",
+            paper2.open_positions[0].qty
+        );
+        assert_eq!(paper2.closed_trades.len(), 1);
     }
 }

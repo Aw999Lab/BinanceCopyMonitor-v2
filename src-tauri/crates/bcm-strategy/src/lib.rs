@@ -34,6 +34,6 @@ pub use strategies::{
     PrecomputedIndicators, SignalAction, StrategySignal,
 };
 pub use testnet::{
-    TestnetBalanceInfo, TestnetExecutor, TestnetOrderError, TestnetOrderReceipt,
-    TestnetOrderRequest, TestnetPosition, BINANCE_FUTURES_TESTNET_URL,
+    CloseSymbolsError, TestnetBalanceInfo, TestnetExecutor, TestnetOrderError,
+    TestnetOrderReceipt, TestnetOrderRequest, TestnetPosition, BINANCE_FUTURES_TESTNET_URL,
 };
