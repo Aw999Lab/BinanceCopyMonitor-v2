@@ -310,6 +310,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const initialSecretStatusRef = useRef(initialSecretStatus);
+  initialSecretStatusRef.current = initialSecretStatus;
+  const initialSecretStatusUpdatedAtMsRef = useRef(initialSecretStatusUpdatedAtMs);
+  initialSecretStatusUpdatedAtMsRef.current = initialSecretStatusUpdatedAtMs;
+  const onSecretStatusChangeRef = useRef(onSecretStatusChange);
+  onSecretStatusChangeRef.current = onSecretStatusChange;
   const lastSyncedCustomProxyUrlRef = useRef(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : '',
   );
@@ -391,12 +397,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     if (!open) return;
     const now = Date.now();
+    const curInitialSecretStatus = initialSecretStatusRef.current;
+    const curUpdatedAtMs = initialSecretStatusUpdatedAtMsRef.current;
     const hasFreshInitial =
-      initialSecretStatus !== null &&
-      initialSecretStatusUpdatedAtMs > 0 &&
-      now - initialSecretStatusUpdatedAtMs < 60_000;
+      curInitialSecretStatus !== null &&
+      curUpdatedAtMs > 0 &&
+      now - curUpdatedAtMs < 60_000;
     if (hasFreshInitial) {
-      setSecretStatus(initialSecretStatus);
+      setSecretStatus(curInitialSecretStatus);
       return;
     }
     let cancelled = false;
@@ -405,7 +413,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       .then((st) => {
         if (!cancelled) {
           setSecretStatus(st);
-          onSecretStatusChange?.(st);
+          onSecretStatusChangeRef.current?.(st);
         }
       })
       .catch((err) => {
@@ -418,7 +426,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, bridge, initialSecretStatus, initialSecretStatusUpdatedAtMs, onSecretStatusChange]);
+  }, [open, bridge]);
 
   useEffect(() => {
     if (!open || !bridge.getMobileMonitoringStatus) return;

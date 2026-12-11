@@ -472,6 +472,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const watchedSquareCreatorsSeqRef = useRef(0);
   const squareBookmarksSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
+  const endpointPeriodicInFlightRef = useRef(false);
+  const endpointHealthSeqRef = useRef(0);
   const [section, setSection] = useState<NavSection>('futures');
   const sectionRef = useRef<NavSection>('futures');
   const [squareResetSeq, setSquareResetSeq] = useState(0);
@@ -784,6 +786,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       const startupAnomalyCfgSeq = ++anomalyConfigSeqRef.current;
       const startupCreatorsSeq = ++watchedSquareCreatorsSeqRef.current;
       const startupBookmarksSeq = ++squareBookmarksSeqRef.current;
+      const startupEndpointSeq = ++endpointHealthSeqRef.current;
 
       return Promise.allSettled([
         bridge.getInitialTicks(),
@@ -823,7 +826,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           } else if (rowsRes.status === 'rejected') {
             failedLabels.push('历史告警记录');
           }
-          if (epsRes.status === 'fulfilled') {
+          if (epsRes.status === 'fulfilled' && startupEndpointSeq === endpointHealthSeqRef.current) {
             const eps = epsRes.value;
             if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
               setEndpoints((prev) => (areEndpointListsEqual(prev, eps) ? prev : eps));
@@ -999,10 +1002,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     void loadStartupPersistedLists(() => {
       endpointRefreshTimer = window.setTimeout(() => {
         if (!mounted || endpointsUpdatedByUserRef.current || proxySwitchingRef.current) return;
+        const epSeq = ++endpointHealthSeqRef.current;
         void bridge
           .getEndpointHealth()
           .then((fresh) => {
-            if (mounted && !endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
+            if (
+              mounted &&
+              !endpointsUpdatedByUserRef.current &&
+              !proxySwitchingRef.current &&
+              epSeq === endpointHealthSeqRef.current
+            ) {
               setEndpoints(fresh);
             }
           })
@@ -1363,17 +1372,28 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       );
 
     endpointPeriodicTimer = window.setInterval(() => {
-      if (!mounted || proxySwitchingRef.current) return;
+      if (!mounted || proxySwitchingRef.current || endpointPeriodicInFlightRef.current) return;
       if (typeof document !== 'undefined' && document.hidden) return;
+      endpointPeriodicInFlightRef.current = true;
+      const epSeq = ++endpointHealthSeqRef.current;
       void bridge
         .getEndpointHealth()
         .then((fresh) => {
-          if (mounted && !proxySwitchingRef.current) {
+          if (
+            mounted &&
+            !proxySwitchingRef.current &&
+            epSeq === endpointHealthSeqRef.current
+          ) {
             setEndpoints((prev) => (areEndpointListsEqual(prev, fresh) ? prev : fresh));
           }
         })
         .catch((err) => {
           console.warn('[bcm] periodic getEndpointHealth failed:', err);
+        })
+        .finally(() => {
+          if (mounted) {
+            endpointPeriodicInFlightRef.current = false;
+          }
         });
     }, 45_000);
 
@@ -1499,6 +1519,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     return () => {
       mounted = false;
       isMountedRef.current = false;
+      endpointPeriodicInFlightRef.current = false;
+      endpointHealthSeqRef.current += 1;
       if (endpointRefreshTimer !== undefined) {
         window.clearTimeout(endpointRefreshTimer);
       }
@@ -1604,10 +1626,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .catch((err) => {
             console.warn('[bcm] resume listAlerts failed:', err);
           });
+        const resumeEpSeq = ++endpointHealthSeqRef.current;
         void bridge
           .getEndpointHealth()
           .then((fresh) => {
-            if (isMountedRef.current && !proxySwitchingRef.current) {
+            if (
+              isMountedRef.current &&
+              !proxySwitchingRef.current &&
+              resumeEpSeq === endpointHealthSeqRef.current
+            ) {
               setEndpoints((prev) => (areEndpointListsEqual(prev, fresh) ? prev : fresh));
             }
           })
@@ -1720,6 +1747,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   const handleProxyReapplied = useCallback(() => {
     invalidateCoalescedBridge(bridge);
+    endpointHealthSeqRef.current += 1;
     setProxyCacheEpoch((n) => n + 1);
     futuresMarketCacheRef.current.clear();
     futuresDerivCacheRef.current.clear();
@@ -1826,7 +1854,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         }
       }
     },
-    [applyThemeAttribute, bridge],
+    [applyThemeAttribute, bridge, handleProxyReapplied],
   );
 
   const handleToggleTheme = async () => {
@@ -1887,7 +1915,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     }
   };
 
-  const handleTriggerDemo = async () => {
+  const handleTriggerDemo = useCallback(async () => {
     try {
       await bridge.triggerDemoAlert();
       const alertsSeq = ++alertsSeqRef.current;
@@ -1932,7 +1960,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         explicitDemo: true,
       });
     }
-  };
+  }, [bridge]);
 
   const openDrawer = useCallback((tab: DrawerTabKind = 'notify') => {
     setDrawerTab(tab);
@@ -1947,6 +1975,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleOpenSettingsDrawer = useCallback(() => {
     openDrawer('notify');
   }, [openDrawer]);
+
+  const handleOpenNetworkDrawer = useCallback(() => {
+    openDrawer('network');
+  }, [openDrawer]);
+
+  const handleRetryLoadSettings = useCallback(() => {
+    void loadSettingsFromBridge();
+  }, [loadSettingsFromBridge]);
+
+  const handleRetryOpenDbAction = useCallback(() => {
+    void handleRetryOpenDb();
+  }, [handleRetryOpenDb]);
 
   const handleInstallUpdate = useCallback(async () => {
     setInstallingUpdate(true);
@@ -2201,6 +2241,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, [section]);
   const handleEndpointsUpdated = useCallback((next: EndpointHealth[]) => {
     endpointsUpdatedByUserRef.current = true;
+    endpointHealthSeqRef.current += 1;
     setEndpoints(next);
   }, []);
   const handleProxySwitchingChange = useCallback((switching: boolean) => {
@@ -2808,9 +2849,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
-              onOpenNetworkSettings={() => openDrawer('network')}
+              onOpenNetworkSettings={handleOpenNetworkDrawer}
               voicePhoneEnabled={settings.voice_phone_enabled}
-              onOpenNotifySettings={() => openDrawer('notify')}
+              onOpenNotifySettings={handleOpenSettingsDrawer}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
             />
@@ -2851,7 +2892,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onCacheDerivatives={handleCacheDerivatives}
               proxyMode={settings.proxy_mode}
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
-              onOpenNetworkSettings={() => openDrawer('network')}
+              onOpenNetworkSettings={handleOpenNetworkDrawer}
             />
           </Suspense>
         </ErrorBoundary>
@@ -2884,7 +2925,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               popupEnabled={settings.popup_enabled}
               onEnablePopup={handleEnablePopup}
-              onOpenNetworkSettings={() => openDrawer('network')}
+              onOpenNetworkSettings={handleOpenNetworkDrawer}
             />
           </Suspense>
         </ErrorBoundary>
@@ -2928,7 +2969,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               backtestSyncSeq={strategyBacktestSyncSeq}
               cacheEpoch={proxyCacheEpoch + onlineResyncSeq}
               proxyMode={settings.proxy_mode}
-              onOpenNetworkSettings={() => openDrawer('network')}
+              onOpenNetworkSettings={handleOpenNetworkDrawer}
               onSecretStatusChange={handleSecretStatusChange}
             />
           </Suspense>
@@ -3119,12 +3160,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               settingsReady={settingsReady}
               settingsLoadError={settingsLoadError}
               settingsTempUnlocked={settingsTempUnlocked}
-              onRetryLoadSettings={() => void loadSettingsFromBridge()}
+              onRetryLoadSettings={handleRetryLoadSettings}
               onUnlockDefaultSettings={handleUnlockDefaultSettings}
               onConfirmOverwriteDefaultSettings={handleConfirmOverwriteDefaultSettings}
               dbDegraded={runtimeProfile.db_degraded}
               dbErrorSummary={runtimeProfile.db_error_summary}
-              onRetryOpenDb={() => void handleRetryOpenDb()}
+              onRetryOpenDb={handleRetryOpenDbAction}
               onSaveSettings={handleSaveSettings}
               onProxyReapplied={handleProxyReapplied}
               bridge={bridge}

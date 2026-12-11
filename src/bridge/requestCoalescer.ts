@@ -32,6 +32,9 @@ export function invalidateCoalescedBridge(bridge: BcmBridge): void {
  * dynamic property overrides on the underlying bridge (e.g. in tests).
  */
 export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
+  if (coalescerInvalidators.has(bridge)) {
+    return bridge;
+  }
   const inflightDerivatives = new Map<string, ReturnType<BcmBridge['getDerivativesOverview']>>();
   const inflightLobby = new Map<string, ReturnType<BcmBridge['queryCopyLobby']>>();
   const inflightSquare = new Map<string, ReturnType<BcmBridge['querySquareFeed']>>();

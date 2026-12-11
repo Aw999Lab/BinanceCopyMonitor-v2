@@ -2563,6 +2563,208 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
   );
 });
 
+interface ChartHoverState {
+  idx: number | null;
+  y: number | null;
+}
+
+interface ChartHoverStore {
+  getState: () => ChartHoverState;
+  getIdx: () => number | null;
+  setIdx: (idx: number | null) => void;
+  setY: (y: number | null) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createChartHoverStore(): ChartHoverStore {
+  let state: ChartHoverState = { idx: null, y: null };
+  const listeners = new Set<() => void>();
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+  return {
+    getState: () => state,
+    getIdx: () => state.idx,
+    setIdx: (idx) => {
+      if (state.idx === idx) return;
+      state = { ...state, idx };
+      emit();
+    },
+    setY: (y) => {
+      if (state.y === y) return;
+      state = { ...state, y };
+      emit();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+interface OhlcHudProps {
+  hoverStore: ChartHoverStore;
+  ohlcOverlayRef: RefObject<HTMLDivElement | null>;
+  chartWidthPx: number;
+  candlePlotW: number | null;
+  klines: KlineBar[];
+  closedBarsLen: number;
+  visibleBarsLen: number;
+  startIdx: number;
+  prefixMa7: (number | null)[];
+  prefixMa25: (number | null)[];
+  prefixMa99: (number | null)[];
+  tailMa7: number | null;
+  tailMa25: number | null;
+  tailMa99: number | null;
+  pricePrecision: number;
+  quantityPrecision: number;
+  activeSymbolNorm: string;
+  theme: AppSettings['theme'];
+}
+
+const MemoOhlcHud = memo(function MemoOhlcHud({
+  hoverStore,
+  ohlcOverlayRef,
+  chartWidthPx,
+  candlePlotW,
+  klines,
+  closedBarsLen,
+  visibleBarsLen,
+  startIdx,
+  prefixMa7,
+  prefixMa25,
+  prefixMa99,
+  tailMa7,
+  tailMa25,
+  tailMa99,
+  pricePrecision,
+  quantityPrecision,
+  activeSymbolNorm,
+  theme,
+}: OhlcHudProps) {
+  const hoverIdx = useSyncExternalStore(
+    hoverStore.subscribe,
+    hoverStore.getIdx,
+    hoverStore.getIdx,
+  );
+  const inspectedIdx =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBarsLen
+      ? startIdx + hoverIdx
+      : klines.length - 1;
+  const inspectedBar = inspectedIdx >= 0 ? klines[inspectedIdx] : null;
+  if (!inspectedBar) return null;
+
+  const inspectedMa7 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBarsLen
+        ? tailMa7
+        : (prefixMa7[inspectedIdx] ?? null)
+      : null;
+  const inspectedMa25 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBarsLen
+        ? tailMa25
+        : (prefixMa25[inspectedIdx] ?? null)
+      : null;
+  const inspectedMa99 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBarsLen
+        ? tailMa99
+        : (prefixMa99[inspectedIdx] ?? null)
+      : null;
+
+  const isNarrowChart = chartWidthPx <= 480;
+  const showDetailedHud = !isNarrowChart || hoverIdx !== null;
+
+  return (
+    <div
+      ref={ohlcOverlayRef}
+      className="ohlc-overlay num"
+      style={{
+        maxWidth:
+          candlePlotW !== null ? Math.max(80, candlePlotW - 12) : 'calc(100% - 148px)',
+      }}
+    >
+      <div
+        style={{
+          color: 'var(--color-TertiaryText)',
+          display: 'flex',
+          gap: isNarrowChart ? '1px 6px' : 8,
+          flexWrap: 'wrap',
+        }}
+      >
+        {showDetailedHud && (
+          <span>
+            {formatDateTimeZh(inspectedBar.open_time_ms, {
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            })}
+          </span>
+        )}
+        <span>
+          开{' '}
+          <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+            {formatByPrecision(inspectedBar.open, pricePrecision)}
+          </b>
+        </span>
+        <span>
+          高{' '}
+          <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+            {formatByPrecision(inspectedBar.high, pricePrecision)}
+          </b>
+        </span>
+        <span>
+          低{' '}
+          <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+            {formatByPrecision(inspectedBar.low, pricePrecision)}
+          </b>
+        </span>
+        <span>
+          收{' '}
+          <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+            {formatByPrecision(inspectedBar.close, pricePrecision)}
+          </b>
+        </span>
+        {showDetailedHud && (
+          <span>量 {formatSmartQty(inspectedBar.volume, activeSymbolNorm, quantityPrecision)}</span>
+        )}
+      </div>
+      <div
+        style={{
+          display: 'flex',
+          gap: isNarrowChart ? '1px 8px' : 12,
+          flexWrap: 'wrap',
+          fontWeight: 600,
+        }}
+      >
+        {inspectedMa7 !== null && (
+          <span style={{ color: 'var(--color-PrimaryYellow)' }}>
+            MA(7) {formatByPrecision(inspectedMa7, pricePrecision)}
+          </span>
+        )}
+        {inspectedMa25 !== null && (
+          <span style={{ color: theme === 'Light' ? '#B81D8A' : '#EB40B5' }}>
+            MA(25) {formatByPrecision(inspectedMa25, pricePrecision)}
+          </span>
+        )}
+        {showDetailedHud && inspectedMa99 !== null && (
+          <span style={{ color: theme === 'Light' ? '#6244E8' : '#9B87FF' }}>
+            MA(99) {formatByPrecision(inspectedMa99, pricePrecision)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   bridge,
   settings,
@@ -2742,8 +2944,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [panOffset, setPanOffset] = useState<number>(0);
   const [priceScaleFactor, setPriceScaleFactor] = useState<number>(1);
   const [hoveringPriceAxis, setHoveringPriceAxis] = useState<boolean>(false);
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [hoverY, setHoverY] = useState<number | null>(null);
+  const [hoverStore] = useState<ChartHoverStore>(createChartHoverStore);
   const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(
     initialViewPrefs?.crosshairEnabled ?? true,
   );
@@ -2807,7 +3008,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const lastWsReportedFrameAtMsRef = useRef(0);
   const lastWsKlineAtMsRef = useRef(0);
   const pendingInitialWsBarsRef = useRef<Map<string, KlineBar[]>>(new Map());
-  const [liveMarkNowMs, setLiveMarkNowMs] = useState(() => Date.now());
+  const [liveMarkExpired, setLiveMarkExpired] = useState(false);
   const lastMarketFrameAtRef = useRef<number>(0);
 
   // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
@@ -2909,10 +3110,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   visibleCountRef.current = visibleCount;
   const panOffsetRef = useRef<number>(panOffset);
   panOffsetRef.current = panOffset;
-  const hoverIdxRef = useRef<number | null>(hoverIdx);
-  hoverIdxRef.current = hoverIdx;
-  const hoverYRef = useRef<number | null>(hoverY);
-  hoverYRef.current = hoverY;
+  const hoverIdxRef = useRef<number | null>(null);
+  const hoverYRef = useRef<number | null>(null);
+  const setHoverIdx = useCallback(
+    (idx: number | null) => {
+      hoverIdxRef.current = idx;
+      hoverStore.setIdx(idx);
+    },
+    [hoverStore],
+  );
+  const setHoverY = useCallback(
+    (y: number | null) => {
+      hoverYRef.current = y;
+      hoverStore.setY(y);
+    },
+    [hoverStore],
+  );
   const crosshairEnabledRef = useRef<boolean>(crosshairEnabled);
   crosshairEnabledRef.current = crosshairEnabled;
   const hoveringPriceAxisRef = useRef<boolean>(hoveringPriceAxis);
@@ -3293,6 +3506,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const seq = ++derivReqSeq.current;
     setLiveTradeTick(null);
     setLiveMarkState(null);
+    setLiveMarkExpired(false);
     setSymbolInputError(null);
 
     const cachedDeriv = getCachedDerivatives?.(effectSym);
@@ -3417,7 +3631,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (!Number.isFinite(mp.mark_price) || mp.mark_price <= 0) return;
         const now = Date.now();
         lastMarketFrameAtRef.current = now;
-        setLiveMarkNowMs(now);
+        setLiveMarkExpired(false);
         if (streamStaleRef.current) setStreamStale(false);
         setLiveMarkState({
           symbol: effectSym,
@@ -3608,11 +3822,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setWsLastError(null);
     const staleTimerId = window.setInterval(() => {
       if (!mounted) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       const now = Date.now();
-      setLiveMarkNowMs(now);
       const last = lastMarketFrameAtRef.current;
       const nextStale = last > 0 && now - last > 15_000;
-      setStreamStale((prev) => (prev === nextStale ? prev : nextStale));
+      if (streamStaleRef.current !== nextStale) {
+        setStreamStale(nextStale);
+      }
     }, 3_000);
 
     const flushPendingTrades = () => {
@@ -3967,6 +4183,40 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     };
   }, [bridge, activeSymbolNorm, interval]);
 
+  useEffect(() => {
+    if (!liveMarkState || liveMarkState.symbol !== activeSymbolNorm) return;
+    const checkExpiry = () => {
+      if (typeof document !== 'undefined' && document.hidden) return false;
+      if (Date.now() - liveMarkState.receivedAtMs > LIVE_MARK_STALE_MS) {
+        setLiveMarkExpired(true);
+        return true;
+      }
+      return false;
+    };
+    if (checkExpiry()) return undefined;
+    const remainingMs = Math.max(
+      0,
+      LIVE_MARK_STALE_MS - (Date.now() - liveMarkState.receivedAtMs) + 50,
+    );
+    const timerId = window.setTimeout(() => {
+      checkExpiry();
+    }, remainingMs);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        checkExpiry();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [liveMarkState, activeSymbolNorm]);
+
   const activeDerivError =
     derivErrorState && derivErrorState.symbol === activeSymbolNorm
       ? derivErrorState.message
@@ -3977,7 +4227,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const useLiveMark =
     liveMark !== null &&
     liveMark.data.mark_price > 0 &&
-    liveMarkNowMs - liveMark.receivedAtMs <= LIVE_MARK_STALE_MS;
+    !liveMarkExpired;
   const activeMarkPrice = useLiveMark
     ? liveMark.data.mark_price
     : (derivatives?.mark_price ?? null);
@@ -4238,30 +4488,6 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }>({ tailBar: null, tailMa7: null, tailMa25: null, tailMa99: null });
   liveTailSnapshotRef.current = { tailBar, tailMa7, tailMa25, tailMa99 };
 
-  const inspectedIdx =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length
-      ? startIdx + hoverIdx
-      : klines.length - 1;
-  const inspectedBar = inspectedIdx >= 0 ? klines[inspectedIdx] : null;
-  const inspectedMa7 =
-    inspectedIdx >= 0
-      ? inspectedIdx === closedBars.length
-        ? tailMa7
-        : (prefixMa7[inspectedIdx] ?? null)
-      : null;
-  const inspectedMa25 =
-    inspectedIdx >= 0
-      ? inspectedIdx === closedBars.length
-        ? tailMa25
-        : (prefixMa25[inspectedIdx] ?? null)
-      : null;
-  const inspectedMa99 =
-    inspectedIdx >= 0
-      ? inspectedIdx === closedBars.length
-        ? tailMa99
-        : (prefixMa99[inspectedIdx] ?? null)
-      : null;
-
   const closedBoundsKey = `${activeSymbolNorm}:${interval}:${startIdx}:${closedEndIdx}:${closedBars.length}`;
   const [tailEnvelope, setTailEnvelope] = useState<{
     key: string;
@@ -4380,16 +4606,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   chartScaleRef.current = chartScale;
 
   useLayoutEffect(() => {
-    if (hoverSourceRef.current !== 'keyboard' || hoverIdx === null) return;
-    const bar = visibleBars[hoverIdx];
+    const { idx: curHoverIdx, y: curHoverY } = hoverStore.getState();
+    if (hoverSourceRef.current !== 'keyboard' || curHoverIdx === null) return;
+    const bar = visibleBars[curHoverIdx];
     if (!bar) return;
     const nextY = chartScale
       ? Math.min(chartScale.plotBot, Math.max(chartScale.topPad, chartScale.priceToY(bar.close)))
       : Math.round((effectiveChartHeight || getDefaultChartHeight()) * 0.45);
-    if (Number.isFinite(nextY) && (hoverY === null || Math.abs(hoverY - nextY) >= 0.5)) {
+    if (Number.isFinite(nextY) && (curHoverY === null || Math.abs(curHoverY - nextY) >= 0.5)) {
       setHoverY(nextY);
     }
-  }, [hoverIdx, visibleBars, chartScale, effectiveChartHeight, hoverY]);
+  }, [hoverStore, setHoverY, visibleBars, chartScale, effectiveChartHeight]);
   const outOfViewportTraderBadges = useMemo(() => {
     if (!showTraderOverlay || !chartScale || activeTraderOverlayLines.length === 0) return [];
     return summarizeOutOfViewportTraderOverlays({
@@ -4507,7 +4734,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return observeElementHeight(ohlcOverlayRef.current, (h) => {
       setOhlcHudHeight((prev) => (prev === h ? prev : h));
     });
-  }, [Boolean(inspectedBar), chartViewportSize?.width]);
+  }, [klines.length > 0, chartViewportSize?.width]);
 
   const hasAboveOutBadge = outOfViewportTraderBadges.some((b) => b.direction === 'above');
   const hasBelowOutBadge = outOfViewportTraderBadges.some((b) => b.direction === 'below');
@@ -5573,351 +5800,389 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return ys;
   }, [showTraderOverlay, chartScale, activeTraderOverlayLines]);
 
-  const activeLiqHoverY = showLiqOverlay ? hoverY : null;
+  const underlayRafIdRef = useRef<number | null>(null);
+  const drawUnderlayFrameRef = useRef<() => void>(() => {});
+  drawUnderlayFrameRef.current = () => {
+    const cvs = underlayCanvasRef.current;
+    if (!cvs || typeof cvs.getContext !== 'function') return;
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = cvs.getContext('2d');
+    } catch {
+      return;
+    }
+    if (!ctx) return;
+
+    const baseCvs = canvasRef.current;
+    const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
+    const height =
+      chartViewportSize?.height ||
+      baseCvs?.clientHeight ||
+      cvs.clientHeight ||
+      getDefaultChartHeight();
+    const dpr = devicePixelRatio;
+    const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
+    const { scaleX, scaleY } = prepareHiDpiCanvas(
+      cvs,
+      ctx,
+      width,
+      height,
+      dpr,
+      useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
+      useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
+    );
+    if (visibleBarsCount === 0 || !chartScale || !showLiqOverlay || liquidationBands.length === 0) {
+      return;
+    }
+
+    const isLight = settings.theme === 'Light';
+    ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+    ctx.fillRect(0, 0, width, height);
+    const { plotW, candlePlotW, topPad, plotBot, priceToY } = chartScale;
+    const activeLiqHoverY = showLiqOverlay ? hoverStore.getState().y : null;
+    ctx.font = canvasFont(10);
+    const underlayLiq = layoutLiquidationBandOverlays({
+      bands: liquidationBands,
+      candlePlotW,
+      plotW,
+      topPad,
+      plotBot,
+      priceToY,
+      hoverY: activeLiqHoverY,
+      avoidY: null,
+      isLight,
+      formatCompactUsd,
+      measureTextWidth: (text) => ctx.measureText(text).width,
+    });
+
+    const snappedPlotW = snapToDevicePixel(plotW, scaleX);
+    const snappedCandlePlotW = snapToDevicePixel(candlePlotW, scaleX);
+    for (const rect of underlayLiq.bandRects) {
+      const bandTop = snapToDevicePixel(rect.clampedTop, scaleY);
+      const bandBot = snapToDevicePixel(rect.clampedBot, scaleY);
+      const bandH = Math.max(1 / scaleY, bandBot - bandTop);
+      ctx.fillStyle = rect.fillStyle;
+      ctx.fillRect(0, bandTop, snappedPlotW, bandH);
+
+      const lineW = rect.isHovered ? 1.25 : 1;
+      const centerYStroke = snapStrokeToDevicePixel(rect.centerY, scaleY, lineW);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = rect.guideColor;
+      ctx.lineWidth = lineW;
+      ctx.beginPath();
+      ctx.moveTo(rect.isHovered ? 0 : snappedCandlePlotW, centerYStroke);
+      ctx.lineTo(snappedPlotW, centerYStroke);
+      ctx.stroke();
+      ctx.restore();
+    }
+  };
+  const scheduleUnderlayDraw = useCallback(() => {
+    if (underlayRafIdRef.current !== null) return;
+    underlayRafIdRef.current = window.requestAnimationFrame(() => {
+      underlayRafIdRef.current = null;
+      drawUnderlayFrameRef.current();
+    });
+  }, []);
 
   // Underlay canvas: draws CoinGlass liquidation band rectangles strictly BEHIND candlesticks & trader pills
   useEffect(() => {
-    const cvs = underlayCanvasRef.current;
+    scheduleUnderlayDraw();
+    return () => {
+      if (underlayRafIdRef.current !== null) {
+        window.cancelAnimationFrame(underlayRafIdRef.current);
+        underlayRafIdRef.current = null;
+      }
+    };
+  }, [
+    scheduleUnderlayDraw,
+    visibleBarsCount,
+    chartScale,
+    settings.theme,
+    showLiqOverlay,
+    liquidationBands,
+    chartViewportSize,
+    devicePixelRatio,
+  ]);
+
+  useEffect(() => {
+    if (!showLiqOverlay || liquidationBands.length === 0) return undefined;
+    return hoverStore.subscribe(scheduleUnderlayDraw);
+  }, [hoverStore, scheduleUnderlayDraw, showLiqOverlay, liquidationBands.length]);
+
+  const overlayRafIdRef = useRef<number | null>(null);
+  const drawOverlayFrameRef = useRef<() => void>(() => {});
+  drawOverlayFrameRef.current = () => {
+    const cvs = overlayCanvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
-    const rafId = window.requestAnimationFrame(() => {
-      let ctx: CanvasRenderingContext2D | null = null;
-      try {
-        ctx = cvs.getContext('2d');
-      } catch {
-        return;
-      }
-      if (!ctx) return;
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = cvs.getContext('2d');
+    } catch {
+      return;
+    }
+    if (!ctx) return;
 
-      const baseCvs = canvasRef.current;
-      const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
-      const height =
-        chartViewportSize?.height ||
-        baseCvs?.clientHeight ||
-        cvs.clientHeight ||
-        getDefaultChartHeight();
-      const dpr = devicePixelRatio;
-      const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
-      const { scaleX, scaleY } = prepareHiDpiCanvas(
-        cvs,
-        ctx,
-        width,
-        height,
-        dpr,
-        useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
-        useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
-      );
-      if (visibleBarsCount === 0 || !chartScale || !showLiqOverlay || liquidationBands.length === 0) {
-        return;
-      }
+    const baseCvs = canvasRef.current;
+    const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
+    const height =
+      chartViewportSize?.height ||
+      baseCvs?.clientHeight ||
+      cvs.clientHeight ||
+      getDefaultChartHeight();
+    const dpr = devicePixelRatio;
+    const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
+    const { scaleX, scaleY } = prepareHiDpiCanvas(
+      cvs,
+      ctx,
+      width,
+      height,
+      dpr,
+      useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
+      useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
+    );
+    if (visibleBarsCount === 0 || !chartScale) return;
 
-      const isLight = settings.theme === 'Light';
-      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
-      ctx.fillRect(0, 0, width, height);
-      const { plotW, candlePlotW, topPad, plotBot, priceToY } = chartScale;
+    const { idx: hoverIdx, y: hoverY } = hoverStore.getState();
+    const isLight = settings.theme === 'Light';
+    const {
+      axisW,
+      plotW,
+      candlePlotW,
+      topPad,
+      volH,
+      plotH,
+      plotBot,
+      bottomBadgePad,
+      minP,
+      maxP,
+      priceToY,
+    } = chartScale;
+
+    const livePriceY =
+      refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
+    const isLiveBullish = Boolean(latestBar && latestBar.close >= latestBar.open);
+    const livePriceColor = isLiveBullish ? '#0ECB81' : '#F6465D';
+
+    // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
+    if (livePriceY !== null) {
+      const livePriceYStroke = snapStrokeToDevicePixel(livePriceY, scaleY, 1);
+      ctx.save();
+      ctx.setLineDash([2, 3]);
+      ctx.strokeStyle = livePriceColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, livePriceYStroke);
+      ctx.lineTo(plotW, livePriceYStroke);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (showLiqOverlay && liquidationBands.length > 0) {
       ctx.font = canvasFont(10);
-      const underlayLiq = layoutLiquidationBandOverlays({
+      const overlayLiq = layoutLiquidationBandOverlays({
         bands: liquidationBands,
         candlePlotW,
         plotW,
         topPad,
         plotBot,
         priceToY,
-        hoverY: activeLiqHoverY,
-        avoidY: null,
+        hoverY,
+        avoidY: livePriceY,
+        avoidYs: traderAvoidYs,
         isLight,
         formatCompactUsd,
         measureTextWidth: (text) => ctx.measureText(text).width,
       });
-
-      const snappedPlotW = snapToDevicePixel(plotW, scaleX);
-      const snappedCandlePlotW = snapToDevicePixel(candlePlotW, scaleX);
-      for (const rect of underlayLiq.bandRects) {
-        const bandTop = snapToDevicePixel(rect.clampedTop, scaleY);
-        const bandBot = snapToDevicePixel(rect.clampedBot, scaleY);
-        const bandH = Math.max(1 / scaleY, bandBot - bandTop);
-        ctx.fillStyle = rect.fillStyle;
-        ctx.fillRect(0, bandTop, snappedPlotW, bandH);
-
-        const lineW = rect.isHovered ? 1.25 : 1;
-        const centerYStroke = snapStrokeToDevicePixel(rect.centerY, scaleY, lineW);
+      // Draw right-gutter pills on overlay layer (band rectangles live on underlayCanvasRef behind candles)
+      const snappedGuideLeft = snapToDevicePixel(candlePlotW, scaleX);
+      for (const pill of overlayLiq.pills) {
         ctx.save();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = rect.guideColor;
-        ctx.lineWidth = lineW;
-        ctx.beginPath();
-        ctx.moveTo(rect.isHovered ? 0 : snappedCandlePlotW, centerYStroke);
-        ctx.lineTo(snappedPlotW, centerYStroke);
-        ctx.stroke();
-        ctx.restore();
-      }
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [
-    visibleBarsCount,
-    chartScale,
-    settings.theme,
-    showLiqOverlay,
-    liquidationBands,
-    activeLiqHoverY,
-    chartViewportSize,
-    devicePixelRatio,
-  ]);
-
-  // Lightweight overlay canvas: redraws liquidation right-gutter pills, live price line/badge, axis ticks, and crosshair
-  useEffect(() => {
-    const cvs = overlayCanvasRef.current;
-    if (!cvs || typeof cvs.getContext !== 'function') return;
-    const rafId = window.requestAnimationFrame(() => {
-      let ctx: CanvasRenderingContext2D | null = null;
-      try {
-        ctx = cvs.getContext('2d');
-      } catch {
-        return;
-      }
-      if (!ctx) return;
-
-      const baseCvs = canvasRef.current;
-      const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
-      const height =
-        chartViewportSize?.height ||
-        baseCvs?.clientHeight ||
-        cvs.clientHeight ||
-        getDefaultChartHeight();
-      const dpr = devicePixelRatio;
-      const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
-      const { scaleX, scaleY } = prepareHiDpiCanvas(
-        cvs,
-        ctx,
-        width,
-        height,
-        dpr,
-        useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
-        useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
-      );
-      if (visibleBarsCount === 0 || !chartScale) return;
-
-      const isLight = settings.theme === 'Light';
-      const {
-        axisW,
-        plotW,
-        candlePlotW,
-        topPad,
-        volH,
-        plotH,
-        plotBot,
-        bottomBadgePad,
-        minP,
-        maxP,
-        priceToY,
-      } = chartScale;
-
-      const livePriceY =
-        refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
-      const isLiveBullish = Boolean(latestBar && latestBar.close >= latestBar.open);
-      const livePriceColor = isLiveBullish ? '#0ECB81' : '#F6465D';
-
-      // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
-      if (livePriceY !== null) {
-        const livePriceYStroke = snapStrokeToDevicePixel(livePriceY, scaleY, 1);
-        ctx.save();
-        ctx.setLineDash([2, 3]);
-        ctx.strokeStyle = livePriceColor;
+        ctx.strokeStyle = pill.borderColor;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(0, livePriceYStroke);
-        ctx.lineTo(plotW, livePriceYStroke);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      if (showLiqOverlay && liquidationBands.length > 0) {
-        ctx.font = canvasFont(10);
-        const overlayLiq = layoutLiquidationBandOverlays({
-          bands: liquidationBands,
-          candlePlotW,
-          plotW,
-          topPad,
-          plotBot,
-          priceToY,
-          hoverY,
-          avoidY: livePriceY,
-          avoidYs: traderAvoidYs,
-          isLight,
-          formatCompactUsd,
-          measureTextWidth: (text) => ctx.measureText(text).width,
-        });
-        // Draw right-gutter pills on overlay layer (band rectangles live on underlayCanvasRef behind candles)
-        const snappedGuideLeft = snapToDevicePixel(candlePlotW, scaleX);
-        for (const pill of overlayLiq.pills) {
-          ctx.save();
-          ctx.strokeStyle = pill.borderColor;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(snappedGuideLeft, snapStrokeToDevicePixel(pill.guideY, scaleY, 1));
-          ctx.lineTo(
-            snapStrokeToDevicePixel(pill.x, scaleX, 1),
-            snapStrokeToDevicePixel(pill.y + pill.h / 2, scaleY, 1),
-          );
-          ctx.stroke();
-
-          drawRoundedPillFrame(
-            ctx,
-            pill.x,
-            pill.y,
-            pill.w,
-            pill.h,
-            4,
-            pill.bgColor,
-            pill.borderColor,
-            scaleX,
-            scaleY,
-          );
-          ctx.fillStyle = pill.textColor;
-          ctx.fillText(pill.text, pill.textX, pill.textY, Math.max(20, pill.w - 6));
-          ctx.restore();
-        }
-      }
-
-      // Right price axis labels (hide grid ticks colliding with live price or trader axis tags)
-      const adjustedAxisTags = showTraderOverlay
-        ? deoverlapAxisTagsFromLivePrice(traderAxisTagsRef.current, livePriceY, topPad, plotBot)
-        : [];
-      const axisAvoidRanges: AxisBadgeRange[] = adjustedAxisTags.map((tag) => ({
-        top: tag.y,
-        bottom: tag.y + tag.h,
-      }));
-      if (livePriceY !== null) {
-        axisAvoidRanges.push({ top: livePriceY - 9, bottom: livePriceY + 9 });
-      }
-      const visibleAxisTicks = layoutRightAxisPriceTicks({
-        minP,
-        maxP,
-        topPad,
-        plotH,
-        avoidRanges: axisAvoidRanges,
-      });
-      ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
-      for (const tick of visibleAxisTicks) {
-        drawFittedAxisText(
-          ctx,
-          formatByPrecision(tick.price, symbolSpec.price_precision),
-          plotW + 6,
-          tick.textY,
-          axisW - 9,
-          canvasFont(11),
+        ctx.moveTo(snappedGuideLeft, snapStrokeToDevicePixel(pill.guideY, scaleY, 1));
+        ctx.lineTo(
+          snapStrokeToDevicePixel(pill.x, scaleX, 1),
+          snapStrokeToDevicePixel(pill.y + pill.h / 2, scaleY, 1),
         );
-      }
+        ctx.stroke();
 
-      for (const tag of adjustedAxisTags) {
-        ctx.save();
         drawRoundedPillFrame(
           ctx,
-          tag.x,
-          tag.y,
-          tag.w,
-          tag.h,
-          3,
-          tag.bgColor,
-          tag.borderColor,
+          pill.x,
+          pill.y,
+          pill.w,
+          pill.h,
+          4,
+          pill.bgColor,
+          pill.borderColor,
           scaleX,
           scaleY,
         );
-        ctx.font = canvasFont(tag.fontSize ?? 10);
-        ctx.fillStyle = tag.textColor;
-        ctx.fillText(tag.text, tag.textX, tag.textY, Math.max(20, tag.w - (tag.textX - tag.x) - 2));
+        ctx.fillStyle = pill.textColor;
+        ctx.fillText(pill.text, pill.textX, pill.textY, Math.max(20, pill.w - 6));
         ctx.restore();
       }
+    }
 
-      // Last price right-axis badge (WCAG AA >= 4.5:1 text contrast on both dark & light badges)
-      if (livePriceY !== null) {
-        const badgeLeft = snapToDevicePixel(plotW + 2, scaleX);
-        const badgeRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
-        const badgeTop = snapToDevicePixel(livePriceY - 9, scaleY);
-        const badgeBot = snapToDevicePixel(livePriceY + 9, scaleY);
-        ctx.fillStyle = livePriceColor;
-        ctx.fillRect(
-          badgeLeft,
-          badgeTop,
-          Math.max(1, badgeRight - badgeLeft),
-          Math.max(1, badgeBot - badgeTop),
-        );
-        ctx.fillStyle = '#0B0E11';
+    // Right price axis labels (hide grid ticks colliding with live price or trader axis tags)
+    const adjustedAxisTags = showTraderOverlay
+      ? deoverlapAxisTagsFromLivePrice(traderAxisTagsRef.current, livePriceY, topPad, plotBot)
+      : [];
+    const axisAvoidRanges: AxisBadgeRange[] = adjustedAxisTags.map((tag) => ({
+      top: tag.y,
+      bottom: tag.y + tag.h,
+    }));
+    if (livePriceY !== null) {
+      axisAvoidRanges.push({ top: livePriceY - 9, bottom: livePriceY + 9 });
+    }
+    const visibleAxisTicks = layoutRightAxisPriceTicks({
+      minP,
+      maxP,
+      topPad,
+      plotH,
+      avoidRanges: axisAvoidRanges,
+    });
+    ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
+    for (const tick of visibleAxisTicks) {
+      drawFittedAxisText(
+        ctx,
+        formatByPrecision(tick.price, symbolSpec.price_precision),
+        plotW + 6,
+        tick.textY,
+        axisW - 9,
+        canvasFont(11),
+      );
+    }
+
+    for (const tag of adjustedAxisTags) {
+      ctx.save();
+      drawRoundedPillFrame(
+        ctx,
+        tag.x,
+        tag.y,
+        tag.w,
+        tag.h,
+        3,
+        tag.bgColor,
+        tag.borderColor,
+        scaleX,
+        scaleY,
+      );
+      ctx.font = canvasFont(tag.fontSize ?? 10);
+      ctx.fillStyle = tag.textColor;
+      ctx.fillText(tag.text, tag.textX, tag.textY, Math.max(20, tag.w - (tag.textX - tag.x) - 2));
+      ctx.restore();
+    }
+
+    // Last price right-axis badge (WCAG AA >= 4.5:1 text contrast on both dark & light badges)
+    if (livePriceY !== null) {
+      const badgeLeft = snapToDevicePixel(plotW + 2, scaleX);
+      const badgeRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
+      const badgeTop = snapToDevicePixel(livePriceY - 9, scaleY);
+      const badgeBot = snapToDevicePixel(livePriceY + 9, scaleY);
+      ctx.fillStyle = livePriceColor;
+      ctx.fillRect(
+        badgeLeft,
+        badgeTop,
+        Math.max(1, badgeRight - badgeLeft),
+        Math.max(1, badgeBot - badgeTop),
+      );
+      ctx.fillStyle = '#0B0E11';
+      drawFittedAxisText(
+        ctx,
+        formatByPrecision(refPrice, symbolSpec.price_precision),
+        plotW + 6,
+        livePriceY + 4,
+        axisW - 9,
+        canvasFont(10, 'bold'),
+        canvasFont(9, 'bold'),
+      );
+    }
+
+    // Crosshair + hovered price/time axis pills
+    if (
+      crosshairEnabled &&
+      hoverIdx !== null &&
+      hoverIdx >= 0 &&
+      hoverIdx < visibleBarsCount &&
+      hoverY !== null
+    ) {
+      const slotW = candlePlotW / visibleBarsCount;
+      const cx = snapStrokeToDevicePixel(hoverIdx * slotW + slotW * 0.5, scaleX, 1);
+      const cy = snapStrokeToDevicePixel(Math.min(plotBot, Math.max(topPad, hoverY)), scaleY, 1);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = isLight ? 'rgba(71, 77, 87, 0.72)' : 'rgba(146, 154, 165, 0.72)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, topPad);
+      ctx.lineTo(cx, plotBot);
+      ctx.moveTo(0, cy);
+      ctx.lineTo(plotW, cy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const hoverPrice = maxP - ((cy - topPad) / Math.max(1, plotH)) * (maxP - minP);
+      if (Number.isFinite(hoverPrice) && hoverPrice > 0) {
+        const pillY = Math.min(plotBot - 9, Math.max(topPad + 9, cy));
+        const pLeft = snapToDevicePixel(plotW + 2, scaleX);
+        const pRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
+        const pTop = snapToDevicePixel(pillY - 9, scaleY);
+        const pBot = snapToDevicePixel(pillY + 9, scaleY);
+        ctx.fillStyle = isLight ? '#474D57' : '#363C47';
+        ctx.fillRect(pLeft, pTop, Math.max(1, pRight - pLeft), Math.max(1, pBot - pTop));
+        ctx.fillStyle = '#FFFFFF';
         drawFittedAxisText(
           ctx,
-          formatByPrecision(refPrice, symbolSpec.price_precision),
+          formatByPrecision(hoverPrice, symbolSpec.price_precision),
           plotW + 6,
-          livePriceY + 4,
+          pillY + 4,
           axisW - 9,
-          canvasFont(10, 'bold'),
-          canvasFont(9, 'bold'),
+          canvasFont(10),
+          canvasFont(9),
         );
       }
 
-      // Crosshair + hovered price/time axis pills
-      if (
-        crosshairEnabled &&
-        hoverIdx !== null &&
-        hoverIdx >= 0 &&
-        hoverIdx < visibleBarsCount &&
-        hoverY !== null
-      ) {
-        const slotW = candlePlotW / visibleBarsCount;
-        const cx = snapStrokeToDevicePixel(hoverIdx * slotW + slotW * 0.5, scaleX, 1);
-        const cy = snapStrokeToDevicePixel(Math.min(plotBot, Math.max(topPad, hoverY)), scaleY, 1);
-        ctx.save();
-        ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = isLight ? 'rgba(71, 77, 87, 0.72)' : 'rgba(146, 154, 165, 0.72)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(cx, topPad);
-        ctx.lineTo(cx, plotBot);
-        ctx.moveTo(0, cy);
-        ctx.lineTo(plotW, cy);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        const hoverPrice = maxP - ((cy - topPad) / Math.max(1, plotH)) * (maxP - minP);
-        if (Number.isFinite(hoverPrice) && hoverPrice > 0) {
-          const pillY = Math.min(plotBot - 9, Math.max(topPad + 9, cy));
-          const pLeft = snapToDevicePixel(plotW + 2, scaleX);
-          const pRight = snapToDevicePixel(plotW + axisW - 2, scaleX);
-          const pTop = snapToDevicePixel(pillY - 9, scaleY);
-          const pBot = snapToDevicePixel(pillY + 9, scaleY);
-          ctx.fillStyle = isLight ? '#474D57' : '#363C47';
-          ctx.fillRect(pLeft, pTop, Math.max(1, pRight - pLeft), Math.max(1, pBot - pTop));
-          ctx.fillStyle = '#FFFFFF';
-          drawFittedAxisText(
-            ctx,
-            formatByPrecision(hoverPrice, symbolSpec.price_precision),
-            plotW + 6,
-            pillY + 4,
-            axisW - 9,
-            canvasFont(10),
-            canvasFont(9),
-          );
-        }
-
-        const hoveredBar = visibleBars[hoverIdx];
-        if (hoveredBar) {
-          const timeText = formatAxisTimestamp(hoveredBar.open_time_ms, interval);
-          ctx.font = canvasFont(10);
-          const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
-          const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
-          const ty = plotBot + bottomBadgePad + volH + 1;
-          const tLeft = snapToDevicePixel(tx, scaleX);
-          const tRight = snapToDevicePixel(tx + tw, scaleX);
-          const tTop = snapToDevicePixel(ty, scaleY);
-          const tBot = snapToDevicePixel(ty + 15, scaleY);
-          ctx.fillStyle = isLight ? '#474D57' : '#363C47';
-          ctx.fillRect(tLeft, tTop, Math.max(1, tRight - tLeft), Math.max(1, tBot - tTop));
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillText(timeText, tLeft + 5, tTop + 11);
-        }
-        ctx.restore();
+      const hoveredBar = visibleBars[hoverIdx];
+      if (hoveredBar) {
+        const timeText = formatAxisTimestamp(hoveredBar.open_time_ms, interval);
+        ctx.font = canvasFont(10);
+        const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
+        const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
+        const ty = plotBot + bottomBadgePad + volH + 1;
+        const tLeft = snapToDevicePixel(tx, scaleX);
+        const tRight = snapToDevicePixel(tx + tw, scaleX);
+        const tTop = snapToDevicePixel(ty, scaleY);
+        const tBot = snapToDevicePixel(ty + 15, scaleY);
+        ctx.fillStyle = isLight ? '#474D57' : '#363C47';
+        ctx.fillRect(tLeft, tTop, Math.max(1, tRight - tLeft), Math.max(1, tBot - tTop));
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText(timeText, tLeft + 5, tTop + 11);
       }
+      ctx.restore();
+    }
+  };
+  const scheduleOverlayDraw = useCallback(() => {
+    if (overlayRafIdRef.current !== null) return;
+    overlayRafIdRef.current = window.requestAnimationFrame(() => {
+      overlayRafIdRef.current = null;
+      drawOverlayFrameRef.current();
     });
-    return () => window.cancelAnimationFrame(rafId);
+  }, []);
+
+  // Lightweight overlay canvas: redraws liquidation right-gutter pills, live price line/badge, axis ticks, and crosshair
+  useEffect(() => {
+    scheduleOverlayDraw();
+    return () => {
+      if (overlayRafIdRef.current !== null) {
+        window.cancelAnimationFrame(overlayRafIdRef.current);
+        overlayRafIdRef.current = null;
+      }
+    };
   }, [
+    scheduleOverlayDraw,
     visibleBarsCount,
     visibleBars,
     chartScale,
@@ -5930,13 +6195,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     latestBar,
     interval,
     symbolSpec.price_precision,
-    hoverIdx,
-    hoverY,
     crosshairEnabled,
     chartViewportSize,
     devicePixelRatio,
     fontReadySeq,
   ]);
+
+  useEffect(() => {
+    return hoverStore.subscribe(scheduleOverlayDraw);
+  }, [hoverStore, scheduleOverlayDraw]);
 
   // Benchmark trader & symbol-aware proportional copy sizing (aggregates Hedge Long+Short legs)
   const activeBenchSymSummary = useMemo(
@@ -7355,95 +7622,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               })()}
 
               {/* OHLCV + MA HUD */}
-              {inspectedBar && (() => {
-                const chartWidthPx =
-                  chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
-                const isNarrowChart = chartWidthPx <= 480;
-                const showDetailedHud = !isNarrowChart || hoverIdx !== null;
-                return (
-                <div
-                  ref={ohlcOverlayRef}
-                  className="ohlc-overlay num"
-                  style={{
-                    maxWidth: chartScale
-                      ? Math.max(80, chartScale.candlePlotW - 12)
-                      : 'calc(100% - 148px)',
-                  }}
-                >
-                  <div
-                    style={{
-                      color: 'var(--color-TertiaryText)',
-                      display: 'flex',
-                      gap: isNarrowChart ? '1px 6px' : 8,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    {showDetailedHud && (
-                      <span>
-                        {formatDateTimeZh(inspectedBar.open_time_ms, {
-                          month: '2-digit',
-                          day: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          hour12: false,
-                        })}
-                      </span>
-                    )}
-                    <span>
-                      开{' '}
-                      <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {formatByPrecision(inspectedBar.open, symbolSpec.price_precision)}
-                      </b>
-                    </span>
-                    <span>
-                      高{' '}
-                      <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {formatByPrecision(inspectedBar.high, symbolSpec.price_precision)}
-                      </b>
-                    </span>
-                    <span>
-                      低{' '}
-                      <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {formatByPrecision(inspectedBar.low, symbolSpec.price_precision)}
-                      </b>
-                    </span>
-                    <span>
-                      收{' '}
-                      <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {formatByPrecision(inspectedBar.close, symbolSpec.price_precision)}
-                      </b>
-                    </span>
-                    {showDetailedHud && (
-                      <span>量 {formatSmartQty(inspectedBar.volume, activeSymbolNorm, symbolSpec.quantity_precision)}</span>
-                    )}
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      gap: isNarrowChart ? '1px 8px' : 12,
-                      flexWrap: 'wrap',
-                      fontWeight: 600,
-                    }}
-                  >
-                    {inspectedMa7 !== null && (
-                      <span style={{ color: 'var(--color-PrimaryYellow)' }}>
-                        MA(7) {formatByPrecision(inspectedMa7, symbolSpec.price_precision)}
-                      </span>
-                    )}
-                    {inspectedMa25 !== null && (
-                      <span style={{ color: settings.theme === 'Light' ? '#B81D8A' : '#EB40B5' }}>
-                        MA(25) {formatByPrecision(inspectedMa25, symbolSpec.price_precision)}
-                      </span>
-                    )}
-                    {showDetailedHud && inspectedMa99 !== null && (
-                      <span style={{ color: settings.theme === 'Light' ? '#6244E8' : '#9B87FF' }}>
-                        MA(99) {formatByPrecision(inspectedMa99, symbolSpec.price_precision)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                );
-              })()}
+              <MemoOhlcHud
+                hoverStore={hoverStore}
+                ohlcOverlayRef={ohlcOverlayRef}
+                chartWidthPx={
+                  chartViewportSize?.width || canvasRef.current?.clientWidth || 760
+                }
+                candlePlotW={chartScale?.candlePlotW ?? null}
+                klines={klines}
+                closedBarsLen={closedBars.length}
+                visibleBarsLen={visibleBars.length}
+                startIdx={startIdx}
+                prefixMa7={prefixMa7}
+                prefixMa25={prefixMa25}
+                prefixMa99={prefixMa99}
+                tailMa7={tailMa7}
+                tailMa25={tailMa25}
+                tailMa99={tailMa99}
+                pricePrecision={symbolSpec.price_precision}
+                quantityPrecision={symbolSpec.quantity_precision}
+                activeSymbolNorm={activeSymbolNorm}
+                theme={settings.theme}
+              />
 
               {/* Out-of-viewport above trader price directional indicator + one-click zoom fit */}
               {outOfViewportTraderBadges

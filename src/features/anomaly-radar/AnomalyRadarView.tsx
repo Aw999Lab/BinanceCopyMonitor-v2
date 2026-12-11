@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './anomalyRadar.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
@@ -989,6 +989,462 @@ function mergeFundingLeaderboards(
 
 const EMPTY_LIQS: LiquidationOrderTick[] = [];
 
+interface Liq1hSummaryCardsProps {
+  symbol: string;
+  overview: DerivativesOverview | null;
+  overviewBaselineSeq: number | null;
+  propLiveLiqs?: LiquidationOrderTick[];
+  propWsStatus?: AnomalyWsStatus | null;
+  localWsStatus: AnomalyWsStatus | null;
+  anomalyStore?: AnomalyStore;
+}
+
+const Liq1hSummaryCards = function Liq1hSummaryCards({
+  symbol,
+  overview,
+  overviewBaselineSeq,
+  propLiveLiqs,
+  propWsStatus,
+  localWsStatus,
+  anomalyStore,
+}: Liq1hSummaryCardsProps) {
+  const anomalyStream = useAnomalyStream(anomalyStore);
+  const effectiveLiveLiqs = propLiveLiqs ?? anomalyStream?.liveLiqs ?? EMPTY_LIQS;
+  const effectiveWsStatus =
+    propWsStatus !== undefined
+      ? propWsStatus
+      : anomalyStore
+        ? (anomalyStream?.wsStatus ?? localWsStatus)
+        : localWsStatus;
+  const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
+
+  const { liqLong1hUsdt, liqShort1hUsdt } = useMemo(() => {
+    let longSum = overview?.liq_long_1h_usdt ?? 0;
+    let shortSum = overview?.liq_short_1h_usdt ?? 0;
+    if (overview && !overview.coinglass_api_enhanced) {
+      const cutoffMs = Math.max(0, Date.now() - 3_600_000);
+      const baseKeys = new Set(
+        (overview.recent_liquidations ?? []).map(liqDedupKey),
+      );
+      for (const l of effectiveLiveLiqs) {
+        if (l.symbol.toUpperCase() !== symbol || l.timestamp_ms < cutoffMs) {
+          continue;
+        }
+        const k = liqDedupKey(l);
+        if (baseKeys.has(k)) continue;
+        const seenSeq = anomalyStore ? anomalyStore.getLiqSeq(l) : 0;
+        const isIncremental =
+          overviewBaselineSeq !== null && seenSeq > 0
+            ? seenSeq > overviewBaselineSeq
+            : l.timestamp_ms > overview.fetched_at_ms;
+        if (!isIncremental) continue;
+        baseKeys.add(k);
+        if (l.side.toUpperCase() === 'SELL') {
+          longSum += l.notional_usdt;
+        } else if (l.side.toUpperCase() === 'BUY') {
+          shortSum += l.notional_usdt;
+        }
+      }
+    }
+    return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
+  }, [overview, overviewBaselineSeq, effectiveLiveLiqs, symbol, anomalyStore]);
+
+  return (
+    <>
+      {[
+        {
+          key: 'long',
+          title: `${symbol} 1H 多单强平爆仓`,
+          helpLabel: '1H 多单强平爆仓',
+          value: liqLong1hUsdt,
+          color: 'var(--color-Sell)',
+          liveCaption: liqDisconnected ? '强平流断连重试中 · 多头止损' : '启动后实时累计 · 多头止损',
+          cgCaption: '当前币种跨所 1H 汇总 · 多头止损',
+        },
+        {
+          key: 'short',
+          title: `${symbol} 1H 空单强平爆仓`,
+          helpLabel: '1H 空单强平爆仓',
+          value: liqShort1hUsdt,
+          color: 'var(--color-Buy)',
+          liveCaption: liqDisconnected ? '强平流断连重试中 · 空头轧空' : '启动后实时累计 · 空头轧空',
+          cgCaption: '当前币种跨所 1H 汇总 · 空头轧空',
+        },
+      ].map((card) => (
+        <div key={card.key} className="ar-kpi-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+              <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'keep-all', minWidth: 0 }}>
+                {card.title}
+              </span>
+              <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                <HelpTip label={card.helpLabel} text={LIQ_1H_HELP_TEXT} />
+              </span>
+            </span>
+            {overview?.coinglass_api_enhanced && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="bn-badge-tag">CoinGlass 汇总</span>
+                <HelpTip
+                  label="CoinGlass 跨所汇总"
+                  text="已使用 CoinGlass API Key 补充全网多交易所近 1 小时爆仓汇总数据；未配置时仅统计本地客户端开启后的币安实时爆仓流。"
+                />
+              </span>
+            )}
+          </div>
+          <b style={{ fontSize: 16, color: card.color }}>
+            {overview ? formatOiCompactDollar(card.value) : '--'}
+          </b>
+          <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+            {overview?.coinglass_api_enhanced ? card.cgCaption : card.liveCaption}
+          </span>
+        </div>
+      ))}
+    </>
+  );
+};
+
+interface LiveLiquidationsCardProps {
+  recentLiquidations: LiquidationOrderTick[];
+  propLiveLiqs?: LiquidationOrderTick[];
+  propWsStatus?: AnomalyWsStatus | null;
+  localWsStatus: AnomalyWsStatus | null;
+  anomalyStore?: AnomalyStore;
+  ruleConfig: AnomalyRuleConfig;
+  proxyMode?: ProxyMode;
+  onSelectSymbol: (symbol: string) => void;
+  onJumpToFuturesChart?: (symbol: string) => void;
+}
+
+const LiveLiquidationsCard = function LiveLiquidationsCard({
+  recentLiquidations,
+  propLiveLiqs,
+  propWsStatus,
+  localWsStatus,
+  anomalyStore,
+  ruleConfig,
+  proxyMode,
+  onSelectSymbol,
+  onJumpToFuturesChart,
+}: LiveLiquidationsCardProps) {
+  const anomalyStream = useAnomalyStream(anomalyStore);
+  const effectiveLiveLiqs = propLiveLiqs ?? anomalyStream?.liveLiqs ?? EMPTY_LIQS;
+  const effectiveWsStatus =
+    propWsStatus !== undefined
+      ? propWsStatus
+      : anomalyStore
+        ? (anomalyStream?.wsStatus ?? localWsStatus)
+        : localWsStatus;
+
+  const mergedLiqs = useMemo(() => {
+    const combined = [...effectiveLiveLiqs, ...recentLiquidations];
+    const seen = new Set<string>();
+    const deduped: LiquidationOrderTick[] = [];
+    for (const l of combined) {
+      const k = liqDedupKey(l);
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(l);
+      }
+      if (deduped.length >= 20) break;
+    }
+    return deduped;
+  }, [effectiveLiveLiqs, recentLiquidations]);
+
+  return (
+    <div className="ar-card num">
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+          marginBottom: 4,
+        }}
+      >
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ fontWeight: 700 }}>全市场实时强平爆仓流水</span>
+          <HelpTip
+            label="全市场实时强平爆仓流水"
+            text={`全市场强平单到达即实时记录并滚动展示（强平流水本身无最低金额过滤）；右侧短线精灵仅推送单笔 >= ${formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} 或 60s 连环 >= ${formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)} 的大额爆仓异动。`}
+          />
+        </div>
+        <LiqStreamBadge status={effectiveWsStatus} />
+      </div>
+      <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 8 }}>
+        全量强平实时入流（无金额过滤门槛）· 精灵大额提醒阈值：单笔 &gt;= {formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} / 60s 连环 &gt;= {formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)}
+      </div>
+      <div className="bn-table-scroll">
+        <table className="bn-tbl ar-compact-tbl num">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>合约</th>
+              <th>强平类型</th>
+              <th className="num-col">执行价格</th>
+              <th className="num-col">强平名义金额</th>
+              {onJumpToFuturesChart && <th>操作</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {mergedLiqs.map((liq, idx) => {
+              const isLongLiq = liq.side.toUpperCase() === 'SELL';
+              return (
+                <tr
+                  key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
+                  className="bn-tbl-row-interactive"
+                  onClick={() => onSelectSymbol(liq.symbol)}
+                >
+                  <td style={{ whiteSpace: 'nowrap' }}>{formatTimeZh(liq.timestamp_ms)}</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>
+                    <button
+                      type="button"
+                      className="ar-sym-btn"
+                      aria-label={`切换雷达至 ${liq.symbol}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectSymbol(liq.symbol);
+                      }}
+                    >
+                      <b>{liq.symbol}</b>
+                    </button>
+                  </td>
+                  <td
+                    style={{
+                      color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {isLongLiq ? '多单爆仓' : '空单爆仓'}
+                  </td>
+                  <td className="num-col">{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
+                  <td className="num-col" style={{ fontWeight: 600 }}>{formatLiqTapeNotionalUsd(liq.notional_usdt)}</td>
+                  {onJumpToFuturesChart && (
+                    <td>
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                        aria-label={`查看 ${liq.symbol} 合约K线`}
+                        title={(() => {
+                          const target = mapSymbolToUsdmChart(liq.symbol);
+                          return target && target !== liq.symbol
+                            ? `查看对应 U 本位 ${target} 合约K线`
+                            : undefined;
+                        })()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onJumpToFuturesChart(
+                            mapSymbolToUsdmChart(liq.symbol) ?? liq.symbol,
+                          );
+                        }}
+                      >
+                        K线→
+                      </button>
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+            {mergedLiqs.length === 0 && (
+              <tr>
+                <td colSpan={onJumpToFuturesChart ? 6 : 5} style={{ color: 'var(--color-TertiaryText)' }}>
+                  {getLiqTapeEmptyMessage(effectiveWsStatus, proxyMode)}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
+interface ElfFeedAsideProps {
+  symbol: string;
+  elfFilter: ElfFilter;
+  filteredElf: ElfAnomalyItem[];
+  totalElfCount: number;
+  emptyElfState: { message: string; showAllBtn: boolean; showRulesBtn: boolean };
+  onChangeElfFilter: (filter: ElfFilter) => void;
+  onOpenRulesTab: () => void;
+  onSelectSymbol: (symbol: string) => void;
+  onJumpToFuturesChart?: (symbol: string) => void;
+}
+
+const MemoElfFeedAside = memo(function MemoElfFeedAside({
+  symbol,
+  elfFilter,
+  filteredElf,
+  totalElfCount,
+  emptyElfState,
+  onChangeElfFilter,
+  onOpenRulesTab,
+  onSelectSymbol,
+  onJumpToFuturesChart,
+}: ElfFeedAsideProps) {
+  return (
+    <aside className="ar-card ar-elf-aside">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <span style={{ fontSize: 15, fontWeight: 700 }}>短线精灵实时异动流</span>
+        <button
+          type="button"
+          className="bn-tiny-btn"
+          onClick={onOpenRulesTab}
+        >
+          点位闹钟设置
+        </button>
+      </div>
+
+      <div
+        role="tablist"
+        aria-label="短线精灵异动筛选"
+        className="ar-elf-filter-tabs"
+        onKeyDown={handleTablistKeyDown}
+      >
+        {(
+          [
+            ['ALL', '全部'],
+            ['MOVE', '急涨急跌'],
+            ['WHALE_VOL', '大单/放量'],
+            ['DERIV', '爆仓/费率/OI'],
+            ['TARGET', '点位预警'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={elfFilter === k}
+            tabIndex={elfFilter === k ? 0 : -1}
+            className={`bn-pill-tab ${elfFilter === k ? 'active' : ''}`}
+            onClick={() => onChangeElfFilter(k)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="ar-elf-list num">
+        {filteredElf.map((item) => {
+          const bullish = isElfItemBullish(item);
+          const isActiveSym =
+            symbol === (mapSymbolToUsdmChart(item.symbol) ?? item.symbol);
+          return (
+          <div
+            key={item.id}
+            className={`ar-elf-card ar-elf-card-clickable ${isActiveSym ? 'ar-elf-card-active' : ''}`}
+            style={{ cursor: 'pointer' }}
+            onClick={() => onSelectSymbol(item.symbol)}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    padding: '1px 6px',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background: bullish
+                      ? 'var(--color-DepthBuyBg)'
+                      : 'var(--color-DepthSellBg)',
+                    color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  }}
+                >
+                  {kindBadgeLabel(item.kind, bullish)}
+                </span>
+                <button
+                  type="button"
+                  className="ar-sym-btn"
+                  aria-label={`切换雷达至 ${item.symbol}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectSymbol(item.symbol);
+                  }}
+                >
+                  <b>{item.symbol}</b>
+                </button>
+                {item.phone_triggered && (
+                  <span className="bn-badge-tag" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                    语音电话联动
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {onJumpToFuturesChart && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                    aria-label={`查看 ${item.symbol} 合约K线`}
+                    title={(() => {
+                      const target = mapSymbolToUsdmChart(item.symbol);
+                      return target && target !== item.symbol
+                        ? `查看对应 U 本位 ${target} 合约K线`
+                        : undefined;
+                    })()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onJumpToFuturesChart(
+                        mapSymbolToUsdmChart(item.symbol) ?? item.symbol,
+                      );
+                    }}
+                  >
+                    K线→
+                  </button>
+                )}
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  {formatTimeZh(item.timestamp_ms)}
+                </span>
+              </div>
+            </div>
+            <div
+              style={{
+                fontWeight: 600,
+                color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+              }}
+            >
+              {item.headline}
+            </div>
+            <div style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+              {item.detail}
+            </div>
+          </div>
+          );
+        })}
+
+        {filteredElf.length === 0 && (
+          <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+            <span>{emptyElfState.message}</span>
+            {(emptyElfState.showAllBtn || emptyElfState.showRulesBtn) && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                {emptyElfState.showAllBtn && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => onChangeElfFilter('ALL')}
+                  >
+                    查看全部异动 ({totalElfCount})
+                  </button>
+                )}
+                {emptyElfState.showRulesBtn && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenRulesTab}
+                  >
+                    去设置点位预警
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+});
+
 export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   activeSymbol,
@@ -1041,11 +1497,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     symbol: string;
     period: string;
     data: DerivativesOverview;
+    liqBaselineSeq: number | null;
   } | null>(() =>
     (propSymbolNorm ?? 'BTCUSDT') === 'BTCUSDT' &&
     initialBtcOverview &&
     initialBtcOverview.period === '5m'
-      ? { symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview }
+      ? {
+          symbol: 'BTCUSDT',
+          period: '5m',
+          data: initialBtcOverview,
+          liqBaselineSeq: null,
+        }
       : null,
   );
   const [fundingLeaderboards, setFundingLeaderboards] = useState<FundingLeaderboardCache>(() => ({
@@ -1062,23 +1524,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const anomalyStream = useAnomalyStream(anomalyStore);
-  const effectiveLiveLiqs = propLiveLiqs ?? anomalyStream?.liveLiqs ?? EMPTY_LIQS;
   const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
   const customSymbolInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightOverviewSeqRef = useRef<number | null>(null);
   const failedOverviewSeqRef = useRef<number | null>(null);
-  const effectiveWsStatus =
-    propWsStatus !== undefined
-      ? propWsStatus
-      : anomalyStore
-        ? (anomalyStream?.wsStatus ?? localWsStatus)
-        : localWsStatus;
 
   useEffect(() => {
     if (propWsStatus !== undefined) return;
-    if (anomalyStore && anomalyStream?.wsStatus != null) return;
+    if (anomalyStore && anomalyStore.getSnapshot().wsStatus != null) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void bridge
@@ -1113,7 +1567,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       active = false;
       unlisten?.();
     };
-  }, [bridge, propWsStatus, anomalyStore, anomalyStream?.wsStatus]);
+  }, [bridge, propWsStatus, anomalyStore]);
 
   const overview =
     overviewState && overviewState.symbol === symbol && overviewState.period === period
@@ -1125,24 +1579,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           initialBtcOverview.period === '5m'
         ? initialBtcOverview
         : null;
-
-  const liqTrackerRef = useRef<{
-    eventSeq: number;
-    hasMounted: boolean;
-    prevOverview: DerivativesOverview | null;
-    overviewSeq: number;
-    seqMap: Map<string, number>;
-  }>({
-    eventSeq: 0,
-    hasMounted: false,
-    prevOverview: null,
-    overviewSeq: 0,
-    seqMap: new Map(),
-  });
-
-  useEffect(() => {
-    liqTrackerRef.current.hasMounted = true;
-  }, []);
+  const overviewBaselineSeq =
+    overviewState && overviewState.symbol === symbol && overviewState.period === period
+      ? overviewState.liqBaselineSeq
+      : null;
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
@@ -1186,6 +1626,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const fetchOverview = async (sym: string, per: string) => {
     const symNorm = sym.trim().toUpperCase();
     const mySeq = ++reqSeqRef.current;
+    const baselineSeq = anomalyStore ? anomalyStore.getSnapshot().seq : null;
     inFlightOverviewSeqRef.current = mySeq;
     failedOverviewSeqRef.current = null;
     setLoading(true);
@@ -1199,7 +1640,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       inFlightOverviewSeqRef.current = null;
       failedOverviewSeqRef.current = null;
       const now = Date.now();
-      setOverviewState({ symbol: symNorm, period: per, data: ov });
+      setOverviewState({
+        symbol: symNorm,
+        period: per,
+        data: ov,
+        liqBaselineSeq: baselineSeq,
+      });
       setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, ov));
       onCacheDerivatives?.(anomalyDerivCacheKey(symNorm, per), {
         overview: ov,
@@ -1237,7 +1683,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       symbol === 'BTCUSDT' &&
       period === '5m'
     ) {
-      setOverviewState({ symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview });
+      setOverviewState({
+        symbol: 'BTCUSDT',
+        period: '5m',
+        data: initialBtcOverview,
+        liqBaselineSeq: null,
+      });
     }
   }, [overviewState, loadError, initialBtcOverview, symbol, period]);
 
@@ -1271,7 +1722,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       failedOverviewSeqRef.current = null;
       setLoading(false);
       setLoadError(null);
-      setOverviewState({ symbol, period, data: entry.overview });
+      setOverviewState({
+        symbol,
+        period,
+        data: entry.overview,
+        liqBaselineSeq: null,
+      });
       setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, entry.overview));
       return () => {
         reqSeqRef.current += 1;
@@ -1297,7 +1753,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         if (inFlightOverviewSeqRef.current !== null) return;
         if (failedOverviewSeqRef.current === reqSeqRef.current) return;
         setLoadError(null);
-        setOverviewState({ symbol, period, data: ov });
+        setOverviewState({
+          symbol,
+          period,
+          data: ov,
+          liqBaselineSeq: anomalyStore ? anomalyStore.getSnapshot().seq : null,
+        });
       })
       .then((fn) => {
         if (!active) {
@@ -1329,72 +1790,6 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     [elfItems, elfFilter],
   );
 
-  const mergedLiqs = useMemo(() => {
-    const base = overview?.recent_liquidations ?? [];
-    const combined = [...effectiveLiveLiqs, ...base];
-    const seen = new Set<string>();
-    const deduped: LiquidationOrderTick[] = [];
-    for (const l of combined) {
-      const k = liqDedupKey(l);
-      if (!seen.has(k)) {
-        seen.add(k);
-        deduped.push(l);
-      }
-      if (deduped.length >= 20) break;
-    }
-    return deduped;
-  }, [effectiveLiveLiqs, overview]);
-
-  const { liqLong1hUsdt, liqShort1hUsdt } = useMemo(() => {
-    const tracker = liqTrackerRef.current;
-    if (tracker.prevOverview !== overview) {
-      tracker.prevOverview = overview;
-      tracker.overviewSeq = ++tracker.eventSeq;
-    }
-    const activeLiveKeys = new Set<string>();
-    for (const l of effectiveLiveLiqs) {
-      const k = liqDedupKey(l);
-      activeLiveKeys.add(k);
-      if (!tracker.seqMap.has(k)) {
-        tracker.seqMap.set(k, tracker.hasMounted ? ++tracker.eventSeq : 0);
-      }
-    }
-    for (const k of Array.from(tracker.seqMap.keys())) {
-      if (!activeLiveKeys.has(k)) {
-        tracker.seqMap.delete(k);
-      }
-    }
-
-    let longSum = overview?.liq_long_1h_usdt ?? 0;
-    let shortSum = overview?.liq_short_1h_usdt ?? 0;
-    if (overview && !overview.coinglass_api_enhanced) {
-      const cutoffMs = Math.max(0, Date.now() - 3_600_000);
-      const baseKeys = new Set(
-        (overview.recent_liquidations ?? []).map(liqDedupKey),
-      );
-      const ovSeq = tracker.overviewSeq;
-      for (const l of effectiveLiveLiqs) {
-        if (l.symbol.toUpperCase() !== symbol || l.timestamp_ms < cutoffMs) {
-          continue;
-        }
-        const k = liqDedupKey(l);
-        if (baseKeys.has(k)) continue;
-        const seenSeq = tracker.seqMap.get(k) ?? 0;
-        const isIncremental =
-          seenSeq > 0 ? seenSeq > ovSeq : l.timestamp_ms > overview.fetched_at_ms;
-        if (!isIncremental) continue;
-        baseKeys.add(k);
-        if (l.side.toUpperCase() === 'SELL') {
-          longSum += l.notional_usdt;
-        } else if (l.side.toUpperCase() === 'BUY') {
-          shortSum += l.notional_usdt;
-        }
-      }
-    }
-    return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
-  }, [overview, effectiveLiveLiqs, symbol]);
-
-  const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
   const enabledRuleCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);
   const ruleTabCountLabel =
     rules.length === 0
@@ -1457,18 +1852,22 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     return smartPriceDecimals(anchorRef, symbol);
   }, [overview?.mark_price, shortBands, longBands, symbol]);
 
-  const selectSymbol = (nextSym: string) => {
-    dismissHelpTips();
-    const symNorm = mapSymbolToUsdmChart(nextSym) ?? resolveFuturesSymbolInput(nextSym)?.symbol;
-    if (!symNorm) {
-      setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
-      return;
-    }
-    setSymbolInputError(null);
-    setSymbol(symNorm);
-    setRuleSym(symNorm);
-    onChangeSymbol?.(symNorm);
-  };
+  const selectSymbol = useCallback(
+    (nextSym: string) => {
+      dismissHelpTips();
+      const symNorm = mapSymbolToUsdmChart(nextSym) ?? resolveFuturesSymbolInput(nextSym)?.symbol;
+      if (!symNorm) {
+        setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
+        return;
+      }
+      setSymbolInputError(null);
+      setSymbol(symNorm);
+      setRuleSym(symNorm);
+      onChangeSymbol?.(symNorm);
+    },
+    [onChangeSymbol],
+  );
+  const handleOpenRulesTab = useCallback(() => setSubTab('rules'), []);
 
   const handleApplyCustomSymbol = () => {
     const trimmed = customSymbol.trim();
@@ -1856,195 +2255,154 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
       {subTab === 'dashboard' ? (
         <>
-          {/* 6-Metric CoinGlass KPI Strip in 1:1 Binance Cards */}
           <div className="ar-kpi-grid num">
-            <div className="ar-kpi-card">
-              <span
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  minWidth: 0,
-                  maxWidth: '100%',
-                  color: 'var(--color-TertiaryText)',
-                  fontSize: 11,
-                }}
-              >
+              <div className="ar-kpi-card">
                 <span
                   style={{
-                    whiteSpace: 'normal',
-                    overflowWrap: 'anywhere',
-                    wordBreak: 'keep-all',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
                     minWidth: 0,
+                    maxWidth: '100%',
+                    color: 'var(--color-TertiaryText)',
+                    fontSize: 11,
                   }}
                 >
-                  {symbol} 合约持仓量 (OI)
-                </span>
-                <span style={{ flexShrink: 0, display: 'inline-flex', whiteSpace: 'nowrap' }}>
-                  <HelpTip label="合约持仓量 (OI)" text={OI_HELP_TEXT} />
-                </span>
-              </span>
-              <b style={{ fontSize: 16 }}>
-                {overview ? formatOiCompactDollar(overview.current_oi_usdt) : '--'}
-              </b>
-              <div style={{ display: 'flex', gap: 8, fontSize: 11 }}>
-                <span
-                  style={{
-                    color: isFiniteNumber(overview?.oi_change_5m_pct)
-                      ? isDisplayNonNegative(overview.oi_change_5m_pct, 2)
-                        ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)'
-                      : 'var(--color-SecondaryText)',
-                  }}
-                >
-                  5m{' '}
-                  {isFiniteNumber(overview?.oi_change_5m_pct)
-                    ? `${isDisplayNonNegative(overview.oi_change_5m_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_5m_pct, 2)}%`
-                    : '--'}
-                </span>
-                <span
-                  style={{
-                    color: isFiniteNumber(overview?.oi_change_1h_pct)
-                      ? isDisplayNonNegative(overview.oi_change_1h_pct, 2)
-                        ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)'
-                      : 'var(--color-SecondaryText)',
-                  }}
-                >
-                  1h{' '}
-                  {isFiniteNumber(overview?.oi_change_1h_pct)
-                    ? `${isDisplayNonNegative(overview.oi_change_1h_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_1h_pct, 2)}%`
-                    : '--'}
-                </span>
-              </div>
-            </div>
-
-            <div className="ar-kpi-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>实时资金费率 / 年化</span>
-                  <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-                    <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
+                  <span
+                    style={{
+                      whiteSpace: 'normal',
+                      overflowWrap: 'anywhere',
+                      wordBreak: 'keep-all',
+                      minWidth: 0,
+                    }}
+                  >
+                    {symbol} 合约持仓量 (OI)
+                  </span>
+                  <span style={{ flexShrink: 0, display: 'inline-flex', whiteSpace: 'nowrap' }}>
+                    <HelpTip label="合约持仓量 (OI)" text={OI_HELP_TEXT} />
                   </span>
                 </span>
-                {overview && (
-                  <span className="bn-badge-tag">
-                    {sanitizeFundingIntervalHours(overview.funding_interval_hours)}h结算
+                <b style={{ fontSize: 16 }}>
+                  {overview ? formatOiCompactDollar(overview.current_oi_usdt) : '--'}
+                </b>
+                <div style={{ display: 'flex', gap: 8, fontSize: 11 }}>
+                  <span
+                    style={{
+                      color: isFiniteNumber(overview?.oi_change_5m_pct)
+                        ? isDisplayNonNegative(overview.oi_change_5m_pct, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)'
+                        : 'var(--color-SecondaryText)',
+                    }}
+                  >
+                    5m{' '}
+                    {isFiniteNumber(overview?.oi_change_5m_pct)
+                      ? `${isDisplayNonNegative(overview.oi_change_5m_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_5m_pct, 2)}%`
+                      : '--'}
                   </span>
-                )}
-              </div>
-              <b
-                style={{
-                  fontSize: 16,
-                  color: fundingMeta.color,
-                }}
-              >
-                {overview && isFiniteNumber(overview.funding_rate_pct)
-                  ? `${isDisplayNonNegative(overview.funding_rate_pct, 4) ? '+' : ''}${formatFixed(overview.funding_rate_pct, 4)}%`
-                  : '--'}
-              </b>
-              <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
-                折合年化{' '}
-                {overview && isFiniteNumber(overview.funding_rate_pct)
-                  ? formatBaseSignedPct(
-                      computeAnnualizedFundingPct(
-                        overview.funding_rate_pct,
-                        overview.funding_interval_hours,
-                      ),
-                      1,
-                    )
-                  : '--'}
-                {overview && fundingMeta.label ? ` · ${fundingMeta.label}` : ''}
-              </span>
-            </div>
-
-            <div className="ar-kpi-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>大户持仓多空比</span>
-                  <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-                    <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
+                  <span
+                    style={{
+                      color: isFiniteNumber(overview?.oi_change_1h_pct)
+                        ? isDisplayNonNegative(overview.oi_change_1h_pct, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)'
+                        : 'var(--color-SecondaryText)',
+                    }}
+                  >
+                    1h{' '}
+                    {isFiniteNumber(overview?.oi_change_1h_pct)
+                      ? `${isDisplayNonNegative(overview.oi_change_1h_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_1h_pct, 2)}%`
+                      : '--'}
                   </span>
-                </span>
-                <span className="bn-badge-tag">持仓量口径</span>
+                </div>
               </div>
-              <b style={{ fontSize: 16 }}>{formatFixed(overview?.top_trader_ls_ratio, 2)}</b>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                <span style={{ color: 'var(--color-Buy)' }}>
-                  多 {formatPct(overview?.top_trader_long_pct, 2)}
-                </span>
-                <span style={{ color: 'var(--color-Sell)' }}>
-                  空 {formatPct(overview?.top_trader_short_pct, 2)}
-                </span>
-              </div>
-            </div>
 
-            <div className="ar-kpi-card">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>主动吃单买卖比</span>
-                <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-                  <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
-                </span>
-              </span>
-              <b style={{ fontSize: 16 }}>{formatFixed(overview?.taker_bs_ratio, 2)}</b>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                <span style={{ color: 'var(--color-Buy)' }}>
-                  买 {formatPct(overview?.taker_buy_pct, 1)}
-                </span>
-                <span style={{ color: 'var(--color-Sell)' }}>
-                  卖 {formatPct(overview?.taker_sell_pct, 1)}
-                </span>
-              </div>
-            </div>
-
-            {[
-              {
-                key: 'long',
-                title: `${symbol} 1H 多单强平爆仓`,
-                helpLabel: '1H 多单强平爆仓',
-                value: liqLong1hUsdt,
-                color: 'var(--color-Sell)',
-                liveCaption: liqDisconnected ? '强平流断连重试中 · 多头止损' : '启动后实时累计 · 多头止损',
-                cgCaption: '当前币种跨所 1H 汇总 · 多头止损',
-              },
-              {
-                key: 'short',
-                title: `${symbol} 1H 空单强平爆仓`,
-                helpLabel: '1H 空单强平爆仓',
-                value: liqShort1hUsdt,
-                color: 'var(--color-Buy)',
-                liveCaption: liqDisconnected ? '强平流断连重试中 · 空头轧空' : '启动后实时累计 · 空头轧空',
-                cgCaption: '当前币种跨所 1H 汇总 · 空头轧空',
-              },
-            ].map((card) => (
-              <div key={card.key} className="ar-kpi-card">
+              <div className="ar-kpi-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                    <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'keep-all', minWidth: 0 }}>
-                      {card.title}
-                    </span>
+                    <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>实时资金费率 / 年化</span>
                     <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-                      <HelpTip label={card.helpLabel} text={LIQ_1H_HELP_TEXT} />
+                      <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
                     </span>
                   </span>
-                  {overview?.coinglass_api_enhanced && (
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <span className="bn-badge-tag">CoinGlass 汇总</span>
-                      <HelpTip
-                        label="CoinGlass 跨所汇总"
-                        text="已使用 CoinGlass API Key 补充全网多交易所近 1 小时爆仓汇总数据；未配置时仅统计本地客户端开启后的币安实时爆仓流。"
-                      />
+                  {overview && (
+                    <span className="bn-badge-tag">
+                      {sanitizeFundingIntervalHours(overview.funding_interval_hours)}h结算
                     </span>
                   )}
                 </div>
-                <b style={{ fontSize: 16, color: card.color }}>
-                  {overview ? formatOiCompactDollar(card.value) : '--'}
+                <b
+                  style={{
+                    fontSize: 16,
+                    color: fundingMeta.color,
+                  }}
+                >
+                  {overview && isFiniteNumber(overview.funding_rate_pct)
+                    ? `${isDisplayNonNegative(overview.funding_rate_pct, 4) ? '+' : ''}${formatFixed(overview.funding_rate_pct, 4)}%`
+                    : '--'}
                 </b>
-                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  {overview?.coinglass_api_enhanced ? card.cgCaption : card.liveCaption}
+                <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
+                  折合年化{' '}
+                  {overview && isFiniteNumber(overview.funding_rate_pct)
+                    ? formatBaseSignedPct(
+                        computeAnnualizedFundingPct(
+                          overview.funding_rate_pct,
+                          overview.funding_interval_hours,
+                        ),
+                        1,
+                      )
+                    : '--'}
+                  {overview && fundingMeta.label ? ` · ${fundingMeta.label}` : ''}
                 </span>
               </div>
-            ))}
+
+              <div className="ar-kpi-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                    <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>大户持仓多空比</span>
+                    <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                      <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
+                    </span>
+                  </span>
+                  <span className="bn-badge-tag">持仓量口径</span>
+                </div>
+                <b style={{ fontSize: 16 }}>{formatFixed(overview?.top_trader_ls_ratio, 2)}</b>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                  <span style={{ color: 'var(--color-Buy)' }}>
+                    多 {formatPct(overview?.top_trader_long_pct, 2)}
+                  </span>
+                  <span style={{ color: 'var(--color-Sell)' }}>
+                    空 {formatPct(overview?.top_trader_short_pct, 2)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ar-kpi-card">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>主动吃单买卖比</span>
+                  <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                    <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
+                  </span>
+                </span>
+                <b style={{ fontSize: 16 }}>{formatFixed(overview?.taker_bs_ratio, 2)}</b>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                  <span style={{ color: 'var(--color-Buy)' }}>
+                    买 {formatPct(overview?.taker_buy_pct, 1)}
+                  </span>
+                  <span style={{ color: 'var(--color-Sell)' }}>
+                    卖 {formatPct(overview?.taker_sell_pct, 1)}
+                  </span>
+                </div>
+              </div>
+            <Liq1hSummaryCards
+              symbol={symbol}
+              overview={overview}
+              overviewBaselineSeq={overviewBaselineSeq}
+              propLiveLiqs={propLiveLiqs}
+              propWsStatus={propWsStatus}
+              localWsStatus={localWsStatus}
+              anomalyStore={anomalyStore}
+            />
           </div>
 
           {overview?.coinglass_error && !overview.coinglass_api_enhanced && (
@@ -2080,7 +2438,6 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           )}
 
           <div className="ar-split-grid">
-            {/* Left Main Column: Liquidation Magnet Wall + OI/LS Charts + Funding Leaderboard + ForceOrder Tape */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
               {/* CoinGlass Liquidation Magnet Wall */}
               <div className="ar-card num">
@@ -2330,275 +2687,29 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   onJumpToFuturesChart={onJumpToFuturesChart}
                 />
               </div>
-
-              {/* Live Forced Liquidations Stream */}
-              <div className="ar-card num">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    marginBottom: 4,
-                  }}
-                >
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontWeight: 700 }}>全市场实时强平爆仓流水</span>
-                    <HelpTip
-                      label="全市场实时强平爆仓流水"
-                      text={`全市场强平单到达即实时记录并滚动展示（强平流水本身无最低金额过滤）；右侧短线精灵仅推送单笔 >= ${formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} 或 60s 连环 >= ${formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)} 的大额爆仓异动。`}
-                    />
-                  </div>
-                  <LiqStreamBadge status={effectiveWsStatus} />
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 8 }}>
-                  全量强平实时入流（无金额过滤门槛）· 精灵大额提醒阈值：单笔 &gt;= {formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} / 60s 连环 &gt;= {formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)}
-                </div>
-                <div className="bn-table-scroll">
-                  <table className="bn-tbl ar-compact-tbl num">
-                    <thead>
-                      <tr>
-                        <th>时间</th>
-                        <th>合约</th>
-                        <th>强平类型</th>
-                        <th className="num-col">执行价格</th>
-                        <th className="num-col">强平名义金额</th>
-                        {onJumpToFuturesChart && <th>操作</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {mergedLiqs.map((liq, idx) => {
-                        const isLongLiq = liq.side.toUpperCase() === 'SELL';
-                        return (
-                          <tr
-                            key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
-                            className="bn-tbl-row-interactive"
-                            onClick={() => selectSymbol(liq.symbol)}
-                          >
-                            <td style={{ whiteSpace: 'nowrap' }}>{formatTimeZh(liq.timestamp_ms)}</td>
-                            <td style={{ whiteSpace: 'nowrap' }}>
-                              <button
-                                type="button"
-                                className="ar-sym-btn"
-                                aria-label={`切换雷达至 ${liq.symbol}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  selectSymbol(liq.symbol);
-                                }}
-                              >
-                                <b>{liq.symbol}</b>
-                              </button>
-                            </td>
-                            <td
-                              style={{
-                                color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
-                                fontWeight: 600,
-                              }}
-                            >
-                              {isLongLiq ? '多单爆仓' : '空单爆仓'}
-                            </td>
-                            <td className="num-col">{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
-                            <td className="num-col" style={{ fontWeight: 600 }}>{formatLiqTapeNotionalUsd(liq.notional_usdt)}</td>
-                            {onJumpToFuturesChart && (
-                              <td>
-                                <button
-                                  type="button"
-                                  className="bn-tiny-btn"
-                                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                                  aria-label={`查看 ${liq.symbol} 合约K线`}
-                                  title={(() => {
-                                    const target = mapSymbolToUsdmChart(liq.symbol);
-                                    return target && target !== liq.symbol
-                                      ? `查看对应 U 本位 ${target} 合约K线`
-                                      : undefined;
-                                  })()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onJumpToFuturesChart(
-                                      mapSymbolToUsdmChart(liq.symbol) ?? liq.symbol,
-                                    );
-                                  }}
-                                >
-                                  K线→
-                                </button>
-                              </td>
-                            )}
-                          </tr>
-                        );
-                      })}
-                      {mergedLiqs.length === 0 && (
-                        <tr>
-                          <td colSpan={onJumpToFuturesChart ? 6 : 5} style={{ color: 'var(--color-TertiaryText)' }}>
-                            {getLiqTapeEmptyMessage(effectiveWsStatus, proxyMode)}
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              <LiveLiquidationsCard
+                recentLiquidations={overview?.recent_liquidations ?? EMPTY_LIQS}
+                propLiveLiqs={propLiveLiqs}
+                propWsStatus={propWsStatus}
+                localWsStatus={localWsStatus}
+                anomalyStore={anomalyStore}
+                ruleConfig={ruleConfig}
+                proxyMode={proxyMode}
+                onSelectSymbol={selectSymbol}
+                onJumpToFuturesChart={onJumpToFuturesChart}
+              />
             </div>
-
-            {/* Right 396px Column: 短线精灵 Live Feed */}
-            <aside className="ar-card ar-elf-aside">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontSize: 15, fontWeight: 700 }}>短线精灵实时异动流</span>
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={() => setSubTab('rules')}
-                >
-                  点位闹钟设置
-                </button>
-              </div>
-
-              <div
-                role="tablist"
-                aria-label="短线精灵异动筛选"
-                className="ar-elf-filter-tabs"
-                onKeyDown={handleTablistKeyDown}
-              >
-                {(
-                  [
-                    ['ALL', '全部'],
-                    ['MOVE', '急涨急跌'],
-                    ['WHALE_VOL', '大单/放量'],
-                    ['DERIV', '爆仓/费率/OI'],
-                    ['TARGET', '点位预警'],
-                  ] as const
-                ).map(([k, label]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    role="tab"
-                    aria-selected={elfFilter === k}
-                    tabIndex={elfFilter === k ? 0 : -1}
-                    className={`bn-pill-tab ${elfFilter === k ? 'active' : ''}`}
-                    onClick={() => setElfFilter(k)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="ar-elf-list num">
-                {filteredElf.map((item) => {
-                  const bullish = isElfItemBullish(item);
-                  const isActiveSym =
-                    symbol === (mapSymbolToUsdmChart(item.symbol) ?? item.symbol);
-                  return (
-                  <div
-                    key={item.id}
-                    className={`ar-elf-card ar-elf-card-clickable ${isActiveSym ? 'ar-elf-card-active' : ''}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => selectSymbol(item.symbol)}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            padding: '1px 6px',
-                            borderRadius: 4,
-                            fontSize: 11,
-                            fontWeight: 700,
-                            background: bullish
-                              ? 'var(--color-DepthBuyBg)'
-                              : 'var(--color-DepthSellBg)',
-                            color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                          }}
-                        >
-                          {kindBadgeLabel(item.kind, bullish)}
-                        </span>
-                        <button
-                          type="button"
-                          className="ar-sym-btn"
-                          aria-label={`切换雷达至 ${item.symbol}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            selectSymbol(item.symbol);
-                          }}
-                        >
-                          <b>{item.symbol}</b>
-                        </button>
-                        {item.phone_triggered && (
-                          <span className="bn-badge-tag" style={{ color: 'var(--color-PrimaryYellow)' }}>
-                            语音电话联动
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        {onJumpToFuturesChart && (
-                          <button
-                            type="button"
-                            className="bn-tiny-btn"
-                            style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                            aria-label={`查看 ${item.symbol} 合约K线`}
-                            title={(() => {
-                              const target = mapSymbolToUsdmChart(item.symbol);
-                              return target && target !== item.symbol
-                                ? `查看对应 U 本位 ${target} 合约K线`
-                                : undefined;
-                            })()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onJumpToFuturesChart(
-                                mapSymbolToUsdmChart(item.symbol) ?? item.symbol,
-                              );
-                            }}
-                          >
-                            K线→
-                          </button>
-                        )}
-                        <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                          {formatTimeZh(item.timestamp_ms)}
-                        </span>
-                      </div>
-                    </div>
-                    <div
-                      style={{
-                        fontWeight: 600,
-                        color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                      }}
-                    >
-                      {item.headline}
-                    </div>
-                    <div style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                      {item.detail}
-                    </div>
-                  </div>
-                  );
-                })}
-
-                {filteredElf.length === 0 && (
-                  <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
-                    <span>{emptyElfState.message}</span>
-                    {(emptyElfState.showAllBtn || emptyElfState.showRulesBtn) && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
-                        {emptyElfState.showAllBtn && (
-                          <button
-                            type="button"
-                            className="bn-tiny-btn"
-                            onClick={() => setElfFilter('ALL')}
-                          >
-                            查看全部异动 ({elfItems.length})
-                          </button>
-                        )}
-                        {emptyElfState.showRulesBtn && (
-                          <button
-                            type="button"
-                            className="bn-tiny-btn"
-                            onClick={() => setSubTab('rules')}
-                          >
-                            去设置点位预警
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </aside>
+            <MemoElfFeedAside
+              symbol={symbol}
+              elfFilter={elfFilter}
+              filteredElf={filteredElf}
+              totalElfCount={elfItems.length}
+              emptyElfState={emptyElfState}
+              onChangeElfFilter={setElfFilter}
+              onOpenRulesTab={handleOpenRulesTab}
+              onSelectSymbol={selectSymbol}
+              onJumpToFuturesChart={onJumpToFuturesChart}
+            />
           </div>
         </>
       ) : (
