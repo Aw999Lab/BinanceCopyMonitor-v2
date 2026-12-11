@@ -438,7 +438,7 @@ body[data-section]:not([data-section='futures']) {
 }
 
 .sym-header-search-input {
-  width: 108px;
+  width: 124px;
   height: 26px;
   background: var(--color-Input);
   border: 1px solid var(--color-Line);

@@ -27,7 +27,7 @@
 
 <img src="./docs/screenshots/hero-futures-dark.png" width="100%" alt="BCM Terminal U本位合约主屏预览">
 
-<sub>▲ U 本位合约终端（暗黑专业交易主题）：多周期实盘 K 线同屏叠加带单员开仓均价/强平线、8 档多空清算磁吸带与步长感知等比算仓器</sub>
+<sub>▲ U 本位合约终端（暗黑专业交易主题）：多周期实盘 K 线（支持按需叠加带单员开仓均价/强平线与 8 档多空清算磁吸带）与步长感知等比算仓器</sub>
 
 </div>
 
@@ -42,7 +42,7 @@
 | **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
 | **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 5 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
-| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS 安装包）与 macOS（`.app`）支持端内签名自动更新（Linux 与 Windows 便携版提供只读版本提醒） |
+| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS 安装包）与 macOS（`.app`）支持端内签名自动更新（Linux、Android 移动端与 Windows 便携版提供只读版本提醒） |
 
 ---
 
@@ -82,7 +82,7 @@
 
 <p align="center">
   <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比、模拟盘托管与链上金狗雷达">
-  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、自动托管风控入口与「链上 P 小将 · 枯坐抓金狗」页签</sub>
+  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、自动托管风控底线、模拟盘实时持仓与「链上 P 小将 · 枯坐抓金狗」页签</sub>
 </p>
 
 ### 4. 纯净只读币安广场 & 离线交易学院
@@ -110,7 +110,7 @@
 <tr>
 <td align="center" width="50%">
   <img src="./docs/screenshots/mobile-futures.png" width="320" alt="Android 手机端合约 K 线与清算磁吸带叠图">
-  <br><sub>Android 竖屏：合约 K 线与清算带叠图</sub>
+  <br><sub>Android 竖屏：多周期合约 K 线与看板（支持按需叠图）</sub>
 </td>
 <td align="center" width="50%">
   <img src="./docs/screenshots/mobile-anomaly.png" width="320" alt="Android 手机端衍生品筹码与短线精灵">
@@ -128,7 +128,7 @@
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
-| **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版） |
+| **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版；两者均未做 Authenticode 签名，若 SmartScreen 提示已保护电脑可点「更多信息 → 仍要运行」） |
 | **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg`（或 `.zip` / `.app.tar.gz`；未公证 ad-hoc 签名首次打开若提示已损坏，可执行 `xattr -cr "/Applications/BCM Terminal.app"`） |
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb`（及独立二进制 `*-linux-amd64` / `*-linux-arm64`） |
 | **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；`.apk.idsig` 仅 `adb install --incremental` 增量调试使用） |
@@ -147,7 +147,7 @@ flowchart TB
     IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)<br/>后台轮询 · 端内签名在线更新"]
     CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓 · 个人只读 API 仓位对照"]
     ANOM["bcm-anomaly<br/>短线精灵 10 类异动 · 8档清算磁吸带 · 价格预警"]
-    STRAT["bcm-strategy<br/>5套量化回测 · 模拟盘 · Testnet · 链上 P 小将 · 枯坐抓金狗"]
+    STRAT["bcm-strategy<br/>5套量化回测 · 模拟盘 · Testnet · 「链上 P 小将 · 枯坐抓金狗」"]
     NET["bcm-binance<br/>多镜像连接池 · 418退避 · WebSocket实时流"]
     NOTIFY["bcm-notify<br/>多通道通知（含 ntfy）· 5分钟冷却防轰炸锁"]
     DB["bcm-storage<br/>SQLite WAL · Win32 DPAPI / ChaCha20-Poly1305"]
@@ -174,9 +174,9 @@ npm run tauri:dev
 pwsh -NoProfile -File ./scripts/check.ps1 -Fast
 pwsh -NoProfile -File ./scripts/check.ps1
 
-# 4. 打包当前平台正式版（Linux 需先安装 webkit2gtk-4.1 / libayatana-appindicator3-dev / librsvg2-dev）
-# 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，也可本地指定：
-# npm run tauri:build -- -c '{"version":"<x.y.z>"}'
+# 4. 打包当前平台正式版（Linux 需先安装 libwebkit2gtk-4.1-dev / libgtk-3-dev / libayatana-appindicator3-dev / librsvg2-dev / patchelf / build-essential / pkg-config）
+# 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，PowerShell 下也可通过 ConvertTo-Json 构造参数：
+# $cfg = @{ version = "<x.y.z>" } | ConvertTo-Json -Compress; npm run tauri:build -- -c $cfg
 npm run tauri:build
 ```
 

@@ -22,7 +22,7 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 
 ### 2. Never run two concurrent agent sessions in the same Git working tree — always isolate into `.worktrees/<branch>`
 
-- **Rule**: Every concurrent agent session (including scheduled background maintainer loops and interactive sessions) must create and work inside its own isolated `git worktree` (`.worktrees/<task-slug>`) branched from `origin/main`, open a PR, and merge via `gh pr merge --match-head-commit <sha>`.
+- **Rule**: Every concurrent agent session (including scheduled background maintainer loops and interactive sessions) must create and work inside its own isolated `git worktree` (`.worktrees/<task-slug>`) branched from `origin/main`, and land changes via `AGENTS.md §5.3` dual-lane rules (pure `src/**`/docs/styles/frontend tests via fast-lane rebase onto `origin/main` after `./scripts/check.ps1` + adversarial review; `src-tauri/**`, `.github/**`, or release/security scripts via PR + green CI merged with `gh pr merge --match-head-commit <sha>`).
 - **Why**: When a scheduled background loop woke up on the root checkout while an interactive session was editing the same checkout, both sessions touched shared manifests (`Cargo.toml`, `lib.rs`, `commands.rs`), risking cross-session file contamination.
 - **Evidence**: Caught live at `2026-12-05 21:48` when `BCM GitHub Issues & Release Loop` woke on Issue `#2` while Issue `#5` was in progress; immediately isolated `#5` into `.worktrees/feat-multi-platform` without losing work.
 - **Seen**: `1×` (2026-12-05)

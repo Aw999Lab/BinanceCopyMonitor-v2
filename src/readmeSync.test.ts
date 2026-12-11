@@ -2,6 +2,10 @@
 import { describe, expect, it } from 'vitest';
 import readmeMd from '../README.md?raw';
 import subsystemsReadmeMd from '../docs/subsystems/README.md?raw';
+import contributorsMd from '../docs/contributors.md?raw';
+import codeStandardsMd from '../docs/code-standards.md?raw';
+import dogfoodMd from '../docs/dogfood.md?raw';
+import lessonsMd from '../LESSONS.md?raw';
 import uiTokensMd from '../docs/ui-spec/binance-extracted-tokens.md?raw';
 import bugReportYml from '../.github/ISSUE_TEMPLATE/bug_report.yml?raw';
 import prTemplateMd from '../.github/pull_request_template.md?raw';
@@ -65,8 +69,27 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toContain('~/Library/Application Support/com.bcm.terminal');
     expect(readmeMd).toContain('~/.local/share/com.bcm.terminal');
 
-    // CI coverage wording does not overclaim linux-arm64 in ci.yml
+    // CI coverage wording & updater/SmartScreen/build command accuracy (#467)
     expect(readmeMd).not.toContain('每次发版均通过 Windows / macOS / Linux / Android 四端 CI 质量门禁');
+    expect(readmeMd).not.toMatch(/Windows（[^）]*MSI[^）]*）/i);
+    expect(readmeMd).toMatch(/Linux.*Android.*Windows\s*便携版.*只读版本提醒/);
+    expect(readmeMd).toContain('SmartScreen');
+    expect(readmeMd).toContain('更多信息');
+    expect(readmeMd).toContain('仍要运行');
+    expect(readmeMd).toContain('libwebkit2gtk-4.1-dev');
+    expect(readmeMd).not.toMatch(/(?<!lib)webkit2gtk-4\.1(?!-dev)/);
+    expect(readmeMd).not.toMatch(/npm run tauri:build -- -c '\{"version"/);
+    expect(readmeMd).toContain('ConvertTo-Json -Compress');
+    expect(readmeMd).toMatch(/STRAT\["bcm-strategy<br\/>[^"]*「链上 P 小将 · 枯坐抓金狗」"\]/);
+  });
+
+  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467)', () => {
+    expect(contributorsMd).toContain('简体中文');
+    expect(dogfoodMd).toMatch(/Hard-Blocked Outbound Channels[\s\S]*ntfy/);
+    expect(codeStandardsMd).toMatch(
+      /attach the `layoutScore`[^.\n]*in the PR description or fast-lane commit \/ Issue verification comment/,
+    );
+    expect(lessonsMd).not.toMatch(/branched from `origin\/main`, open a PR, and merge via `gh pr merge/);
   });
 
   it('keeps docs/subsystems/README.md, UI tokens spec, GitHub templates, and taste canvas synchronized', () => {

@@ -4,6 +4,14 @@
 
 ---
 
+## 0. 语言与提交流程规范 / Language & Submission Rules (Mandatory)
+
+- **全中文 GitHub 交互红线（Simplified Chinese Only）**：为保持社区协作一致，**所有提交至 GitHub 的 Issue 标题与正文、PR 标题与正文、评论均须使用简洁自然的简体中文**（`AGENTS.md §5.5` 与 `README.md`；专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外）。使用英文提交的 Issue/PR 或评论将被要求改写或关闭。
+- **质量门禁与双轨合入**：提交前请先阅读 [AGENTS.md](../AGENTS.md) 与 [docs/code-standards.md](code-standards.md)，并确认本地通过 `./scripts/check.ps1`（涉及 `src/**` 界面改动需运行 `node scripts/ui-parity/run.mjs --pages <affected>`）；纯前端/文档/样式改动在维护者闭环下支持走主干快车道，涉及 `src-tauri/**`、`.github/**` 或发版/安全脚本的改动一律走 PR + 三端云端 CI。
+- **隐私红线**：严禁在 Issue、PR、评论或截图中包含本机绝对路径、系统用户名、主机名、PID、IP 或密钥令牌。
+
+---
+
 ## 1. Look for Harm First (Mandatory Maintainer Gate)
 
 Before running or merging any external PR, inspect the full diff. **Stop immediately and wait for maintainer (`@Aw999Lab`) approval** if the diff touches any of the following:

@@ -154,10 +154,10 @@ describe('Binance design-system layout tokens', () => {
       fieldEl.remove();
     }
 
-    // Futures header search input must be wide enough for "搜合约 SUIUSDT" (>= 108px)
+    // Futures header search input must be wide enough for "搜合约 SUIUSDT" + datalist picker (>= 120px)
     const searchMatch = desktopCss.match(/\.sym-header-search-input\s*\{[^}]*width:\s*(\d+)px;/s);
     expect(searchMatch).not.toBeNull();
-    expect(Number(searchMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(108);
+    expect(Number(searchMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(120);
 
     // Academy toolbar search field uses dedicated responsive width class (.ac-search-field >= 260px on desktop)
     const acField = document.createElement('div');
