@@ -39,7 +39,8 @@ fn map_reqwest_err(e: reqwest::Error) -> NotifyError {
     } else if e.is_decode() || e.is_body() {
         "通知服务响应读取异常，请稍后重试".to_string()
     } else {
-        format!("网络请求失败（{}），请检查网络或代理设置", e.without_url())
+        let _ = e.without_url();
+        "网络请求失败，请检查本机网络或代理设置".to_string()
     };
     NotifyError::HttpFailed(detail)
 }
@@ -52,10 +53,10 @@ pub fn validate_feishu_webhook_url(raw: &str) -> Result<String, NotifyError> {
             "飞书 Webhook 地址不能为空，请先填写并保存配置".into(),
         ));
     }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
-        NotifyError::InvalidConfig(format!(
-            "飞书 Webhook 地址格式无效（{e}），请核对完整 https:// 地址"
-        ))
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        NotifyError::InvalidConfig(
+            "飞书 Webhook 地址格式无效，请核对完整 https:// 地址".into(),
+        )
     })?;
     bcm_core::validate_https_or_loopback_parts(
         parsed.scheme(),
@@ -333,7 +334,7 @@ async fn verify_provider_response(
     }
 
     let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| NotifyError::HttpFailed(format!("通知服务返回了无法解析的 JSON 响应：{e}")))?;
+        .map_err(|_| NotifyError::HttpFailed("通知服务返回了无法解析的响应格式，请核对接口地址或稍后重试".into()))?;
 
     for field in code_fields {
         if let Some(raw_val) = json.get(*field) {

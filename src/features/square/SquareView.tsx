@@ -316,6 +316,7 @@ export const SquareView = memo(function SquareView({
     () => initialContext?.selectedCoin ?? '全部',
   );
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
+  const rightSidebarRef = useRef<HTMLElement | null>(null);
   const mobileFilterBtnRef = useRef<HTMLButtonElement | null>(null);
   const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const [keywordFilter, setKeywordFilter] = useState<string>(
@@ -1080,8 +1081,12 @@ export const SquareView = memo(function SquareView({
 
   const handleAddManualCreator = async (e: React.FormEvent) => {
     e.preventDefault();
-    const rawId = stripControlChars(manualAuthorInput)
-      .trim()
+    let cleanedInput = stripControlChars(manualAuthorInput).trim();
+    const squareProfileMatch = cleanedInput.match(/binance\.com\/[^/]*\/?square\/profile\/([^/?#\s]+)/i);
+    if (squareProfileMatch?.[1]) {
+      cleanedInput = squareProfileMatch[1];
+    }
+    const rawId = cleanedInput
       .replace(/^@+/, '')
       .slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN);
     const rawName =
@@ -1606,6 +1611,37 @@ export const SquareView = memo(function SquareView({
         ))}
       </div>
 
+      {!detailPost && (
+        <div className="sq-mobile-tools">
+          <div className="bn-field" style={{ height: 32, padding: '0 10px', flex: 1, minWidth: 0 }}>
+            <input
+              type="text"
+              maxLength={SQUARE_KEYWORD_INPUT_MAX_LEN}
+              value={keywordFilter}
+              onChange={(e) =>
+                setKeywordFilter(
+                  stripControlChars(e.target.value).slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
+                )
+              }
+              placeholder="筛选博主/关键词/币种"
+              aria-label="移动端筛选广场动态"
+              style={{ fontSize: 12 }}
+            />
+          </div>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            onClick={() => {
+              rightSidebarRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+              manualAuthorInputRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            管理监控博主
+          </button>
+        </div>
+      )}
+
       <div className="sq-grid" inert={lightboxOpen || undefined}>
         {/* Left Navigation Column (Strictly Read-Only: NO Compose Post Input/Button) */}
         <aside className="sq-left" aria-label="广场导航栏">
@@ -1720,12 +1756,14 @@ export const SquareView = memo(function SquareView({
               <div
                 className="sq-detail-topbar"
                 style={{
-                  height: 50,
-                  padding: '0 18px',
+                  minHeight: 50,
+                  padding: '8px 18px',
                   borderBottom: '1px solid var(--color-LineSubtle)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
                   position: 'sticky',
                   background: 'var(--color-BasicBg)',
                   zIndex: 10,
@@ -1745,7 +1783,7 @@ export const SquareView = memo(function SquareView({
                   </span>
                 </div>
                 <span className="micro-badge" style={{ color: 'var(--color-TertiaryText)' }}>
-                  只读模式 · 已移除评论框
+                  只读浏览模式
                 </span>
               </div>
 
@@ -2129,9 +2167,9 @@ export const SquareView = memo(function SquareView({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
                         <AuthorAvatar name={post.author_name} url={post.author_avatar} size={40} />
-                        <div style={{ minWidth: 0 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                             <b style={{ fontSize: 14, overflowWrap: 'anywhere' }}>{post.author_name}</b>
                             {post.author_verified && <SquareVerifiedBadgeSvg size={13} />}
@@ -2139,7 +2177,7 @@ export const SquareView = memo(function SquareView({
                               {post.is_long_article ? '长文' : '短帖'}
                             </span>
                           </div>
-                          <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }} className="num">
+                          <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', overflowWrap: 'anywhere' }} className="num">
                             {post.username ? `@${post.username} · ` : ''}
                             {formatSquareTime(post.published_at_sec)}
                           </div>
@@ -2234,7 +2272,7 @@ export const SquareView = memo(function SquareView({
         </main>
 
         {/* Right Sidebar: Watched Creators Monitor Radar + Discovered Creators (ZERO Login Ads) */}
-        <aside className="sq-right" aria-label="创作者监控与热门币种">
+        <aside ref={rightSidebarRef} className="sq-right" aria-label="创作者监控与热门币种">
           <div className="ar-card" style={{ padding: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <b style={{ fontSize: 14 }}>重点广场作者监控</b>
@@ -2261,10 +2299,13 @@ export const SquareView = memo(function SquareView({
                       stripControlChars(e.target.value).slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN),
                     )
                   }
-                  placeholder="广场 Author ID 或 @username"
+                  placeholder="粘贴博主主页链接、作者 ID 或 @用户名"
                   aria-label="广场作者 ID 或用户名"
                   style={{ fontSize: 12 }}
                 />
+              </div>
+              <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)', lineHeight: '14px' }}>
+                支持直接粘贴创作者主页链接，或在动态卡片点击「+ 监控博主」一键添加
               </div>
               <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
                 <input
@@ -2327,13 +2368,13 @@ export const SquareView = memo(function SquareView({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                         <AuthorAvatar name={creator.author_name} url={creator.avatar_url} size={28} />
-                        <div style={{ minWidth: 0 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {creator.author_name}
                           </div>
-                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {creator.last_seen_post_ts
                               ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
                               : '等待首次同步最新动态'}
@@ -2353,7 +2394,7 @@ export const SquareView = memo(function SquareView({
                         className="bn-tiny-btn"
                         title={`移除监控博主 ${creator.author_name}`}
                         disabled={Boolean(pendingWatchKeys[creator.author_id])}
-                        style={{ color: 'var(--color-Sell)' }}
+                        style={{ color: 'var(--color-Sell)', flexShrink: 0 }}
                         onClick={() =>
                           void handleSidebarCreatorMutation(
                             creator.author_id,
@@ -2440,16 +2481,16 @@ export const SquareView = memo(function SquareView({
                       key={p.author_id}
                       style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                         <AuthorAvatar name={p.author_name} url={p.author_avatar} size={28} />
-                        <div style={{ minWidth: 0 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                               {p.author_name}
                             </span>
                             {p.author_verified && <SquareVerifiedBadgeSvg size={11} />}
                           </div>
-                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {p.username ? `@${p.username}` : p.author_id}
                           </div>
                         </div>

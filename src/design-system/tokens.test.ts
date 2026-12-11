@@ -18,7 +18,7 @@ describe('Binance design-system layout tokens', () => {
     try {
       const wsStyle = getComputedStyle(workspace);
       const footerStyle = getComputedStyle(footer);
-      expect(wsStyle.gridTemplateColumns).toBe('1fr 260px 300px');
+      expect(wsStyle.gridTemplateColumns).toBe('minmax(0, 1fr) 260px 300px');
       expect(wsStyle.paddingBottom).toBe('32px');
       expect(footerStyle.minHeight).toBe('28px');
     } finally {

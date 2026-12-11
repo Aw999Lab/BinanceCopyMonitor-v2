@@ -1242,7 +1242,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>运营商通道</span>
                 <select
                   aria-label="语音电话运营商通道"
@@ -1266,7 +1266,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <option value="Miaotixing">喵提醒语音直呼</option>
                 </select>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>同标的防轰炸冷却秒数</span>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <input

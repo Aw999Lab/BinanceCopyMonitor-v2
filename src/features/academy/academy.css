@@ -14,7 +14,7 @@
   border-radius: 14px;
   padding: 18px 20px;
   display: grid;
-  grid-template-columns: 1fr 290px;
+  grid-template-columns: minmax(0, 1fr) 290px;
   gap: 16px;
   align-items: center;
 }

@@ -1570,8 +1570,21 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         );
       }
     } catch (err) {
-      // Keep top-bar demo trigger resilient even if local storage or IPC fails transiently.
       console.warn('[bcm] handleTriggerDemo failed:', err);
+      const errMsg = formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode });
+      setActiveToast({
+        event: {
+          id: `demo-err-${Date.now()}`,
+          category: 'SystemTest',
+          severity: 'Important',
+          cooldown_key: 'DEMO:ERROR',
+          title: '模拟信号演示触发失败',
+          summary: errMsg,
+          symbol: null,
+          timestamp_ms: Date.now(),
+        },
+        explicitDemo: true,
+      });
     }
   };
 
@@ -2203,6 +2216,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={() => openDrawer('network')}
+              voicePhoneEnabled={settings.voice_phone_enabled}
+              onOpenNotifySettings={() => openDrawer('notify')}
             />
           </Suspense>
         </ErrorBoundary>

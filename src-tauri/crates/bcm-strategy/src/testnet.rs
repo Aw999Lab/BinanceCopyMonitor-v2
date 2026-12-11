@@ -253,7 +253,7 @@ impl TestnetExecutor {
             .to_string();
 
         let parsed = reqwest::Url::parse(&base)
-            .map_err(|e| format!("Testnet URL 格式错误: {e}"))?;
+            .map_err(|_| "Testnet URL 格式无效，请核对地址后重试".to_string())?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         let is_loopback = host == "127.0.0.1" || host == "localhost";
         let allowed = host == "testnet.binancefuture.com" || is_loopback;
@@ -292,7 +292,7 @@ impl TestnetExecutor {
         let (base, is_loopback) = Self::parse_and_validate_base_url(custom_base_url)?;
         let clients = TESTNET_HTTP_POOL
             .get_or_build(proxy_mode, Duration::from_secs(10), None)
-            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+            .map_err(|_| "Testnet HTTP 客户端初始化失败，请检查代理配置".to_string())?;
         Ok(Self::from_clients(base, is_loopback, clients))
     }
 
@@ -308,7 +308,7 @@ impl TestnetExecutor {
         let clients = TESTNET_HTTP_POOL
             .get_or_build_async(proxy_mode, Duration::from_secs(10), None)
             .await
-            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+            .map_err(|_| "Testnet HTTP 客户端初始化失败，请检查代理配置".to_string())?;
         Ok(Self::from_clients(base, is_loopback, clients))
     }
 
@@ -399,7 +399,10 @@ impl TestnetExecutor {
             let body_text = resp
                 .text()
                 .await
-                .map_err(|e| format!("Testnet 响应读取失败 ({status}): {}", e.without_url()))?;
+                .map_err(|e| {
+                    let _ = e.without_url();
+                    format!("Testnet 响应读取失败（HTTP {status}），请稍后重试")
+                })?;
 
             if status.as_u16() == 418 {
                 return Err("Testnet HTTP 418: 测试网接口临时限流封禁，请稍后再试".into());
@@ -444,7 +447,7 @@ impl TestnetExecutor {
             }
 
             return parsed_json
-                .map_err(|e| format!("Testnet 返回体解析失败 ({status}): {e}"));
+                .map_err(|_| format!("Testnet 返回体格式异常（HTTP {status}），请稍后重试"));
         }
         Err("Testnet 请求重试耗尽".into())
     }

@@ -1821,6 +1821,38 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             ))}
           </div>
 
+          {overview?.coinglass_error && !overview.coinglass_api_enhanced && (
+            <div
+              role="status"
+              style={{
+                marginTop: 10,
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-PrimaryYellow)',
+                color: 'var(--color-PrimaryYellow)',
+                fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>
+                CoinGlass 增强数据暂不可用（已回退为币安实时强平流统计）：
+                {formatUserErrorZh(overview.coinglass_error, { proxyMode })}
+              </span>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={onOpenSettingsDrawer}
+              >
+                核对 CoinGlass 密钥
+              </button>
+            </div>
+          )}
+
           <div className="ar-split-grid">
             {/* Left Main Column: Liquidation Magnet Wall + OI/LS Charts + Funding Leaderboard + ForceOrder Tape */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
@@ -2118,8 +2150,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             className="bn-tbl-row-interactive"
                             onClick={() => selectSymbol(liq.symbol)}
                           >
-                            <td>{formatTimeZh(liq.timestamp_ms)}</td>
-                            <td>
+                            <td style={{ whiteSpace: 'nowrap' }}>{formatTimeZh(liq.timestamp_ms)}</td>
+                            <td style={{ whiteSpace: 'nowrap' }}>
                               <button
                                 type="button"
                                 className="ar-sym-btn"
