@@ -953,13 +953,52 @@ pub fn run() {
                 if bg_keepalive && !state.is_sandbox() {
                     let app_for_android = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
+                        use tauri::Emitter;
                         use tauri_plugin_bcm_android::BcmAndroidExt;
-                        let _ = app_for_android
+                        if let Ok(st) = app_for_android
                             .bcm_android()
                             .set_foreground_service(true)
-                            .await;
+                            .await
+                        {
+                            let _ = app_for_android.emit("mobile-monitoring-status", &st);
+                        }
                     });
                 }
+
+                let app_for_events = app.handle().clone();
+                let state_for_events = state.clone();
+                spawn_supervised_worker(
+                    "android-native-events",
+                    Some(app.handle().clone()),
+                    state.clone(),
+                    move || {
+                        let app_handle = app_for_events.clone();
+                        let st = state_for_events.clone();
+                        async move {
+                            use tauri_plugin_bcm_android::BcmAndroidExt;
+                            loop {
+                                let res = tokio::select! {
+                                    _ = st.shutdown.cancelled() => break,
+                                    r = app_handle.bcm_android().await_native_events() => r,
+                                };
+                                match res {
+                                    Ok(events) if !events.is_empty() => {
+                                        st.handle_android_native_events(Some(&app_handle), events)
+                                            .await;
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        eprintln!("[bcm-app] android await_native_events error: {err}");
+                                        tokio::select! {
+                                            _ = st.shutdown.cancelled() => break,
+                                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
             }
 
             let state_probe = state.clone();
@@ -1207,6 +1246,7 @@ pub fn run() {
             commands::get_overlay_pending_alerts,
             commands::save_settings,
             commands::save_secret,
+            commands::save_secrets_batch,
             commands::get_secret_status,
             commands::test_channel,
             commands::test_coinglass_api_key,
@@ -1678,6 +1718,7 @@ mod tests {
             "get_settings",
             "save_settings",
             "save_secret",
+            "save_secrets_batch",
             "get_secret_status",
             "save_strategy_config",
             "open_external_url",

@@ -25,9 +25,11 @@ use bcm_core::{
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
-    platform_cipher_for_db, platform_cipher_in_memory, secret_storage_backend_name, Storage,
-    StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
+    platform_cipher_for_db_with_status, platform_cipher_in_memory, secret_storage_backend_name,
+    MasterKeyStatus, Storage, StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
+#[cfg(test)]
+use bcm_storage::platform_cipher_for_db;
 use bcm_strategy::{
     chain_address_key, fetch_token_prices_usd_with_report_and_proxy,
     fetch_token_prices_usd_with_report_proxy, normalize_chain_address,
@@ -72,6 +74,78 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "binance_testnet_api_secret",
     "ai_filter_api_key",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidNotificationStatusEvent {
+    pub posted: bool,
+    pub permission_granted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretBatchEntryInput {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AndroidNotificationDedup {
+    seen_ids: HashMap<String, i64>,
+    seen_cooldown_keys: HashMap<String, i64>,
+}
+
+impl AndroidNotificationDedup {
+    const MAX_ENTRIES: usize = 256;
+    const ID_RETENTION_MS: i64 = 60_000;
+    const COOLDOWN_MS: i64 = 5_000;
+
+    fn prune(map: &mut HashMap<String, i64>, cutoff_ms: i64) {
+        map.retain(|_, ts| *ts >= cutoff_ms);
+        while map.len() > Self::MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn should_post(&mut self, ev: &AlertEvent, now_ms: i64) -> bool {
+        let cutoff = now_ms.saturating_sub(Self::ID_RETENTION_MS);
+        Self::prune(&mut self.seen_ids, cutoff);
+        Self::prune(&mut self.seen_cooldown_keys, cutoff);
+
+        if !ev.id.is_empty() && self.seen_ids.contains_key(&ev.id) {
+            return false;
+        }
+        let bypass_key_cooldown = matches!(ev.category, AlertCategory::SystemTest)
+            || matches!(ev.severity, AlertSeverity::CriticalPhone);
+        if !bypass_key_cooldown && !ev.cooldown_key.is_empty() {
+            if let Some(&prev_ms) = self.seen_cooldown_keys.get(&ev.cooldown_key) {
+                if now_ms.saturating_sub(prev_ms) < Self::COOLDOWN_MS {
+                    return false;
+                }
+            }
+        }
+        if !ev.id.is_empty() {
+            self.seen_ids.insert(ev.id.clone(), now_ms);
+        }
+        if !ev.cooldown_key.is_empty() {
+            self.seen_cooldown_keys
+                .insert(ev.cooldown_key.clone(), now_ms);
+        }
+        true
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct FuturesEmitThrottle {
@@ -678,6 +752,7 @@ pub struct AppCoreState {
     pub overlay_gen: Arc<OverlayGeneration>,
     pub overlay_pending_alerts: Arc<Mutex<VecDeque<AlertEvent>>>,
     pub last_popup_at_ms: Mutex<i64>,
+    pub(crate) android_notif_dedup: Mutex<AndroidNotificationDedup>,
     pub shutdown: CancellationToken,
     pub update_install_in_flight: AtomicBool,
     pub prefer_system_updater: AtomicBool,
@@ -723,6 +798,7 @@ pub struct AppCoreState {
     pub anomaly_cfg_persistence_locked: AtomicBool,
     pub strategy_persistence_locked: AtomicBool,
     pub meme_persistence_locked: AtomicBool,
+    pub newer_schema_locked: AtomicBool,
     pub tray_available: AtomicBool,
     pub db_degraded: AtomicBool,
     pub db_error_summary: StdRwLock<Option<String>>,
@@ -988,13 +1064,20 @@ impl AppCoreState {
                     .into(),
             );
         }
+        if self.newer_schema_locked.load(Ordering::SeqCst) {
+            return Err(
+                "检测到本地数据库架构版本高于当前客户端版本，已进入安全只读保护态以防降级覆写新版数据结构；请升级客户端至最新版本"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
     pub fn open_at(db_path: &Path) -> Result<Self, String> {
-        let cipher = platform_cipher_for_db(db_path).map_err(|e| e.to_string())?;
+        let (cipher, key_status) =
+            platform_cipher_for_db_with_status(db_path).map_err(|e| e.to_string())?;
         let storage = Arc::new(Storage::open(db_path, cipher).map_err(|e| e.to_string())?);
-        let state = Self::from_storage(storage)?;
+        let state = Self::from_storage_with_recovery(storage, key_status)?;
         if let Ok(mut p) = state.db_path.write() {
             *p = Some(db_path.to_path_buf());
         }
@@ -1004,7 +1087,7 @@ impl AppCoreState {
     pub fn new_in_memory() -> Result<Self, String> {
         let cipher = platform_cipher_in_memory().map_err(|e| e.to_string())?;
         let storage = Arc::new(Storage::open_in_memory(cipher).map_err(|e| e.to_string())?);
-        Self::from_storage(storage)
+        Self::from_storage_with_recovery(storage, MasterKeyStatus::default())
     }
 
     fn build_fapi_pool(
@@ -1424,13 +1507,49 @@ impl AppCoreState {
         }
     }
 
-    pub(crate) fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
-        let mut startup_warnings: Vec<String> = Vec::new();
-        if let Some(newer_ver) = storage.newer_schema_version() {
-            startup_warnings.push(format!(
-                "检测到本地数据库架构版本 (v{newer_ver}) 高于当前客户端版本，为避免降级覆盖新版数据结构，建议升级客户端至最新版本"
+    fn collect_storage_recovery_warnings(
+        storage: &Storage,
+        key_status: MasterKeyStatus,
+    ) -> (bool, Vec<String>) {
+        let mut warnings = Vec::new();
+        let newer_ver = storage.newer_schema_version();
+        if let Some(v) = newer_ver {
+            warnings.push(format!(
+                "检测到本地数据库架构版本 (v{v}) 高于当前客户端版本，已进入安全只读保护态以防降级覆写新版数据结构；请升级客户端至最新版本"
             ));
         }
+        if storage.recovered_from_corrupt_db() {
+            warnings.push(
+                "检测到原本地数据库文件损坏，系统已自动将原库隔离备份为 bcm_v2.sqlite3.corrupt.* 并重建空白数据库；如需恢复原监控列表、策略或密钥记录，可前往应用数据目录查看 .corrupt.* 备份文件"
+                    .to_string(),
+            );
+        }
+        let has_secrets = storage.has_any_secrets().unwrap_or(false);
+        if has_secrets && key_status.quarantined_corrupt_key {
+            warnings.push(
+                "检测到主密钥文件 (bcm_v2.master.key) 已损坏并被隔离重建，导致旧加密凭据无法解密；原密文已保留，请在设置中重新保存或从备份恢复 bcm_v2.master.key 后重启"
+                    .to_string(),
+            );
+        } else if has_secrets && key_status.created_new_key {
+            warnings.push(
+                "检测到本地数据库已有加密密钥记录，但缺少对应的主密钥文件（已新建 bcm_v2.master.key），常见于跨设备仅迁移数据库文件；原密文已保留，请从旧设备拷贝 bcm_v2.master.key 至应用数据目录并重启，或在设置中重新保存密钥"
+                    .to_string(),
+            );
+        }
+        (newer_ver.is_some(), warnings)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
+        Self::from_storage_with_recovery(storage, MasterKeyStatus::default())
+    }
+
+    pub(crate) fn from_storage_with_recovery(
+        storage: Arc<Storage>,
+        key_status: MasterKeyStatus,
+    ) -> Result<Self, String> {
+        let (newer_schema_locked, mut startup_warnings) =
+            Self::collect_storage_recovery_warnings(&storage, key_status);
         let mut initial_strategy_logs: VecDeque<StrategyLogEntry> = VecDeque::new();
         let mut initial_meme_error: Option<String> = None;
 
@@ -1442,10 +1561,11 @@ impl AppCoreState {
         let core = Self::hydrate_core_tables(&storage);
         startup_warnings.extend(core.warnings.into_iter().map(|w| sanitize_error_for_ui(&w)));
         let settings = core.settings;
-        let settings_persistence_locked = core.settings_persistence_locked;
+        let settings_persistence_locked = core.settings_persistence_locked || newer_schema_locked;
         let custom_proxy_secret_locked = core.custom_proxy_secret_locked;
         let initial_anomaly_cfg = core.anomaly_cfg;
-        let anomaly_cfg_persistence_locked = core.anomaly_cfg_persistence_locked;
+        let anomaly_cfg_persistence_locked =
+            core.anomaly_cfg_persistence_locked || newer_schema_locked;
         let initial_price_rules = core.price_rules;
         let initial_watched_traders = core.watched_traders;
         let initial_sys_sig = bcm_binance::current_system_proxy_signature();
@@ -1476,7 +1596,7 @@ impl AppCoreState {
                 message: safe_msg,
             });
         }
-        let strategy_persistence_locked = strat_locked;
+        let strategy_persistence_locked = strat_locked || newer_schema_locked;
 
         let (hydrated_meme_cfg, hydrated_meme_portfolio, meme_locked, meme_warn) =
             Self::hydrate_meme_state(&storage);
@@ -1485,7 +1605,7 @@ impl AppCoreState {
             startup_warnings.push(safe_msg.clone());
             initial_meme_error = Some(safe_msg);
         }
-        let meme_persistence_locked = meme_locked;
+        let meme_persistence_locked = meme_locked || newer_schema_locked;
 
         Ok(Self {
             storage_slot: StdRwLock::new(storage),
@@ -1535,6 +1655,7 @@ impl AppCoreState {
             overlay_gen: Arc::new(OverlayGeneration::default()),
             overlay_pending_alerts: Arc::new(Mutex::new(VecDeque::new())),
             last_popup_at_ms: Mutex::new(0),
+            android_notif_dedup: Mutex::new(AndroidNotificationDedup::default()),
             shutdown: CancellationToken::new(),
             update_install_in_flight: AtomicBool::new(false),
             prefer_system_updater: AtomicBool::new(false),
@@ -1580,6 +1701,7 @@ impl AppCoreState {
             anomaly_cfg_persistence_locked: AtomicBool::new(anomaly_cfg_persistence_locked),
             strategy_persistence_locked: AtomicBool::new(strategy_persistence_locked),
             meme_persistence_locked: AtomicBool::new(meme_persistence_locked),
+            newer_schema_locked: AtomicBool::new(newer_schema_locked),
             tray_available: AtomicBool::new(false),
             db_degraded: AtomicBool::new(false),
             db_error_summary: StdRwLock::new(None),
@@ -1656,17 +1778,20 @@ impl AppCoreState {
             .unwrap_or(0);
         let target_for_io = target_path.clone();
         let loaded = tokio::task::spawn_blocking(move || {
-            let cipher = platform_cipher_for_db(&target_for_io)
+            let (cipher, key_status) = platform_cipher_for_db_with_status(&target_for_io)
                 .map_err(|e| sanitize_db_error_summary(&e.to_string()))?;
             let disk_storage = Arc::new(
                 Storage::open(&target_for_io, cipher)
                     .map_err(|e| sanitize_db_error_summary(&e.to_string()))?,
             );
+            let (newer_locked, recovery_warnings) =
+                Self::collect_storage_recovery_warnings(&disk_storage, key_status);
             let core = Self::hydrate_core_tables(&disk_storage);
             let strategy_hydrated = Self::hydrate_strategy_state(&disk_storage, now_ms);
             let meme_hydrated = Self::hydrate_meme_state(&disk_storage);
             let proxy_changed = prev_proxy.as_ref() != Some(&core.settings.proxy_mode);
-            let mut warnings = core.warnings;
+            let mut warnings = recovery_warnings;
+            warnings.extend(core.warnings);
             let rebuilt_pools = if proxy_changed {
                 let (new_pool, new_bapi, pool_warn) = Self::build_startup_pools_with_fail_closed(
                     &core.settings.proxy_mode,
@@ -1685,6 +1810,7 @@ impl AppCoreState {
             };
             Ok::<_, String>((
                 disk_storage,
+                newer_locked,
                 core.settings,
                 core.settings_persistence_locked,
                 core.custom_proxy_secret_locked,
@@ -1703,6 +1829,7 @@ impl AppCoreState {
 
         let (
             disk_storage,
+            newer_locked,
             settings,
             settings_locked,
             proxy_secret_locked,
@@ -1725,7 +1852,6 @@ impl AppCoreState {
         };
 
         let next_proxy = settings.proxy_mode.clone();
-        let newer_ver = disk_storage.newer_schema_version();
         {
             let mut slot = self.storage_slot.write().unwrap_or_else(|p| p.into_inner());
             *slot = disk_storage;
@@ -1776,14 +1902,17 @@ impl AppCoreState {
         }
 
         self.db_degraded.store(false, Ordering::SeqCst);
+        self.newer_schema_locked.store(newer_locked, Ordering::SeqCst);
         self.settings_persistence_locked
-            .store(settings_locked, Ordering::SeqCst);
+            .store(settings_locked || newer_locked, Ordering::SeqCst);
         self.custom_proxy_secret_locked
             .store(proxy_secret_locked, Ordering::SeqCst);
         self.anomaly_cfg_persistence_locked
-            .store(anomaly_locked, Ordering::SeqCst);
-        self.strategy_persistence_locked.store(strat_locked, Ordering::SeqCst);
-        self.meme_persistence_locked.store(meme_locked, Ordering::SeqCst);
+            .store(anomaly_locked || newer_locked, Ordering::SeqCst);
+        self.strategy_persistence_locked
+            .store(strat_locked || newer_locked, Ordering::SeqCst);
+        self.meme_persistence_locked
+            .store(meme_locked || newer_locked, Ordering::SeqCst);
         if let Ok(mut s) = self.db_error_summary.write() {
             *s = None;
         }
@@ -1795,14 +1924,6 @@ impl AppCoreState {
                 let safe_msg = sanitize_error_for_ui(&msg);
                 if !w.contains(&safe_msg) {
                     w.push(safe_msg);
-                }
-            }
-            if let Some(v) = newer_ver {
-                let ver_warn = format!(
-                    "检测到本地数据库架构版本 (v{v}) 高于当前客户端版本，为避免降级覆盖新版数据结构，建议升级客户端至最新版本"
-                );
-                if !w.contains(&ver_warn) {
-                    w.push(ver_warn);
                 }
             }
             if let Some(msg) = strat_warn {
@@ -1865,6 +1986,14 @@ impl AppCoreState {
         }
         *guard = now_ms;
         true
+    }
+
+    pub fn should_post_android_notification(&self, ev: &AlertEvent, now_ms: i64) -> bool {
+        let mut guard = self
+            .android_notif_dedup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.should_post(ev, now_ms)
     }
 
     pub fn set_notify_bus_for_test(&mut self, notify_bus: Arc<NotificationBus>) {
@@ -4041,46 +4170,69 @@ impl AppCoreState {
         }
     }
 
-    pub fn save_secret_sync(&self, key: &str, value: &str) -> Result<(), String> {
-        self.ensure_db_writable()?;
+    fn validate_secret_entry(key: &str, value: &str) -> Result<Option<String>, String> {
         if !ALLOWED_SECRET_KEYS.contains(&key) {
             return Err(format!("不支持的密钥配置项：{key}"));
         }
-        let storage = self.active_storage();
         let trimmed = value.trim();
         if trimmed.len() > 2048 {
             return Err("密钥或配置链接长度超出 2048 字符上限".into());
         }
         if trimmed.is_empty() {
-            storage.delete_secret(key).map_err(|e| e.to_string())
-        } else {
-            if trimmed.chars().any(char::is_control) {
-                return Err("密钥或凭据不得包含换行或控制字符".into());
-            }
-            if key == "feishu_webhook" {
-                if trimmed.chars().count() > 2048 {
-                    return Err("飞书 Webhook 地址长度不得超过 2048 个字符".into());
-                }
-                bcm_notify::channels::validate_feishu_webhook_url(trimmed)
-                    .map_err(|e| e.to_string())?;
-            } else if key == "ntfy_topic_url" {
-                if trimmed.chars().count() > 2048 {
-                    return Err("ntfy 频道地址长度不得超过 2048 个字符".into());
-                }
-                bcm_notify::channels::validate_ntfy_topic_url(trimmed)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                if trimmed.chars().any(char::is_whitespace) {
-                    return Err("密钥或令牌内部不得包含空白字符".into());
-                }
-                if trimmed.chars().count() > 512 {
-                    return Err("密钥或令牌长度不得超过 512 个字符".into());
-                }
-            }
-            storage
-                .set_secret(key, trimmed)
-                .map_err(|e| e.to_string())
+            return Ok(None);
         }
+        if trimmed.chars().any(char::is_control) {
+            return Err("密钥或凭据不得包含换行或控制字符".into());
+        }
+        if key == "feishu_webhook" {
+            if trimmed.chars().count() > 2048 {
+                return Err("飞书 Webhook 地址长度不得超过 2048 个字符".into());
+            }
+            bcm_notify::channels::validate_feishu_webhook_url(trimmed)
+                .map_err(|e| e.to_string())?;
+        } else if key == "ntfy_topic_url" {
+            if trimmed.chars().count() > 2048 {
+                return Err("ntfy 频道地址长度不得超过 2048 个字符".into());
+            }
+            bcm_notify::channels::validate_ntfy_topic_url(trimmed).map_err(|e| e.to_string())?;
+        } else {
+            if trimmed.chars().any(char::is_whitespace) {
+                return Err("密钥或令牌内部不得包含空白字符".into());
+            }
+            if trimmed.chars().count() > 512 {
+                return Err("密钥或令牌长度不得超过 512 个字符".into());
+            }
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    pub fn save_secret_sync(&self, key: &str, value: &str) -> Result<(), String> {
+        self.ensure_db_writable()?;
+        let normalized = Self::validate_secret_entry(key, value)?;
+        let storage = self.active_storage();
+        match normalized {
+            None => storage.delete_secret(key).map_err(|e| e.to_string()),
+            Some(trimmed) => storage.set_secret(key, &trimmed).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn save_secrets_batch_sync(&self, entries: &[(String, String)]) -> Result<(), String> {
+        self.ensure_db_writable()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut validated: Vec<(&str, String)> = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let trimmed = Self::validate_secret_entry(key, value)?.unwrap_or_default();
+            validated.push((key.as_str(), trimmed));
+        }
+        let pairs: Vec<(&str, &str)> = validated
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        self.active_storage()
+            .set_secrets_batch(&pairs)
+            .map_err(|e| e.to_string())
     }
 
     fn read_secret_checked(
@@ -4297,6 +4449,92 @@ impl AppCoreState {
                 return;
             }
             self.refresh_runtime_system_proxy_pools(current_mode).await;
+        }
+    }
+
+    pub async fn handle_android_network_change(&self) {
+        let _save_guard = self.save_settings_lock.lock().await;
+        let proxy_mode = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        let cooldowns = self.egress_cooldowns.clone();
+        let proxy_for_build = proxy_mode.clone();
+        if let Ok(Ok((new_pool, new_bapi, cg_prepared))) = tokio::task::spawn_blocking(move || {
+            let fapi = Arc::new(Self::build_fapi_pool(
+                proxy_for_build.clone(),
+                cooldowns.clone(),
+            )?);
+            let bapi = Arc::new(Self::build_bapi_pool(proxy_for_build.clone(), cooldowns)?);
+            let cg = DerivativesHttpPool::build_cg_client_for(&proxy_for_build);
+            Ok::<_, String>((fapi, bapi, cg))
+        })
+        .await
+        {
+            self.apply_proxy_pools(proxy_mode, new_pool, new_bapi, |pool, proxy| {
+                pool.apply_prepared_proxy(proxy, cg_prepared.0, cg_prepared.1);
+            })
+            .await;
+        } else {
+            self.prefer_system_updater.store(false, Ordering::SeqCst);
+            bcm_binance::reset_ws_prefer_fallback_proxy();
+            self.bump_network_epoch_and_clear_caches().await;
+            self.restart_ws_stream_async(proxy_mode).await;
+        }
+    }
+
+    pub async fn handle_android_native_events(
+        &self,
+        app: Option<&AppHandle>,
+        events: Vec<tauri_plugin_bcm_android::AndroidNativeEvent>,
+    ) {
+        let mut need_network_rebuild = false;
+        for ev in events {
+            match ev.event_type.as_str() {
+                "serviceStopped" | "serviceTimeout" => {
+                    let is_timeout = ev.event_type == "serviceTimeout"
+                        || ev.reason.as_deref() == Some("timeout_data_sync_6h");
+                    match self.persist_mobile_background_service_setting(false).await {
+                        Ok(updated) => {
+                            if let Some(handle) = app {
+                                let _ = handle.emit(
+                                    "settings-updated",
+                                    Self::redact_settings_for_frontend(&updated),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[bcm-app] failed to sync android_bg_keepalive_enabled=false after {}: {err}",
+                                ev.event_type
+                            );
+                        }
+                    }
+                    if is_timeout {
+                        self.record_startup_warning(
+                            "受 Android 15+ dataSync 前台服务每 24 小时 6 小时系统限制，安卓后台保活已自动暂停；请重新开启监控或配置 ntfy/微信强提醒",
+                        );
+                    }
+                    if let Some(handle) = app {
+                        #[cfg(target_os = "android")]
+                        {
+                            use tauri_plugin_bcm_android::BcmAndroidExt;
+                            if let Ok(st) = handle.bcm_android().get_status().await {
+                                let _ = handle.emit("mobile-monitoring-status", &st);
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        let _ = handle;
+                    }
+                }
+                "networkChanged" => {
+                    need_network_rebuild = true;
+                }
+                _ => {}
+            }
+        }
+        if need_network_rebuild {
+            self.handle_android_network_change().await;
         }
     }
 
@@ -4645,18 +4883,9 @@ pub fn present_alert_on_host(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    if !state.should_wake_popup(ev, now_ms) {
-        return;
-    }
-
-    let (gen_id, snapshot) = state.record_overlay_alert_and_bump(ev.clone());
-    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
-
-    #[cfg(not(desktop))]
-    let _ = gen_id;
 
     #[cfg(target_os = "android")]
-    if !state.is_sandbox() {
+    if !state.is_sandbox() && state.should_post_android_notification(ev, now_ms) {
         use tauri_plugin_bcm_android::{AndroidAlertPayload, BcmAndroidExt};
         let app_clone = app.clone();
         let payload = AndroidAlertPayload {
@@ -4667,12 +4896,62 @@ pub fn present_alert_on_host(
             symbol: ev.symbol.clone(),
         };
         tauri::async_runtime::spawn(async move {
-            let _ = app_clone
+            match app_clone
                 .bcm_android()
                 .post_alert_notification(payload)
-                .await;
+                .await
+            {
+                Ok(true) => {
+                    let _ = app_clone.emit(
+                        "android-notification-status",
+                        AndroidNotificationStatusEvent {
+                            posted: true,
+                            permission_granted: true,
+                            error: None,
+                        },
+                    );
+                }
+                Ok(false) => {
+                    eprintln!(
+                        "[bcm-app] android post_alert_notification skipped: POST_NOTIFICATIONS not granted"
+                    );
+                    let _ = app_clone.emit(
+                        "android-notification-status",
+                        AndroidNotificationStatusEvent {
+                            posted: false,
+                            permission_granted: false,
+                            error: Some(
+                                "Android 系统通知权限未授予，实盘告警无法弹出状态栏通知，请前往设置开启通知权限"
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                }
+                Err(err) => {
+                    let safe_err = sanitize_error_for_ui(&err);
+                    eprintln!("[bcm-app] android post_alert_notification failed: {safe_err}");
+                    let _ = app_clone.emit(
+                        "android-notification-status",
+                        AndroidNotificationStatusEvent {
+                            posted: false,
+                            permission_granted: true,
+                            error: Some(format!("Android 系统通知发送失败: {safe_err}")),
+                        },
+                    );
+                }
+            }
         });
     }
+
+    if !state.should_wake_popup(ev, now_ms) {
+        return;
+    }
+
+    let (gen_id, snapshot) = state.record_overlay_alert_and_bump(ev.clone());
+    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+
+    #[cfg(not(desktop))]
+    let _ = gen_id;
 
     #[cfg(desktop)]
     if let Some(overlay) = app
@@ -4803,6 +5082,27 @@ pub async fn save_secret(
         tokio::task::spawn_blocking(move || st.save_secret_sync(&key, &value))
             .await
             .map_err(|e| format!("保存密钥任务异常: {e}"))?,
+    )?;
+    if is_cg {
+        state.derivatives_cache.write().await.clear();
+        let cg_cache = state.derivatives_http_pool.read().await.cg_cache().clone();
+        *cg_cache.write().await = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_secrets_batch(
+    entries: Vec<SecretBatchEntryInput>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    let is_cg = entries.iter().any(|e| e.key == "coinglass_api_key");
+    let pairs: Vec<(String, String)> = entries.into_iter().map(|e| (e.key, e.value)).collect();
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.save_secrets_batch_sync(&pairs))
+            .await
+            .map_err(|e| format!("批量保存密钥任务异常: {e}"))?,
     )?;
     if is_cg {
         state.derivatives_cache.write().await.clear();
@@ -6373,6 +6673,23 @@ impl AppCoreState {
         }
     }
 
+    async fn write_strategy_snapshot_to_storage(
+        &self,
+        cfg: &StrategyConfig,
+        port: &PaperPortfolio,
+    ) -> Result<(), String> {
+        let cfg_json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        let port_json = serde_json::to_string(port).map_err(|e| e.to_string())?;
+        let storage = self.active_storage();
+        tokio::task::spawn_blocking(move || {
+            storage
+                .save_strategy_state(&cfg_json, &port_json)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("策略状态写盘任务异常: {e}"))?
+    }
+
     pub async fn persist_strategy_state(&self) -> Result<(), String> {
         self.ensure_db_writable()?;
         if self.strategy_persistence_locked.load(Ordering::SeqCst) {
@@ -6380,16 +6697,7 @@ impl AppCoreState {
         }
         let cfg = self.strategy_config.read().await.clone();
         let port = self.paper_portfolio.read().await.clone();
-        let storage = self.active_storage();
-        tokio::task::spawn_blocking(move || {
-            let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-            let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
-            storage
-                .save_strategy_state(&cfg_json, &port_json)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| format!("策略状态写盘任务异常: {e}"))?
+        self.write_strategy_snapshot_to_storage(&cfg, &port).await
     }
 
     pub async fn get_futures_specs_snapshot(&self) -> HashMap<String, SymbolTradeSpec> {
@@ -6442,108 +6750,115 @@ impl AppCoreState {
         let clean = RiskGuard::sanitize_config(config);
         let mut migrated_preset_positions = false;
         let mut migrated_tp_symbols: Vec<String> = Vec::new();
-        let target_epoch: u64;
         let mut preset_migrate_log: Option<String> = None;
+        let target_epoch: u64;
         {
             let _op_guard = self.strategy_op_lock.lock().await;
-            // Lock order everywhere: strategy_config -> paper_portfolio, zero .await inside.
-            let mut cfg_guard = self.strategy_config.write().await;
-            let mut paper = self.paper_portfolio.write().await;
-            if clean.auto_enabled && paper.kill_switch_triggered {
-                return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
-            }
-            let prev_mode = cfg_guard.mode;
+            let entry_epoch = self.strategy_epoch.load(Ordering::SeqCst);
+            let (next_cfg, mut next_paper, prev_preset) = {
+                let cfg_guard = self.strategy_config.read().await;
+                let paper_guard = self.paper_portfolio.read().await;
+                if clean.auto_enabled && paper_guard.kill_switch_triggered {
+                    return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
+                }
+                let prev_mode = cfg_guard.mode;
+                let mode_changed = prev_mode != clean.mode;
+                let has_pending_closes = !paper_guard.pending_testnet_closes.is_empty();
+                if mode_changed && (!paper_guard.open_positions.is_empty() || has_pending_closes) {
+                    let open_syms: Vec<String> = paper_guard
+                        .open_positions
+                        .iter()
+                        .map(|p| p.symbol.clone())
+                        .collect();
+                    let pending_syms = paper_guard.pending_testnet_closes.clone();
+                    let msg = match (prev_mode, clean.mode) {
+                        (ExecutionMode::Paper, ExecutionMode::BinanceTestnet)
+                            if !open_syms.is_empty() =>
+                        {
+                            format!(
+                                "本地模拟盘仍有 {} 个未平仓位（{}），切换至币安测试网 Testnet 前请先点击「紧急一键全平」或「重置模拟盘 / 解除熔断」清理持仓",
+                                open_syms.len(),
+                                open_syms.join("、")
+                            )
+                        }
+                        (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
+                            if !open_syms.is_empty() && !pending_syms.is_empty() =>
+                        {
+                            format!(
+                                "Testnet 托管账本仍有 {} 个未平仓位（{}）及 {} 个待补平标的（{}），切回本地模拟盘前请先点击「紧急一键全平」平仓并解除绑定",
+                                open_syms.len(),
+                                open_syms.join("、"),
+                                pending_syms.len(),
+                                pending_syms.join("、")
+                            )
+                        }
+                        (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
+                            if !open_syms.is_empty() =>
+                        {
+                            format!(
+                                "Testnet 托管账本仍有 {} 个未平仓位（{}），切回本地模拟盘前请先点击「紧急一键全平」平仓并解除绑定",
+                                open_syms.len(),
+                                open_syms.join("、")
+                            )
+                        }
+                        (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
+                            if !pending_syms.is_empty() =>
+                        {
+                            format!(
+                                "Testnet 仍有 {} 个待补平标的队列未完成（{}），切回本地模拟盘前请等待自动补平或点击「紧急一键全平」/「重置模拟盘 / 解除熔断」",
+                                pending_syms.len(),
+                                pending_syms.join("、")
+                            )
+                        }
+                        _ => format!(
+                            "当前仍有未完成的 Testnet 待补平队列（{}），请先清理后再切换执行模式",
+                            pending_syms.join("、")
+                        ),
+                    };
+                    return Err(msg);
+                }
+                (cfg_guard.clone(), paper_guard.clone(), cfg_guard.preset)
+            };
+
+            let prev_mode = next_cfg.mode;
             let mode_changed = prev_mode != clean.mode;
-            let has_pending_closes = !paper.pending_testnet_closes.is_empty();
-            if mode_changed && (!paper.open_positions.is_empty() || has_pending_closes) {
-                let open_syms: Vec<String> = paper
-                    .open_positions
-                    .iter()
-                    .map(|p| p.symbol.clone())
-                    .collect();
-                let pending_syms = paper.pending_testnet_closes.clone();
-                let msg = match (prev_mode, clean.mode) {
-                    (ExecutionMode::Paper, ExecutionMode::BinanceTestnet)
-                        if !open_syms.is_empty() =>
-                    {
-                        format!(
-                            "本地模拟盘仍有 {} 个未平仓位（{}），切换至币安测试网 Testnet 前请先点击「紧急一键全平」或「重置模拟盘 / 解除熔断」清理持仓",
-                            open_syms.len(),
-                            open_syms.join("、")
-                        )
-                    }
-                    (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
-                        if !open_syms.is_empty() && !pending_syms.is_empty() =>
-                    {
-                        format!(
-                            "Testnet 托管账本仍有 {} 个未平仓位（{}）及 {} 个待补平标的（{}），切回本地模拟盘前请先点击「紧急一键全平」平仓并解除绑定",
-                            open_syms.len(),
-                            open_syms.join("、"),
-                            pending_syms.len(),
-                            pending_syms.join("、")
-                        )
-                    }
-                    (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
-                        if !open_syms.is_empty() =>
-                    {
-                        format!(
-                            "Testnet 托管账本仍有 {} 个未平仓位（{}），切回本地模拟盘前请先点击「紧急一键全平」平仓并解除绑定",
-                            open_syms.len(),
-                            open_syms.join("、")
-                        )
-                    }
-                    (ExecutionMode::BinanceTestnet, ExecutionMode::Paper)
-                        if !pending_syms.is_empty() =>
-                    {
-                        format!(
-                            "Testnet 仍有 {} 个待补平标的队列未完成（{}），切回本地模拟盘前请等待自动补平或点击「紧急一键全平」/「重置模拟盘 / 解除熔断」",
-                            pending_syms.len(),
-                            pending_syms.join("、")
-                        )
-                    }
-                    _ => format!(
-                        "当前仍有未完成的 Testnet 待补平队列（{}），请先清理后再切换执行模式",
-                        pending_syms.join("、")
-                    ),
-                };
-                return Err(msg);
-            }
-            let interval_changed = cfg_guard.interval != clean.interval;
-            let preset_changed = cfg_guard.preset != clean.preset;
-            let prev_preset = cfg_guard.preset;
+            let interval_changed = next_cfg.interval != clean.interval;
+            let preset_changed = next_cfg.preset != clean.preset;
             let now_day = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0)
                 / 86_400_000;
-            *cfg_guard = clean.clone();
+            let committed_cfg = clean.clone();
             if interval_changed || mode_changed || preset_changed {
-                paper.last_bar_open_time_ms.clear();
-                if preset_changed && !paper.open_positions.is_empty() {
-                    for pos in &mut paper.open_positions {
+                next_paper.last_bar_open_time_ms.clear();
+                if preset_changed && !next_paper.open_positions.is_empty() {
+                    for pos in &mut next_paper.open_positions {
                         pos.take_profit_price = None;
                         migrated_tp_symbols.push(pos.symbol.clone());
                     }
                     migrated_preset_positions = true;
                 }
                 if mode_changed {
-                    let was_testnet_synced = paper.testnet_balance_synced;
-                    paper.testnet_balance_synced = false;
-                    paper.testnet_unpnl_in_avail = 0.0;
-                    paper.testnet_cross_unpnl_tracked = false;
-                    paper.testnet_external_locked_usdt = 0.0;
-                    if prev_mode == ExecutionMode::Paper && clean.mode == ExecutionMode::BinanceTestnet {
-                        paper.paper_saved_ledger = Some(PaperLedgerSnapshot {
-                            day_bucket: paper.last_day_bucket,
-                            available_margin_usdt: paper.available_margin_usdt,
-                            daily_anchor_equity_usdt: paper.daily_anchor_equity_usdt,
-                            circuit_breaker_reason: if paper.kill_switch_triggered {
+                    let was_testnet_synced = next_paper.testnet_balance_synced;
+                    next_paper.testnet_balance_synced = false;
+                    next_paper.testnet_unpnl_in_avail = 0.0;
+                    next_paper.testnet_cross_unpnl_tracked = false;
+                    next_paper.testnet_external_locked_usdt = 0.0;
+                    if prev_mode == ExecutionMode::Paper
+                        && clean.mode == ExecutionMode::BinanceTestnet
+                    {
+                        next_paper.paper_saved_ledger = Some(PaperLedgerSnapshot {
+                            day_bucket: next_paper.last_day_bucket,
+                            available_margin_usdt: next_paper.available_margin_usdt,
+                            daily_anchor_equity_usdt: next_paper.daily_anchor_equity_usdt,
+                            circuit_breaker_reason: if next_paper.kill_switch_triggered {
                                 None
                             } else {
-                                paper.circuit_breaker_reason.clone()
+                                next_paper.circuit_breaker_reason.clone()
                             },
                         });
-                        if let Some(saved_tn) = paper
+                        if let Some(saved_tn) = next_paper
                             .testnet_saved_ledger
                             .as_ref()
                             .filter(|s| {
@@ -6553,105 +6868,127 @@ impl AppCoreState {
                             })
                             .cloned()
                         {
-                            paper.last_day_bucket = saved_tn.day_bucket;
-                            paper.daily_anchor_equity_usdt = saved_tn.daily_anchor_equity_usdt;
+                            next_paper.last_day_bucket = saved_tn.day_bucket;
+                            next_paper.daily_anchor_equity_usdt = saved_tn.daily_anchor_equity_usdt;
                         }
-                        if !paper.kill_switch_triggered {
-                            paper.circuit_breaker_reason = paper
+                        if !next_paper.kill_switch_triggered {
+                            next_paper.circuit_breaker_reason = next_paper
                                 .testnet_saved_breaker
                                 .as_ref()
                                 .filter(|(d, r)| {
                                     *d >= now_day
-                                        || paper.testnet_saved_breaker_persistent
+                                        || next_paper.testnet_saved_breaker_persistent
                                         || PaperPortfolio::is_persistent_system_breaker_reason(r)
                                 })
                                 .map(|(_, r)| r.clone())
                                 .or_else(|| {
-                                    paper
+                                    next_paper
                                         .testnet_saved_ledger
                                         .as_ref()
                                         .filter(|s| s.day_bucket >= now_day)
                                         .and_then(|s| s.circuit_breaker_reason.clone())
                                 });
-                            paper.persistent_breaker_lock = paper.circuit_breaker_reason.is_some()
-                                && (paper.testnet_saved_breaker_persistent
-                                    || paper
-                                        .circuit_breaker_reason
-                                        .as_deref()
-                                        .is_some_and(
-                                            PaperPortfolio::is_persistent_system_breaker_reason,
-                                        ));
-                            paper.last_breaker_day_bucket =
-                                paper.circuit_breaker_reason.as_ref().map(|_| now_day);
+                            next_paper.persistent_breaker_lock =
+                                next_paper.circuit_breaker_reason.is_some()
+                                    && (next_paper.testnet_saved_breaker_persistent
+                                        || next_paper
+                                            .circuit_breaker_reason
+                                            .as_deref()
+                                            .is_some_and(
+                                                PaperPortfolio::is_persistent_system_breaker_reason,
+                                            ));
+                            next_paper.last_breaker_day_bucket =
+                                next_paper.circuit_breaker_reason.as_ref().map(|_| now_day);
                         }
                     } else if prev_mode == ExecutionMode::BinanceTestnet
                         && clean.mode == ExecutionMode::Paper
                     {
                         if was_testnet_synced {
-                            paper.testnet_saved_ledger = Some(PaperLedgerSnapshot {
-                                day_bucket: paper.last_day_bucket,
-                                available_margin_usdt: paper.available_margin_usdt,
-                                daily_anchor_equity_usdt: paper.daily_anchor_equity_usdt,
-                                circuit_breaker_reason: if paper.kill_switch_triggered {
+                            next_paper.testnet_saved_ledger = Some(PaperLedgerSnapshot {
+                                day_bucket: next_paper.last_day_bucket,
+                                available_margin_usdt: next_paper.available_margin_usdt,
+                                daily_anchor_equity_usdt: next_paper.daily_anchor_equity_usdt,
+                                circuit_breaker_reason: if next_paper.kill_switch_triggered {
                                     None
                                 } else {
-                                    paper.circuit_breaker_reason.clone()
+                                    next_paper.circuit_breaker_reason.clone()
                                 },
                             });
                         }
-                        if !paper.kill_switch_triggered {
-                            if let Some(reason) = paper.circuit_breaker_reason.clone() {
-                                paper.testnet_saved_breaker_persistent = paper.has_persistent_breaker_lock();
-                                paper.testnet_saved_breaker =
-                                    Some((paper.last_day_bucket, reason));
+                        if !next_paper.kill_switch_triggered {
+                            if let Some(reason) = next_paper.circuit_breaker_reason.clone() {
+                                next_paper.testnet_saved_breaker_persistent =
+                                    next_paper.has_persistent_breaker_lock();
+                                next_paper.testnet_saved_breaker =
+                                    Some((next_paper.last_day_bucket, reason));
                             } else {
-                                paper.testnet_saved_breaker = None;
-                                paper.testnet_saved_breaker_persistent = false;
+                                next_paper.testnet_saved_breaker = None;
+                                next_paper.testnet_saved_breaker_persistent = false;
                             }
-                            paper.persistent_breaker_lock = false;
+                            next_paper.persistent_breaker_lock = false;
                         }
-                        if let Some(saved) = paper.paper_saved_ledger.clone() {
-                            paper.available_margin_usdt = saved.available_margin_usdt;
+                        if let Some(saved) = next_paper.paper_saved_ledger.clone() {
+                            next_paper.available_margin_usdt = saved.available_margin_usdt;
                             if saved.day_bucket >= now_day {
-                                paper.last_day_bucket = saved.day_bucket;
-                                paper.daily_anchor_equity_usdt = saved.daily_anchor_equity_usdt;
-                                if !paper.kill_switch_triggered {
-                                    paper.circuit_breaker_reason = saved.circuit_breaker_reason;
-                                    paper.last_breaker_day_bucket =
-                                        paper.circuit_breaker_reason.as_ref().map(|_| saved.day_bucket);
+                                next_paper.last_day_bucket = saved.day_bucket;
+                                next_paper.daily_anchor_equity_usdt =
+                                    saved.daily_anchor_equity_usdt;
+                                if !next_paper.kill_switch_triggered {
+                                    next_paper.circuit_breaker_reason =
+                                        saved.circuit_breaker_reason;
+                                    next_paper.last_breaker_day_bucket = next_paper
+                                        .circuit_breaker_reason
+                                        .as_ref()
+                                        .map(|_| saved.day_bucket);
                                 }
                             } else {
-                                paper.last_day_bucket = now_day;
-                                paper.daily_anchor_equity_usdt = saved.available_margin_usdt;
-                                if !paper.kill_switch_triggered {
-                                    paper.circuit_breaker_reason = None;
-                                    paper.last_breaker_day_bucket = None;
+                                next_paper.last_day_bucket = now_day;
+                                next_paper.daily_anchor_equity_usdt = saved.available_margin_usdt;
+                                if !next_paper.kill_switch_triggered {
+                                    next_paper.circuit_breaker_reason = None;
+                                    next_paper.last_breaker_day_bucket = None;
                                 }
                             }
                         } else {
-                            paper.available_margin_usdt = clean.risk.initial_capital_usdt;
-                            paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
-                            if !paper.kill_switch_triggered {
-                                paper.circuit_breaker_reason = None;
-                                paper.last_breaker_day_bucket = None;
+                            next_paper.available_margin_usdt = clean.risk.initial_capital_usdt;
+                            next_paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                            if !next_paper.kill_switch_triggered {
+                                next_paper.circuit_breaker_reason = None;
+                                next_paper.last_breaker_day_bucket = None;
                             }
                         }
-                        paper.refresh_equity();
+                        next_paper.refresh_equity();
                     } else {
-                        if !paper.kill_switch_triggered {
-                            paper.circuit_breaker_reason = None;
-                            paper.last_breaker_day_bucket = None;
+                        if !next_paper.kill_switch_triggered {
+                            next_paper.circuit_breaker_reason = None;
+                            next_paper.last_breaker_day_bucket = None;
                         }
                         if clean.mode == ExecutionMode::Paper {
-                            paper.available_margin_usdt = clean.risk.initial_capital_usdt;
-                            paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
-                            paper.refresh_equity();
+                            next_paper.available_margin_usdt = clean.risk.initial_capital_usdt;
+                            next_paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                            next_paper.refresh_equity();
                         }
                     }
                 }
             } else {
-                paper.prune_last_bar_symbols(&clean.symbols);
+                next_paper.prune_last_bar_symbols(&clean.symbols);
             }
+
+            // Persist prepared state BEFORE mutating in-memory config, portfolio, or epoch.
+            self.write_strategy_snapshot_to_storage(&committed_cfg, &next_paper)
+                .await?;
+
+            {
+                // Lock order everywhere: strategy_config -> paper_portfolio, zero .await inside.
+                let mut cfg_guard = self.strategy_config.write().await;
+                let mut paper = self.paper_portfolio.write().await;
+                if self.strategy_epoch.load(Ordering::SeqCst) != entry_epoch {
+                    return Err("操作期间检测到策略状态被紧急终止或并发重置，已中止写回以保留当前安全状态".into());
+                }
+                *cfg_guard = committed_cfg;
+                *paper = next_paper;
+            }
+            self.testnet_failed_bar_guard.write().await.clear();
             target_epoch = self.bump_strategy_epoch();
             if migrated_preset_positions {
                 preset_migrate_log = Some(format!(
@@ -6736,19 +7073,39 @@ impl AppCoreState {
                     && (!cancelled_tp_syms.is_empty() || !failed_tp_syms.is_empty())
                 {
                     let _op_guard = self.strategy_op_lock.lock().await;
-                    let mut paper_w = self.paper_portfolio.write().await;
                     if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch {
-                        if !cancelled_tp_syms.is_empty() {
-                            paper_w.remove_pending_testnet_tp_cancels(&cancelled_tp_syms);
-                        }
-                        if !failed_tp_syms.is_empty() {
-                            paper_w.queue_pending_testnet_tp_cancels(&failed_tp_syms);
+                        let (next_cfg, next_paper) = {
+                            let cfg_r = self.strategy_config.read().await.clone();
+                            let mut paper_c = self.paper_portfolio.read().await.clone();
+                            if !cancelled_tp_syms.is_empty() {
+                                paper_c.remove_pending_testnet_tp_cancels(&cancelled_tp_syms);
+                            }
+                            if !failed_tp_syms.is_empty() {
+                                paper_c.queue_pending_testnet_tp_cancels(&failed_tp_syms);
+                            }
+                            (cfg_r, paper_c)
+                        };
+                        match self
+                            .write_strategy_snapshot_to_storage(&next_cfg, &next_paper)
+                            .await
+                        {
+                            Ok(()) => {
+                                let mut paper_w = self.paper_portfolio.write().await;
+                                *paper_w = next_paper;
+                            }
+                            Err(err) => {
+                                self.append_strategy_log(
+                                    "WARN",
+                                    "TESTNET",
+                                    format!("更新 Testnet 待撤止盈队列写盘失败: {err}"),
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
             }
         }
-        self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
             "INFO",
             "SYSTEM",
@@ -6760,7 +7117,6 @@ impl AppCoreState {
             ),
         )
         .await;
-        self.persist_strategy_state().await?;
         Ok(self.get_strategy_dashboard_state().await)
     }
 
@@ -6769,25 +7125,33 @@ impl AppCoreState {
         initial_capital_usdt: f64,
     ) -> Result<StrategyDashboardState, String> {
         self.ensure_db_writable()?;
-        // Bump epoch immediately so any concurrent in-flight Testnet writeback aborts at once,
-        // then serialize against active local state updates via strategy_op_lock.
-        self.bump_strategy_epoch();
         let _op_guard = self.strategy_op_lock.lock().await;
+        let entry_epoch = self.strategy_epoch.load(Ordering::SeqCst);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let cap = {
+        let mut next_cfg = self.strategy_config.read().await.clone();
+        next_cfg.risk.initial_capital_usdt = initial_capital_usdt;
+        next_cfg = RiskGuard::sanitize_config(next_cfg);
+        let cap = next_cfg.risk.initial_capital_usdt;
+        let next_paper = PaperPortfolio::new(cap, now_ms);
+
+        // Persist first BEFORE unlocking strategy_persistence_locked or mutating in-memory state.
+        self.write_strategy_snapshot_to_storage(&next_cfg, &next_paper)
+            .await?;
+
+        {
             let mut cfg = self.strategy_config.write().await;
             let mut paper = self.paper_portfolio.write().await;
-            cfg.risk.initial_capital_usdt = initial_capital_usdt;
-            *cfg = RiskGuard::sanitize_config(cfg.clone());
-            let clean_cap = cfg.risk.initial_capital_usdt;
-            *paper = PaperPortfolio::new(clean_cap, now_ms);
-            self.bump_strategy_epoch();
-            clean_cap
-        };
+            if self.strategy_epoch.load(Ordering::SeqCst) != entry_epoch {
+                return Err("重置期间检测到策略状态被紧急终止或并发更新，已中止写回以保留当前安全状态".into());
+            }
+            *cfg = next_cfg;
+            *paper = next_paper;
+        }
         self.testnet_failed_bar_guard.write().await.clear();
+        self.strategy_persistence_locked.store(false, Ordering::SeqCst);
         self.bump_strategy_epoch();
         self.append_strategy_log(
             "INFO",
@@ -6795,8 +7159,6 @@ impl AppCoreState {
             format!("已重置模拟盘账户至 {cap:.2} USDT 并解除 Kill Switch 熔断"),
         )
         .await;
-        self.strategy_persistence_locked.store(false, Ordering::SeqCst);
-        self.persist_strategy_state().await?;
         Ok(self.get_strategy_dashboard_state().await)
     }
 
@@ -6910,7 +7272,23 @@ impl AppCoreState {
                 .await;
             }
         }
-        self.persist_strategy_state().await?;
+        if let Err(persist_err) = self.persist_strategy_state().await {
+            let safe_persist = sanitize_error_for_ui(&persist_err);
+            self.append_strategy_log(
+                "ERROR",
+                "SYSTEM",
+                format!("紧急 Kill Switch 已在内存立即止损停机，但状态写盘失败（重启后可能恢复旧存档）: {safe_persist}"),
+            )
+            .await;
+            if let Some(tn_err) = testnet_close_err {
+                return Err(format!(
+                    "模拟盘已立即在内存中停止并熔断，但 Testnet 清仓报错 ({tn_err}) 且状态写盘失败: {safe_persist}"
+                ));
+            }
+            return Err(format!(
+                "模拟盘已立即在内存中停止并熔断，但状态写盘失败（重启后可能恢复旧存档）: {safe_persist}"
+            ));
+        }
         if let Some(err) = testnet_close_err {
             return Err(format!(
                 "模拟盘已停止并熔断，但 Testnet 清仓报错，请立即人工检查测试网持仓: {err}"
@@ -6995,6 +7373,23 @@ impl AppCoreState {
         .map_err(|e| format!("多策略对比回测任务异常: {e}"))
     }
 
+    async fn write_meme_snapshot_to_storage(
+        &self,
+        cfg: &MemeSniperConfig,
+        port: &MemeSniperPortfolio,
+    ) -> Result<(), String> {
+        let cfg_json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        let port_json = serde_json::to_string(port).map_err(|e| e.to_string())?;
+        let storage = self.active_storage();
+        tokio::task::spawn_blocking(move || {
+            storage
+                .save_meme_sniper_state(&cfg_json, &port_json)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("金狗状态写盘任务异常: {e}"))?
+    }
+
     pub async fn persist_meme_sniper_state(&self) -> Result<(), String> {
         self.ensure_db_writable()?;
         if self.meme_persistence_locked.load(Ordering::SeqCst) {
@@ -7002,16 +7397,7 @@ impl AppCoreState {
         }
         let cfg = self.meme_sniper_config.read().await.clone();
         let port = self.meme_sniper_portfolio.read().await.clone();
-        let storage = self.active_storage();
-        tokio::task::spawn_blocking(move || {
-            let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-            let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
-            storage
-                .save_meme_sniper_state(&cfg_json, &port_json)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| format!("金狗状态写盘任务异常: {e}"))?
+        self.write_meme_snapshot_to_storage(&cfg, &port).await
     }
 
     pub async fn meme_open_price_pairs(&self) -> Vec<(String, String)> {
@@ -7041,18 +7427,27 @@ impl AppCoreState {
             return Err("金狗狙击启动加载异常，已锁定配置写入以保护原磁盘存档；请先重置金狗模拟盘".into());
         }
         let clean = config.sanitize();
-        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         let _op_guard = self.meme_op_lock.lock().await;
-        {
-            let mut cfg_guard = self.meme_sniper_config.write().await;
-            let mut port_guard = self.meme_sniper_portfolio.write().await;
+        let next_port = {
+            let port_guard = self.meme_sniper_portfolio.read().await;
             if port_guard.open_positions.is_empty()
                 && port_guard.closed_trades.is_empty()
                 && (port_guard.initial_capital_usdt - clean.initial_capital_usdt).abs() > f64::EPSILON
             {
-                *port_guard = MemeSniperPortfolio::new(clean.initial_capital_usdt);
+                MemeSniperPortfolio::new(clean.initial_capital_usdt)
+            } else {
+                port_guard.clone()
             }
+        };
+        // Persist BEFORE mutating in-memory config, portfolio, or epoch.
+        self.write_meme_snapshot_to_storage(&clean, &next_port)
+            .await?;
+
+        {
+            let mut cfg_guard = self.meme_sniper_config.write().await;
+            let mut port_guard = self.meme_sniper_portfolio.write().await;
             *cfg_guard = clean.clone();
+            *port_guard = next_port;
         }
         self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         *self.meme_last_error.write().await = None;
@@ -7068,7 +7463,6 @@ impl AppCoreState {
             ),
         )
         .await;
-        self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
     }
 
@@ -7086,6 +7480,11 @@ impl AppCoreState {
         }
         let mut log_events = Vec::new();
         let mut dirty = false;
+        let mut staged_cands: Option<Vec<GoldenDogCandidate>> = None;
+        let mut staged_scan_ms: Option<i64> = None;
+        let staged_err: Option<Option<String>>;
+        let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
+        let mut next_port = self.meme_sniper_portfolio.read().await.clone();
         let ret_err = match scan_res {
             Ok(cands) => {
                 for cand in &cands {
@@ -7098,65 +7497,54 @@ impl AppCoreState {
                 if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
                     return Ok(());
                 }
-                {
-                    *self.meme_candidates.write().await = cands.clone();
-                    *self.meme_last_scan_ms.write().await = now_ms;
-                    *self.meme_last_error.write().await = None;
-                }
-                let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
-                {
-                    let mut port = self.meme_sniper_portfolio.write().await;
-                    if expected_epoch
-                        .is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp)
-                    {
-                        return Ok(());
-                    }
-                    let prev_prices: Vec<(String, f64)> = port
-                        .open_positions
+                staged_cands = Some(cands.clone());
+                staged_scan_ms = Some(now_ms);
+                staged_err = Some(None);
+                let prev_prices: Vec<(String, f64)> = next_port
+                    .open_positions
+                    .iter()
+                    .map(|p| (p.id.clone(), p.current_price_usd))
+                    .collect();
+                let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
+                let price_moved = next_port.open_positions.iter().any(|p| {
+                    prev_prices
                         .iter()
-                        .map(|p| (p.id.clone(), p.current_price_usd))
-                        .collect();
-                    let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
-                    let price_moved = port.open_positions.iter().any(|p| {
-                        prev_prices
+                        .find(|(id, _)| id == &p.id)
+                        .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
+                });
+                if !mtm_events.is_empty() || price_moved {
+                    dirty = true;
+                    log_events.extend(mtm_events);
+                }
+                if live_cfg.auto_paper_snipe {
+                    for cand in &cands {
+                        if next_port.open_positions.len() >= live_cfg.max_open_dogs as usize {
+                            break;
+                        }
+                        if !cand.audit.passed
+                            || cand.score < live_cfg.min_score
+                            || !cand.liquidity_usd.is_finite()
+                            || cand.liquidity_usd < live_cfg.min_liquidity_usd
+                            || !cand.fdv_usd.is_finite()
+                            || cand.fdv_usd < live_cfg.min_fdv_usd
+                            || cand.fdv_usd > live_cfg.max_fdv_usd
+                        {
+                            continue;
+                        }
+                        let cand_key = chain_address_key(&cand.chain, &cand.token_address);
+                        if next_port
+                            .open_positions
                             .iter()
-                            .find(|(id, _)| id == &p.id)
-                            .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
-                    });
-                    if !mtm_events.is_empty() || price_moved {
-                        dirty = true;
-                        log_events.extend(mtm_events);
-                    }
-                    if live_cfg.auto_paper_snipe {
-                        for cand in &cands {
-                            if port.open_positions.len() >= live_cfg.max_open_dogs as usize {
-                                break;
-                            }
-                            if !cand.audit.passed
-                                || cand.score < live_cfg.min_score
-                                || !cand.liquidity_usd.is_finite()
-                                || cand.liquidity_usd < live_cfg.min_liquidity_usd
-                                || !cand.fdv_usd.is_finite()
-                                || cand.fdv_usd < live_cfg.min_fdv_usd
-                                || cand.fdv_usd > live_cfg.max_fdv_usd
-                            {
-                                continue;
-                            }
-                            let cand_key = chain_address_key(&cand.chain, &cand.token_address);
-                            if port
-                                .open_positions
-                                .iter()
-                                .any(|p| chain_address_key(&p.chain, &p.token_address) == cand_key)
-                            {
-                                continue;
-                            }
-                            if let Ok(pos) = port.snipe_buy(cand, &live_cfg, now_ms) {
-                                dirty = true;
-                                log_events.push(format!(
-                                    "自动模拟冲狗 {} ({}) 评分={} 入场={:.8}",
-                                    pos.symbol, pos.chain, cand.score, pos.entry_price_usd
-                                ));
-                            }
+                            .any(|p| chain_address_key(&p.chain, &p.token_address) == cand_key)
+                        {
+                            continue;
+                        }
+                        if let Ok(pos) = next_port.snipe_buy(cand, &live_cfg, now_ms) {
+                            dirty = true;
+                            log_events.push(format!(
+                                "自动模拟冲狗 {} ({}) 评分={} 入场={:.8}",
+                                pos.symbol, pos.chain, cand.score, pos.entry_price_usd
+                            ));
                         }
                     }
                 }
@@ -7168,19 +7556,15 @@ impl AppCoreState {
                     return Ok(());
                 }
                 let safe_err = sanitize_error_for_ui(&err);
-                {
-                    *self.meme_last_error.write().await = Some(safe_err.clone());
-                }
-                let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
+                staged_err = Some(Some(safe_err));
                 if !price_map.is_empty() {
-                    let mut port = self.meme_sniper_portfolio.write().await;
-                    let prev_prices: Vec<(String, f64)> = port
+                    let prev_prices: Vec<(String, f64)> = next_port
                         .open_positions
                         .iter()
                         .map(|p| (p.id.clone(), p.current_price_usd))
                         .collect();
-                    let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
-                    let price_moved = port.open_positions.iter().any(|p| {
+                    let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
+                    let price_moved = next_port.open_positions.iter().any(|p| {
                         prev_prices
                             .iter()
                             .find(|(id, _)| id == &p.id)
@@ -7196,6 +7580,30 @@ impl AppCoreState {
             }
         };
 
+        if let Some(cands) = staged_cands {
+            *self.meme_candidates.write().await = cands;
+        }
+        if let Some(scan_ms) = staged_scan_ms {
+            *self.meme_last_scan_ms.write().await = scan_ms;
+        }
+        if let Some(err_opt) = staged_err {
+            *self.meme_last_error.write().await = err_opt;
+        }
+
+        if dirty {
+            if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+                return Ok(());
+            }
+            self.ensure_db_writable()?;
+            if self.meme_persistence_locked.load(Ordering::SeqCst) {
+                return Err("金狗狙击启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置金狗模拟盘".into());
+            }
+            // Persist BEFORE committing next_port to in-memory portfolio.
+            self.write_meme_snapshot_to_storage(&live_cfg, &next_port)
+                .await?;
+            *self.meme_sniper_portfolio.write().await = next_port;
+        }
+
         for msg in log_events {
             let level = if msg.starts_with("链上扫链失败") {
                 "WARN"
@@ -7203,9 +7611,6 @@ impl AppCoreState {
                 "INFO"
             };
             self.append_strategy_log(level, "MEME", msg).await;
-        }
-        if dirty {
-            self.persist_meme_sniper_state().await?;
         }
         if let Some(err) = ret_err {
             Err(err)
@@ -7230,33 +7635,37 @@ impl AppCoreState {
             return Ok(false);
         }
         let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
-        let (dirty, mtm_events) = {
-            let mut port = self.meme_sniper_portfolio.write().await;
+        let mut next_port = self.meme_sniper_portfolio.read().await.clone();
+        if next_port.open_positions.is_empty() {
+            return Ok(false);
+        }
+        let prev_prices: Vec<(String, f64)> = next_port
+            .open_positions
+            .iter()
+            .map(|p| (p.id.clone(), p.current_price_usd))
+            .collect();
+        let mtm_events = next_port.mark_to_market(&price_map, &live_cfg, now_ms);
+        let price_moved = next_port.open_positions.iter().any(|p| {
+            prev_prices
+                .iter()
+                .find(|(id, _)| id == &p.id)
+                .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
+        });
+        let dirty = !mtm_events.is_empty() || price_moved;
+        if dirty {
             if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
                 return Ok(false);
             }
-            if port.open_positions.is_empty() {
-                return Ok(false);
+            self.ensure_db_writable()?;
+            if self.meme_persistence_locked.load(Ordering::SeqCst) {
+                return Err("金狗狙击启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置金狗模拟盘".into());
             }
-            let prev_prices: Vec<(String, f64)> = port
-                .open_positions
-                .iter()
-                .map(|p| (p.id.clone(), p.current_price_usd))
-                .collect();
-            let events = port.mark_to_market(&price_map, &live_cfg, now_ms);
-            let price_moved = port.open_positions.iter().any(|p| {
-                prev_prices
-                    .iter()
-                    .find(|(id, _)| id == &p.id)
-                    .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
-            });
-            (!events.is_empty() || price_moved, events)
-        };
-        for msg in mtm_events {
-            self.append_strategy_log("INFO", "MEME", msg).await;
-        }
-        if dirty {
-            self.persist_meme_sniper_state().await?;
+            self.write_meme_snapshot_to_storage(&live_cfg, &next_port)
+                .await?;
+            *self.meme_sniper_portfolio.write().await = next_port;
+            for msg in mtm_events {
+                self.append_strategy_log("INFO", "MEME", msg).await;
+            }
         }
         Ok(dirty)
     }
@@ -7394,11 +7803,11 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let pos = {
-            let cfg = self.meme_sniper_config.read().await.clone().sanitize();
-            let mut port = self.meme_sniper_portfolio.write().await;
-            port.snipe_buy(&cand, &cfg, now_ms)?
-        };
+        let cfg = self.meme_sniper_config.read().await.clone().sanitize();
+        let mut next_port = self.meme_sniper_portfolio.read().await.clone();
+        let pos = next_port.snipe_buy(&cand, &cfg, now_ms)?;
+        self.write_meme_snapshot_to_storage(&cfg, &next_port).await?;
+        *self.meme_sniper_portfolio.write().await = next_port;
         *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
@@ -7409,7 +7818,6 @@ impl AppCoreState {
             ),
         )
         .await;
-        self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
     }
 
@@ -7426,10 +7834,11 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let trade = {
-            let mut port = self.meme_sniper_portfolio.write().await;
-            port.close_position(position_id.trim(), now_ms)?
-        };
+        let cfg = self.meme_sniper_config.read().await.clone();
+        let mut next_port = self.meme_sniper_portfolio.read().await.clone();
+        let trade = next_port.close_position(position_id.trim(), now_ms)?;
+        self.write_meme_snapshot_to_storage(&cfg, &next_port).await?;
+        *self.meme_sniper_portfolio.write().await = next_port;
         *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
@@ -7440,7 +7849,6 @@ impl AppCoreState {
             ),
         )
         .await;
-        self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
     }
 
@@ -7449,38 +7857,60 @@ impl AppCoreState {
         initial_capital_usdt: f64,
     ) -> Result<MemeRadarDashboardState, String> {
         self.ensure_db_writable()?;
-        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         let _op_guard = self.meme_op_lock.lock().await;
-        let applied_cap = {
+        let mut next_cfg = self.meme_sniper_config.read().await.clone();
+        next_cfg.initial_capital_usdt = initial_capital_usdt;
+        next_cfg = next_cfg.sanitize();
+        let applied_cap = next_cfg.initial_capital_usdt;
+        let next_port = MemeSniperPortfolio::new(applied_cap);
+        // Persist first BEFORE unlocking meme_persistence_locked or mutating memory.
+        self.write_meme_snapshot_to_storage(&next_cfg, &next_port)
+            .await?;
+        {
             let mut cfg = self.meme_sniper_config.write().await;
             let mut port = self.meme_sniper_portfolio.write().await;
-            cfg.initial_capital_usdt = initial_capital_usdt;
-            *cfg = cfg.clone().sanitize();
-            *port = MemeSniperPortfolio::new(cfg.initial_capital_usdt);
-            cfg.initial_capital_usdt
-        };
+            *cfg = next_cfg;
+            *port = next_port;
+        }
         self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         *self.meme_last_error.write().await = None;
+        self.meme_persistence_locked.store(false, Ordering::SeqCst);
         self.append_strategy_log(
             "INFO",
             "MEME",
             format!("重置链上金狗模拟盘本金至 {:.2}U", applied_cap),
         )
         .await;
-        self.meme_persistence_locked.store(false, Ordering::SeqCst);
-        self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
+    }
+
+    pub fn validate_mobile_background_service_writable(&self) -> Result<(), String> {
+        self.ensure_db_writable()?;
+        if self.settings_persistence_locked.load(Ordering::SeqCst) {
+            return Err("设置持久化已锁定，无法保存后台保活偏好".into());
+        }
+        let current = self.get_settings_sync()?;
+        if self.custom_proxy_secret_locked.load(Ordering::SeqCst)
+            && matches!(
+                current.proxy_mode,
+                ProxyMode::CustomProxy { ref url } if bcm_core::url_has_redacted_userinfo(url)
+            )
+        {
+            return Err(
+                "自定义代理凭据解密失败，已锁定保护原加密配置；请在「免梯网络」重新保存代理或切换网络模式后再变更后台保活"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     pub async fn persist_mobile_background_service_setting(
         &self,
         enabled: bool,
     ) -> Result<AppSettings, String> {
-        self.ensure_db_writable()?;
+        self.validate_mobile_background_service_writable()?;
         let _save_guard = self.save_settings_lock.lock().await;
-        if self.settings_persistence_locked.load(Ordering::SeqCst) {
-            return Err("设置持久化已锁定，无法保存后台保活偏好".into());
-        }
+        self.validate_mobile_background_service_writable()?;
         let mut current = self.get_settings_sync()?;
         current.android_bg_keepalive_enabled = Some(enabled);
         let storage = self.active_storage();
@@ -7735,6 +8165,14 @@ pub async fn set_mobile_background_service(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
     use tauri_plugin_bcm_android::BcmAndroidExt;
+    sanitize_ui_result(state.validate_mobile_background_service_writable())?;
+    if enabled {
+        if let Ok(cur) = app.bcm_android().get_status().await {
+            if cur.supported && !cur.post_notifications_granted && cur.sdk_int >= 33 {
+                let _ = app.bcm_android().request_notification_permission().await;
+            }
+        }
+    }
     let status = sanitize_ui_result(app.bcm_android().set_foreground_service(enabled).await)?;
     match state.persist_mobile_background_service_setting(enabled).await {
         Ok(current) => {
@@ -7742,12 +8180,14 @@ pub async fn set_mobile_background_service(
                 "settings-updated",
                 AppCoreState::redact_settings_for_frontend(&current),
             );
+            let _ = app.emit("mobile-monitoring-status", &status);
             Ok(status)
         }
         Err(err) => {
+            let _ = app.bcm_android().set_foreground_service(!enabled).await;
             eprintln!("[bcm-app] set_mobile_background_service failed to persist settings: {err}");
             Err(sanitize_error_for_ui(&format!(
-                "后台保活服务状态已更新，但本地设置写盘失败: {err}"
+                "后台保活设置写盘失败（已回滚服务状态）: {err}"
             )))
         }
     }
@@ -13496,5 +13936,477 @@ mod tests {
             !err.contains("last_seen_post_id"),
             "must not expose internal field name: {err}"
         );
+    }
+
+    #[test]
+    fn test_issue_515_android_notification_decoupled_from_popup_enabled_and_global_cooldown() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        // Desktop popup_enabled defaults to false, yet Android notifications MUST remain enabled!
+        assert!(!state.get_settings_sync().expect("settings").popup_enabled);
+
+        let trader_a_ev = AlertEvent {
+            id: "copy-traderA-BTCUSDT-Long-open-1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::Important,
+            cooldown_key: "trader:A:BTCUSDT:Long:entry".into(),
+            title: "[A] 开多 BTCUSDT".into(),
+            summary: "summary".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 100_000,
+        };
+        let trader_b_ev = AlertEvent {
+            id: "copy-traderB-ETHUSDT-Long-open-1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::Important,
+            cooldown_key: "trader:B:ETHUSDT:Long:entry".into(),
+            title: "[B] 开多 ETHUSDT".into(),
+            summary: "summary".into(),
+            symbol: Some("ETHUSDT".into()),
+            timestamp_ms: 101_000,
+        };
+
+        assert!(!state.should_wake_popup(&trader_a_ev, 100_000));
+        assert!(
+            state.should_post_android_notification(&trader_a_ev, 100_000),
+            "Android notification must not be suppressed when desktop popup_enabled is false"
+        );
+        // Same event ID is deduplicated
+        assert!(
+            !state.should_post_android_notification(&trader_a_ev, 100_500),
+            "exact duplicate event id must be deduplicated"
+        );
+        // Different trader within 1s (< 15s desktop cooldown) MUST NOT be swallowed
+        assert!(
+            state.should_post_android_notification(&trader_b_ev, 101_000),
+            "second trader within 15s must not be swallowed by desktop global popup cooldown"
+        );
+        // Even when desktop popup_enabled is true, desktop 15s cooldown blocks trader_b while Android allows it
+        state
+            .save_settings_sync(AppSettings {
+                popup_enabled: true,
+                ..AppSettings::default()
+            })
+            .expect("enable popup");
+        assert!(state.should_wake_popup(&trader_a_ev, 200_000));
+        assert!(!state.should_wake_popup(&trader_b_ev, 201_000));
+        let trader_b_ev2 = AlertEvent {
+            id: "copy-traderB-ETHUSDT-Long-open-2".into(),
+            ..trader_b_ev
+        };
+        assert!(state.should_post_android_notification(&trader_b_ev2, 201_000));
+    }
+
+    #[tokio::test]
+    async fn test_issue_515_mobile_keepalive_prechecks_and_native_stop_timeout_sync() {
+        let state = AppCoreState::new_in_memory().expect("mem");
+        // CustomProxy secret locked must block set_mobile_background_service BEFORE touching Android service
+        state
+            .save_settings_sync(AppSettings {
+                proxy_mode: ProxyMode::CustomProxy {
+                    url: "http://***@127.0.0.1:7890".into(),
+                },
+                ..AppSettings::default()
+            })
+            .expect_err("raw save of unbacked redacted proxy fails");
+        {
+            let mut sc = state.settings_cache.write().expect("w");
+            sc.proxy_mode = ProxyMode::CustomProxy {
+                url: "http://***@127.0.0.1:7890".into(),
+            };
+        }
+        state
+            .custom_proxy_secret_locked
+            .store(true, Ordering::SeqCst);
+        let lock_err = state
+            .validate_mobile_background_service_writable()
+            .expect_err("custom_proxy_secret_locked must block keepalive precheck");
+        assert!(lock_err.contains("自定义代理凭据"));
+        state
+            .custom_proxy_secret_locked
+            .store(false, Ordering::SeqCst);
+        state
+            .save_settings_sync(AppSettings {
+                android_bg_keepalive_enabled: Some(true),
+                ..AppSettings::default()
+            })
+            .expect("enable keepalive");
+
+        // Native ACTION_STOP event must sync android_bg_keepalive_enabled = Some(false)
+        state
+            .handle_android_native_events(
+                None,
+                vec![tauri_plugin_bcm_android::AndroidNativeEvent {
+                    event_type: "serviceStopped".into(),
+                    reason: Some("user_stopped".into()),
+                    transport: None,
+                    foreground_service_active: Some(false),
+                }],
+            )
+            .await;
+        assert_eq!(
+            state
+                .get_settings_sync()
+                .expect("settings")
+                .android_bg_keepalive_enabled,
+            Some(false)
+        );
+
+        // Native 6h timeout event must sync false AND record startup_warning
+        state
+            .persist_mobile_background_service_setting(true)
+            .await
+            .expect("re-enable");
+        state
+            .handle_android_native_events(
+                None,
+                vec![tauri_plugin_bcm_android::AndroidNativeEvent {
+                    event_type: "serviceTimeout".into(),
+                    reason: Some("timeout_data_sync_6h".into()),
+                    transport: None,
+                    foreground_service_active: Some(false),
+                }],
+            )
+            .await;
+        assert_eq!(
+            state
+                .get_settings_sync()
+                .expect("settings")
+                .android_bg_keepalive_enabled,
+            Some(false)
+        );
+        let warns = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("timeout warning recorded");
+        assert!(warns.iter().any(|w| w.contains("6 小时")));
+    }
+
+    #[tokio::test]
+    async fn test_issue_518_strategy_and_meme_mutations_atomic_on_disk_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("atomic_518.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("open");
+
+        let init_cfg = StrategyConfig {
+            auto_enabled: true,
+            ..StrategyConfig::default()
+        };
+        state
+            .save_strategy_config_sync(init_cfg.clone())
+            .await
+            .expect("seed strategy");
+        let seeded_epoch = state.strategy_epoch.load(Ordering::SeqCst);
+
+        let meme_cfg = MemeSniperConfig {
+            auto_scan_enabled: true,
+            ..MemeSniperConfig::default()
+        };
+        state
+            .save_meme_sniper_config_sync(meme_cfg.clone())
+            .await
+            .expect("seed meme");
+        let seeded_meme_epoch = state.meme_epoch.load(Ordering::SeqCst);
+
+        // Lock strategy & meme persistence (e.g. corrupt startup) and block SQLite writes via trigger
+        state
+            .strategy_persistence_locked
+            .store(true, Ordering::SeqCst);
+        state.meme_persistence_locked.store(true, Ordering::SeqCst);
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("raw");
+            raw.execute_batch(
+                "
+                CREATE TRIGGER fail_strat_ins BEFORE INSERT ON strategy_state BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+                CREATE TRIGGER fail_strat_upd BEFORE UPDATE ON strategy_state BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+                CREATE TRIGGER fail_meme_ins BEFORE INSERT ON meme_sniper_state BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+                CREATE TRIGGER fail_meme_upd BEFORE UPDATE ON meme_sniper_state BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+                ",
+            )
+            .expect("create fail triggers");
+        }
+
+        // 1) reset_paper_portfolio_sync must NOT unlock strategy_persistence_locked or wipe memory on disk failure
+        let reset_err = state
+            .reset_paper_portfolio_sync(5000.0)
+            .await
+            .expect_err("reset must fail when SQLite write fails");
+        assert!(reset_err.contains("disk full"));
+        assert!(
+            state.strategy_persistence_locked.load(Ordering::SeqCst),
+            "strategy_persistence_locked must remain true when reset disk write fails"
+        );
+        assert!(state.strategy_config.read().await.auto_enabled);
+        assert_eq!(state.strategy_epoch.load(Ordering::SeqCst), seeded_epoch);
+
+        // 2) reset_paper_meme_portfolio_sync must NOT unlock meme_persistence_locked or wipe memory
+        let meme_reset_err = state
+            .reset_paper_meme_portfolio_sync(3000.0)
+            .await
+            .expect_err("meme reset must fail when SQLite write fails");
+        assert!(meme_reset_err.contains("disk full"));
+        assert!(state.meme_persistence_locked.load(Ordering::SeqCst));
+        assert!(state.meme_sniper_config.read().await.auto_scan_enabled);
+        assert_eq!(state.meme_epoch.load(Ordering::SeqCst), seeded_meme_epoch);
+
+        // 3) save_strategy_config_sync & save_meme_sniper_config_sync when unlocked but disk fails
+        state
+            .strategy_persistence_locked
+            .store(false, Ordering::SeqCst);
+        state.meme_persistence_locked.store(false, Ordering::SeqCst);
+
+        let mut next_strat = init_cfg.clone();
+        next_strat.auto_enabled = false;
+        next_strat.risk.initial_capital_usdt = 9999.0;
+        let strat_err = state
+            .save_strategy_config_sync(next_strat)
+            .await
+            .expect_err("save_strategy_config must fail on disk error");
+        assert!(strat_err.contains("disk full"));
+        assert!(
+            state.strategy_config.read().await.auto_enabled,
+            "in-memory strategy_config must not tear from disk on write failure"
+        );
+
+        let mut next_meme = meme_cfg.clone();
+        next_meme.auto_scan_enabled = false;
+        next_meme.min_score = 95;
+        let meme_err = state
+            .save_meme_sniper_config_sync(next_meme)
+            .await
+            .expect_err("save_meme_sniper_config must fail on disk error");
+        assert!(meme_err.contains("disk full"));
+        assert!(
+            state.meme_sniper_config.read().await.auto_scan_enabled,
+            "in-memory meme_sniper_config must not tear from disk on write failure"
+        );
+
+        // 4) apply_meme_scan_outcome with auto-snipe candidate must NOT mutate portfolio if disk write fails
+        let mut snipe_cfg = state.meme_sniper_config.read().await.clone();
+        snipe_cfg.auto_paper_snipe = true;
+        {
+            let mut w = state.meme_sniper_config.write().await;
+            w.auto_paper_snipe = true;
+        }
+        let cand = GoldenDogCandidate {
+            chain: "solana".into(),
+            token_address: "So1Test51811111111111111111111111111111111".into(),
+            pair_address: "Pair518".into(),
+            symbol: "DOG518".into(),
+            name: "Dog518".into(),
+            price_usd: 0.01,
+            liquidity_usd: 100_000.0,
+            fdv_usd: 500_000.0,
+            vol_h1_usd: 120_000.0,
+            vol_h24_usd: 250_000.0,
+            price_change_m5_pct: 5.0,
+            price_change_h1_pct: 25.0,
+            buys_m5: 30,
+            sells_m5: 10,
+            buys_h1: 200,
+            sells_h1: 50,
+            pair_age_hours: 2.0,
+            score: 90,
+            grade: "S".into(),
+            reasons: vec!["ok".into()],
+            audit: bcm_strategy::MemeSecurityAudit {
+                provider: "RugCheck".into(),
+                passed: true,
+                ..Default::default()
+            },
+            dex_url: "https://dexscreener.com/solana/pair518".into(),
+            scanned_at_ms: 1_700_000_000_000,
+        };
+        let scan_err = state
+            .apply_meme_scan_outcome(
+                &snipe_cfg,
+                Ok(vec![cand]),
+                HashMap::new(),
+                1_700_000_000_000,
+                None,
+            )
+            .await
+            .expect_err("apply_meme_scan_outcome must fail when portfolio write fails");
+        assert!(scan_err.contains("disk full"));
+        assert!(
+            state
+                .meme_sniper_portfolio
+                .read()
+                .await
+                .open_positions
+                .is_empty(),
+            "failed persist must leave meme_sniper_portfolio untouched"
+        );
+
+        // 5) Kill switch stops memory IMMEDIATELY even when disk write fails, and returns explicit error
+        let ks_err = state
+            .trigger_strategy_kill_switch_sync()
+            .await
+            .expect_err("kill switch reports persistence error");
+        assert!(ks_err.contains("立即在内存中停止"));
+        assert!(
+            !state.strategy_config.read().await.auto_enabled,
+            "kill switch MUST stop auto_enabled in memory even when disk write fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_518_newer_schema_corrupt_recovery_and_missing_master_key_warnings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1) Corrupt DB quarantine emits startup warning
+        let corrupt_db = dir.path().join("corrupt_518.sqlite3");
+        std::fs::write(&corrupt_db, b"corrupt-bytes").expect("write corrupt");
+        let corrupt_state = AppCoreState::open_at(&corrupt_db).expect("recover corrupt");
+        let corrupt_warns = corrupt_state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("corrupt recovery must surface startup warning");
+        assert!(
+            corrupt_warns.iter().any(|w| w.contains(".corrupt.")),
+            "expected .corrupt. recovery hint, got: {corrupt_warns:?}"
+        );
+        drop(corrupt_state);
+
+        // 2) Higher user_version locks writes and emits read-only warning
+        let versioned_db = dir.path().join("newer_ver_518.sqlite3");
+        {
+            let seed = AppCoreState::open_at(&versioned_db).expect("seed");
+            seed.save_secrets_batch_sync(&[
+                ("wxpusher_app_token".into(), "AT_518".into()),
+                ("wxpusher_uid".into(), "UID_518".into()),
+            ])
+            .expect("save batch secrets");
+        }
+        {
+            let raw = rusqlite::Connection::open(&versioned_db).expect("raw");
+            raw.execute_batch("PRAGMA user_version = 99;").expect("bump");
+        }
+        let newer_state = AppCoreState::open_at(&versioned_db).expect("open newer");
+        assert!(newer_state.newer_schema_locked.load(Ordering::SeqCst));
+        let write_err = newer_state
+            .save_settings_sync(AppSettings::default())
+            .expect_err("newer schema must block writes");
+        assert!(write_err.contains("安全只读保护态"));
+        let newer_warns = newer_state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("newer schema warning");
+        assert!(newer_warns.iter().any(|w| w.contains("安全只读保护态")));
+        drop(newer_state);
+
+        // 3) Missing .master.key with existing secrets emits migration guidance
+        #[cfg(not(windows))]
+        {
+            {
+                let raw = rusqlite::Connection::open(&versioned_db).expect("raw");
+                raw.execute_batch(&format!(
+                    "PRAGMA user_version = {};",
+                    bcm_storage::CURRENT_SCHEMA_VERSION
+                ))
+                .expect("restore schema version");
+            }
+            std::fs::remove_file(versioned_db.with_extension("master.key"))
+                .expect("delete master key");
+            let migrated_state = AppCoreState::open_at(&versioned_db).expect("open missing key");
+            let key_warns = migrated_state
+                .get_runtime_profile_info()
+                .startup_warnings
+                .expect("missing master key with secrets must surface startup warning");
+            assert!(
+                key_warns.iter().any(|w| w.contains("bcm_v2.master.key")),
+                "expected master key recovery hint, got: {key_warns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_issue_518_save_secrets_batch_sync_validates_all_before_writing() {
+        let state = AppCoreState::new_in_memory().expect("mem");
+        let err = state
+            .save_secrets_batch_sync(&[
+                ("wxpusher_app_token".into(), "AT_valid_token".into()),
+                ("wxpusher_uid".into(), "invalid uid with space".into()),
+            ])
+            .expect_err("invalid 2nd entry must reject whole batch");
+        assert!(err.contains("空白字符"));
+        let status = state.get_secret_status_sync().expect("status");
+        assert!(
+            !status.has_wxpusher_app_token,
+            "1st secret must NOT be written when 2nd entry fails validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_518_kill_switch_not_overwritten_by_concurrent_save_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ks_race_518.sqlite3");
+        let state = std::sync::Arc::new(AppCoreState::open_at(&db_path).expect("open"));
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                auto_enabled: true,
+                ..StrategyConfig::default()
+            })
+            .await
+            .expect("seed");
+
+        // Hold an exclusive SQLite IMMEDIATE transaction so save_strategy_config pauses during disk write
+        let lock_conn = rusqlite::Connection::open(&db_path).expect("lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate");
+
+        let state_save = state.clone();
+        let save_handle = tokio::spawn(async move {
+            state_save
+                .save_strategy_config_sync(StrategyConfig {
+                    auto_enabled: true,
+                    ..StrategyConfig::default()
+                })
+                .await
+        });
+
+        // Deterministically wait until save_strategy_config holds strategy_op_lock
+        for _ in 0..500 {
+            if state.strategy_op_lock.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Now trigger Kill Switch while save_strategy_config is blocked on SQLite
+        let state_ks = state.clone();
+        let ks_handle = tokio::spawn(async move {
+            state_ks.trigger_strategy_kill_switch_sync().await
+        });
+
+        // Wait until Kill Switch mutates memory & bumps strategy_epoch
+        for _ in 0..500 {
+            if state.paper_portfolio.read().await.kill_switch_triggered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(state.paper_portfolio.read().await.kill_switch_triggered);
+
+        // Release SQLite lock so save_strategy_config finishes write_strategy_snapshot_to_storage and checks entry_epoch
+        lock_conn.execute_batch("COMMIT;").expect("commit lock");
+        drop(lock_conn);
+
+        let save_res = save_handle.await.expect("save join");
+        let ks_res = ks_handle.await.expect("ks join");
+        assert!(
+            save_res.is_err(),
+            "concurrent save must abort instead of overwriting Kill Switch"
+        );
+        ks_res.expect("kill switch must succeed");
+
+        assert!(!state.strategy_config.read().await.auto_enabled);
+        assert!(state.paper_portfolio.read().await.kill_switch_triggered);
+
+        // Re-open from disk to prove persisted DB also kept Kill Switch state
+        drop(state);
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen");
+        assert!(!reopened.strategy_config.read().await.auto_enabled);
+        assert!(reopened.paper_portfolio.read().await.kill_switch_triggered);
     }
 }

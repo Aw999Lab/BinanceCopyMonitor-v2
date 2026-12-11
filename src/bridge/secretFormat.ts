@@ -1,3 +1,24 @@
+import type { BcmBridge, SecretBatchEntry } from './types';
+
+/** Saves or clears multiple secrets atomically via `saveSecretsBatch` when supported. */
+export async function saveSecretsAtomically(
+  bridge: Pick<BcmBridge, 'saveSecret' | 'saveSecretsBatch'>,
+  entries: readonly SecretBatchEntry[],
+): Promise<void> {
+  if (entries.length === 0) return;
+  if (entries.length === 1) {
+    await bridge.saveSecret(entries[0].key, entries[0].value);
+    return;
+  }
+  if (bridge.saveSecretsBatch) {
+    await bridge.saveSecretsBatch([...entries]);
+    return;
+  }
+  for (const entry of entries) {
+    await bridge.saveSecret(entry.key, entry.value);
+  }
+}
+
 /** Formats masked backend secret status into Chinese UI copy without leaking `<empty>`. */
 export function formatSecretStatusLabel(masked?: string | null): string {
   const trimmed = masked?.trim();

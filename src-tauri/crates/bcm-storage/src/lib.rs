@@ -1,8 +1,9 @@
 pub mod dpapi;
 
 pub use dpapi::{
-    platform_cipher_for_db, platform_cipher_in_memory, secret_storage_backend_name, DpapiCipher,
-    LocalKeyAeadCipher,
+    platform_cipher_for_db, platform_cipher_for_db_with_status, platform_cipher_in_memory,
+    secret_storage_backend_name, DpapiCipher, LocalKeyAeadCipher, LocalKeyAeadInit,
+    MasterKeyStatus,
 };
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
@@ -32,6 +33,8 @@ pub enum StorageError {
     SecretEncryptFailed,
     #[error("failed to decrypt stored secret")]
     SecretDecryptFailed,
+    #[error("database schema version (v{0}) is newer than current client; write rejected in read-only protection mode")]
+    NewerSchemaReadOnly(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +101,7 @@ pub struct Storage {
     db_read_ops: AtomicU64,
     db_write_ops: AtomicU64,
     newer_schema_version: Option<i64>,
+    recovered_from_corrupt_db: bool,
 }
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
@@ -352,7 +356,10 @@ impl Storage {
                 );
                 quarantine_corrupt_db_files(db_path)?;
                 match Self::open_with_busy_retries(db_path, cipher) {
-                    OpenOutcome::Ok(storage) => Ok(storage),
+                    OpenOutcome::Ok(mut storage) => {
+                        storage.recovered_from_corrupt_db = true;
+                        Ok(storage)
+                    }
                     OpenOutcome::Busy(e) | OpenOutcome::Corrupt(e) | OpenOutcome::Other(e) => Err(e),
                 }
             }
@@ -656,11 +663,32 @@ impl Storage {
             db_read_ops: AtomicU64::new(0),
             db_write_ops: AtomicU64::new(0),
             newer_schema_version,
+            recovered_from_corrupt_db: false,
         })
     }
 
     pub fn newer_schema_version(&self) -> Option<i64> {
         self.newer_schema_version
+    }
+
+    pub fn recovered_from_corrupt_db(&self) -> bool {
+        self.recovered_from_corrupt_db
+    }
+
+    pub fn has_any_secrets(&self) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let exists: Option<i64> = conn
+            .query_row("SELECT 1 FROM secrets LIMIT 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(exists.is_some())
+    }
+
+    fn ensure_writable_schema(&self) -> Result<(), StorageError> {
+        if let Some(ver) = self.newer_schema_version {
+            return Err(StorageError::NewerSchemaReadOnly(ver));
+        }
+        Ok(())
     }
 
     pub fn read_ops_count(&self) -> u64 {
@@ -687,6 +715,7 @@ impl Storage {
     }
 
     pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -784,6 +813,7 @@ impl Storage {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
         const CUSTOM_PROXY_URL_SECRET_KEY: &str = "custom_proxy_url";
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
 
         let mut preserve_existing_proxy_secret = false;
@@ -874,6 +904,8 @@ impl Storage {
         config_json: &str,
         portfolio_json: &str,
     ) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -908,6 +940,8 @@ impl Storage {
         config_json: &str,
         portfolio_json: &str,
     ) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -927,6 +961,8 @@ impl Storage {
     }
 
     pub fn set_secret(&self, key: &str, plaintext: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let sealed = self.cipher.seal(plaintext.as_bytes())?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -939,6 +975,54 @@ impl Storage {
             params![key, sealed, now_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically sets or deletes multiple secret entries inside a single SQLite `IMMEDIATE`
+    /// transaction. Pre-seals all non-empty values before touching SQLite so an encryption error
+    /// never leaves partial writes on disk.
+    pub fn set_secrets_batch(&self, entries: &[(&str, &str)]) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut prepared: Vec<(&str, Option<Vec<u8>>)> = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                prepared.push((key, None));
+            } else {
+                let sealed = self.cipher.seal(trimmed.as_bytes())?;
+                prepared.push((key, Some(sealed)));
+            }
+        }
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        for (key, maybe_sealed) in prepared {
+            match maybe_sealed {
+                Some(sealed) => {
+                    tx.execute(
+                        "INSERT INTO secrets (key, ciphertext, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                        params![key, sealed, now_ms],
+                    )
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                }
+                None => {
+                    tx.execute("DELETE FROM secrets WHERE key = ?1", params![key])
+                        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -966,6 +1050,8 @@ impl Storage {
     }
 
     pub fn delete_secret(&self, key: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM secrets WHERE key = ?1", params![key])
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -978,6 +1064,7 @@ impl Storage {
         delivered_channels: &[String],
     ) -> Result<(), StorageError> {
         const MAX_ALERT_LOGS: usize = 1000;
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let event_json =
             serde_json::to_string(event).map_err(|e| StorageError::Json(e.to_string()))?;
@@ -1050,6 +1137,7 @@ impl Storage {
     }
 
     pub fn upsert_watched_trader(&self, rec: &WatchedTraderRecord) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let tier_json =
             serde_json::to_string(&rec.tier).map_err(|e| StorageError::Json(e.to_string()))?;
@@ -1080,6 +1168,7 @@ impl Storage {
     }
 
     pub fn remove_watched_trader(&self, portfolio_id: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let pid = portfolio_id.trim();
         let mut conn = self.lock_conn()?;
@@ -1150,6 +1239,7 @@ impl Storage {
     ) -> Result<(), StorageError> {
         const MAX_UNWATCHED_TRADER_SNAPSHOTS: i64 = 20;
         const MAX_UNWATCHED_SNAPSHOT_AGE_MS: i64 = 7 * 86_400_000;
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1221,6 +1311,7 @@ impl Storage {
         portfolio_id: &str,
         snapshot_json: &str,
     ) -> Result<bool, StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let pid = portfolio_id.trim();
         let now_ms = SystemTime::now()
@@ -1341,7 +1432,7 @@ impl Storage {
         min_freelist_pages: usize,
         max_pages: usize,
     ) -> Result<usize, StorageError> {
-        if max_pages == 0 {
+        if self.newer_schema_version.is_some() || max_pages == 0 {
             return Ok(0);
         }
         let conn = self.lock_conn()?;
@@ -1389,6 +1480,7 @@ impl Storage {
     }
 
     pub fn save_anomaly_config(&self, cfg: &AnomalyRuleConfig) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let raw = serde_json::to_string(cfg).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
@@ -1402,6 +1494,7 @@ impl Storage {
     }
 
     pub fn upsert_price_alert_rule(&self, rule: &PriceAlertRule) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let raw = serde_json::to_string(rule).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
@@ -1416,6 +1509,7 @@ impl Storage {
     }
 
     pub fn delete_price_alert_rule(&self, id: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM price_alert_rules WHERE id = ?1", params![id.trim()])
@@ -1427,6 +1521,7 @@ impl Storage {
         &self,
         updates: &[(String, bool, i64)],
     ) -> Result<Vec<String>, StorageError> {
+        self.ensure_writable_schema()?;
         if updates.is_empty() {
             return Ok(Vec::new());
         }
@@ -1515,6 +1610,7 @@ impl Storage {
     }
 
     pub fn append_elf_anomalies_batch(&self, items: &[ElfAnomalyItem]) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         if items.is_empty() {
             return Ok(());
         }
@@ -1582,6 +1678,7 @@ impl Storage {
         &self,
         rec: &WatchedSquareCreatorRecord,
     ) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         let aid = rec.author_id.trim();
         let clean_new_avatar = sanitize_trusted_media_url_opt(rec.avatar_url.as_deref());
         let conn = self.lock_conn()?;
@@ -1632,6 +1729,7 @@ impl Storage {
         &self,
         updates: &[(String, String, i64)],
     ) -> Result<usize, StorageError> {
+        self.ensure_writable_schema()?;
         if updates.is_empty() {
             return Ok(0);
         }
@@ -1675,6 +1773,7 @@ impl Storage {
     }
 
     pub fn remove_watched_square_creator(&self, author_id: &str) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM watched_square_creators WHERE author_id = ?1",
@@ -1727,6 +1826,7 @@ impl Storage {
         post_id: &str,
         post_json: &str,
     ) -> Result<bool, StorageError> {
+        self.ensure_writable_schema()?;
         let pid = post_id.trim();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1779,6 +1879,7 @@ impl Storage {
 
     /// Idempotently removes a square bookmark without ever inserting a placeholder row on race.
     pub fn remove_square_bookmark(&self, post_id: &str) -> Result<bool, StorageError> {
+        self.ensure_writable_schema()?;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let pid = post_id.trim();
         let conn = self.lock_conn()?;
@@ -1821,6 +1922,7 @@ impl Storage {
         &self,
         posts: &[(String, String, i64, String)],
     ) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         if posts.is_empty() {
             return Ok(());
         }
@@ -1883,6 +1985,7 @@ impl Storage {
         page_json: &str,
         updated_at_ms: i64,
     ) -> Result<(), StorageError> {
+        self.ensure_writable_schema()?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2914,13 +3017,15 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let key_path = dir.path().join("fallback.master.key");
 
-        let c1 = LocalKeyAeadCipher::from_or_create_key_file_with_options(&key_path, false)
+        let c1 = LocalKeyAeadCipher::from_or_create_key_file_with_options_and_status(&key_path, false)
             .expect("create key via lock fallback");
-        let sealed = c1.seal(b"fallback-secret").expect("seal");
+        assert!(c1.created_new_key);
+        let sealed = c1.cipher.seal(b"fallback-secret").expect("seal");
 
-        let c2 = LocalKeyAeadCipher::from_or_create_key_file_with_options(&key_path, false)
+        let c2 = LocalKeyAeadCipher::from_or_create_key_file_with_options_and_status(&key_path, false)
             .expect("reopen existing key via lock fallback");
-        assert_eq!(&*c2.open(&sealed).expect("open"), b"fallback-secret");
+        assert!(!c2.created_new_key);
+        assert_eq!(&*c2.cipher.open(&sealed).expect("open"), b"fallback-secret");
         assert!(!dir.path().join("fallback.master.key.lock").exists());
 
         // Reject saving an unbacked redacted `***@` placeholder when no secret exists
@@ -3875,5 +3980,142 @@ mod tests {
                 .expect("load watched")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_issue_518_set_secrets_batch_is_atomic_and_rolls_back_on_seal_failure() {
+        struct FailSecondSealCipher {
+            fail_on_value: &'static str,
+        }
+        impl SecretCipher for FailSecondSealCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                if plaintext == self.fail_on_value.as_bytes() {
+                    return Err(StorageError::SecretEncryptFailed);
+                }
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+                Ok(Zeroizing::new(ciphertext.to_vec()))
+            }
+        }
+
+        let store = Storage::open_in_memory(Arc::new(FailSecondSealCipher {
+            fail_on_value: "bad-second-secret",
+        }))
+        .expect("open mem");
+
+        store
+            .set_secrets_batch(&[
+                ("wxpusher_app_token", "AT_old_1"),
+                ("wxpusher_uid", "UID_old_1"),
+            ])
+            .expect("initial atomic batch write");
+        assert_eq!(
+            store.get_secret("wxpusher_app_token").expect("get").as_deref().map(|s| s.as_str()),
+            Some("AT_old_1")
+        );
+        assert_eq!(
+            store.get_secret("wxpusher_uid").expect("get").as_deref().map(|s| s.as_str()),
+            Some("UID_old_1")
+        );
+
+        let err = store
+            .set_secrets_batch(&[
+                ("wxpusher_app_token", "AT_new_should_rollback"),
+                ("wxpusher_uid", "bad-second-secret"),
+            ])
+            .expect_err("second entry seal failure must abort entire batch");
+        assert_eq!(err, StorageError::SecretEncryptFailed);
+        assert_eq!(
+            store.get_secret("wxpusher_app_token").expect("get").as_deref().map(|s| s.as_str()),
+            Some("AT_old_1"),
+            "first secret must remain untouched when second secret fails"
+        );
+        assert_eq!(
+            store.get_secret("wxpusher_uid").expect("get").as_deref().map(|s| s.as_str()),
+            Some("UID_old_1")
+        );
+
+        // Batch clearing works atomically as well
+        store
+            .set_secrets_batch(&[("wxpusher_app_token", ""), ("wxpusher_uid", "")])
+            .expect("atomic batch delete");
+        assert!(store.get_secret("wxpusher_app_token").expect("get").is_none());
+        assert!(store.get_secret("wxpusher_uid").expect("get").is_none());
+    }
+
+    #[test]
+    fn test_issue_518_newer_schema_blocks_writes_and_corrupt_recovery_sets_flag() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("newer_and_corrupt.sqlite3");
+        {
+            let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+            let store = Storage::open(&db_path, cipher).expect("init db");
+            assert!(!store.recovered_from_corrupt_db());
+            store
+                .save_settings(&AppSettings {
+                    popup_enabled: true,
+                    ..AppSettings::default()
+                })
+                .expect("seed settings");
+            store
+                .save_strategy_state(r#"{"auto_enabled":true}"#, r#"{}"#)
+                .expect("seed strategy");
+            store
+                .set_secret("pushplus_token", "pp_keep_me")
+                .expect("seed secret");
+        }
+        {
+            let raw = Connection::open(&db_path).expect("raw sqlite");
+            raw.execute_batch("PRAGMA user_version = 99;")
+                .expect("bump user_version");
+        }
+        let (cipher, key_status) = platform_cipher_for_db_with_status(&db_path).expect("cipher");
+        assert!(!key_status.created_new_key);
+        let newer = Storage::open(&db_path, cipher.clone()).expect("open newer schema");
+        assert_eq!(newer.newer_schema_version(), Some(99));
+        assert!(newer.has_any_secrets().expect("has_any_secrets"));
+        assert!(matches!(
+            newer.save_settings(&AppSettings::default()),
+            Err(StorageError::NewerSchemaReadOnly(99))
+        ));
+        assert!(matches!(
+            newer.set_secret("pushplus_token", "overwrite"),
+            Err(StorageError::NewerSchemaReadOnly(99))
+        ));
+        assert!(matches!(
+            newer.set_secrets_batch(&[("pushplus_token", "overwrite")]),
+            Err(StorageError::NewerSchemaReadOnly(99))
+        ));
+        assert!(matches!(
+            newer.save_strategy_state("{}", "{}"),
+            Err(StorageError::NewerSchemaReadOnly(99))
+        ));
+        assert!(matches!(
+            newer.save_meme_sniper_state("{}", "{}"),
+            Err(StorageError::NewerSchemaReadOnly(99))
+        ));
+        assert_eq!(
+            newer.get_secret("pushplus_token").expect("read secret").as_deref().map(|s| s.as_str()),
+            Some("pp_keep_me")
+        );
+        drop(newer);
+
+        // Now corrupt the DB file and confirm Storage::open flags recovered_from_corrupt_db
+        let corrupt_path = dir.path().join("corrupt_flag.sqlite3");
+        std::fs::write(&corrupt_path, b"not-a-valid-sqlite-database-at-all").expect("write corrupt");
+        let (corrupt_cipher, _) = platform_cipher_for_db_with_status(&corrupt_path).expect("cipher");
+        let recovered = Storage::open(&corrupt_path, corrupt_cipher).expect("recover corrupt");
+        assert!(recovered.recovered_from_corrupt_db());
+
+        // Missing master key detection when secrets exist
+        #[cfg(not(windows))]
+        {
+            let key_path = db_path.with_extension("master.key");
+            std::fs::remove_file(&key_path).expect("remove master key");
+            let (_new_cipher, missing_status) =
+                platform_cipher_for_db_with_status(&db_path).expect("recreate key");
+            assert!(missing_status.created_new_key);
+        }
     }
 }

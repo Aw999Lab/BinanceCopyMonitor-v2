@@ -5,8 +5,13 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
@@ -19,8 +24,11 @@ import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 @InvokeArg
 class PostAlertArgs {
@@ -41,8 +49,142 @@ class PostAlertArgs {
 )
 class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingEventsLock = Any()
+    private var pendingEventsInvoke: Invoke? = null
+    private var pendingEventsTimeoutRunnable: Runnable? = null
+
+    private val notifIdLock = Any()
+    private val nextAlertNotificationId = AtomicInteger(1000)
+    private val alertNotificationIds = object : LinkedHashMap<String, Int>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean {
+            return size > 512
+        }
+    }
+
+    private val networkCallbackLock = Any()
+    private var lastNetworkSignature: String? = null
+    private var networkBaselineReady = false
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
     init {
         BcmMonitorForegroundService.ensureChannels(activity)
+        BcmMonitorForegroundService.setNativeEventListener {
+            flushPendingNativeEvents()
+        }
+        registerNetworkChangeMonitor()
+    }
+
+    private fun registerNetworkChangeMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? ConnectivityManager ?: return
+            synchronized(networkCallbackLock) {
+                if (registeredNetworkCallback != null) return
+                val active = cm.activeNetwork
+                val caps = active?.let { cm.getNetworkCapabilities(it) }
+                lastNetworkSignature = describeNetwork(active, caps)
+                networkBaselineReady = true
+
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val nextCaps = try {
+                            cm.getNetworkCapabilities(network)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        handleNetworkUpdate(network, nextCaps)
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        handleNetworkUpdate(network, networkCapabilities)
+                    }
+
+                    override fun onLost(network: Network) {
+                        val nextActive = try {
+                            cm.activeNetwork
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val nextCaps = nextActive?.let {
+                            try {
+                                cm.getNetworkCapabilities(it)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        handleNetworkUpdate(nextActive, nextCaps)
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                registeredNetworkCallback = cb
+            }
+        } catch (_: Exception) {
+            // Ignore ConnectivityManager registration failure on restricted devices.
+        }
+    }
+
+    private fun describeNetwork(network: Network?, caps: NetworkCapabilities?): String {
+        if (network == null || caps == null) return "none"
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        return "$transport:${network.hashCode()}"
+    }
+
+    private fun transportKind(caps: NetworkCapabilities?): String {
+        if (caps == null) return "none"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+    }
+
+    private fun handleNetworkUpdate(network: Network?, caps: NetworkCapabilities?) {
+        val nextSig = describeNetwork(network, caps)
+        val shouldEmit = synchronized(networkCallbackLock) {
+            if (!networkBaselineReady) {
+                lastNetworkSignature = nextSig
+                networkBaselineReady = true
+                false
+            } else if (lastNetworkSignature != nextSig) {
+                lastNetworkSignature = nextSig
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldEmit && nextSig != "none") {
+            BcmMonitorForegroundService.pushNativeEvent(
+                JSONObject().apply {
+                    put("type", "networkChanged")
+                    put("transport", transportKind(caps))
+                },
+            )
+        }
+    }
+
+    private fun allocateNotificationId(alertId: String): Int {
+        synchronized(notifIdLock) {
+            val existing = alertNotificationIds[alertId]
+            if (existing != null) return existing
+            val id = nextAlertNotificationId.getAndUpdate { cur ->
+                if (cur >= 2_000_000_000) 1000 else cur + 1
+            }
+            alertNotificationIds[alertId] = id
+            return id
+        }
     }
 
     private fun isNotificationGranted(): Boolean {
@@ -69,7 +211,75 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             put("foregroundServiceActive", BcmMonitorForegroundService.isRunning.get())
             put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations())
             put("sdkInt", Build.VERSION.SDK_INT)
+            val stopReason = BcmMonitorForegroundService.lastStopReason.get()
+            if (stopReason != null) {
+                put("lastStopReason", stopReason)
+            }
         }
+    }
+
+    private fun toJsArray(events: List<JSONObject>): JSArray {
+        val arr = JSArray()
+        for (ev in events) {
+            val obj = JSObject()
+            val keys = ev.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                obj.put(k, ev.opt(k))
+            }
+            arr.put(obj)
+        }
+        return arr
+    }
+
+    private fun flushPendingNativeEvents() {
+        val invokeToResolve: Invoke?
+        val events: List<JSONObject>
+        synchronized(pendingEventsLock) {
+            if (pendingEventsInvoke == null) return
+            events = BcmMonitorForegroundService.drainNativeEvents()
+            if (events.isEmpty()) return
+            invokeToResolve = pendingEventsInvoke
+            pendingEventsInvoke = null
+            pendingEventsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingEventsTimeoutRunnable = null
+        }
+        invokeToResolve?.resolve(JSObject().apply { put("events", toJsArray(events)) })
+    }
+
+    @Command
+    fun awaitNativeEvents(invoke: Invoke) {
+        val immediate = BcmMonitorForegroundService.drainNativeEvents()
+        if (immediate.isNotEmpty()) {
+            invoke.resolve(JSObject().apply { put("events", toJsArray(immediate)) })
+            return
+        }
+        var staleInvoke: Invoke? = null
+        synchronized(pendingEventsLock) {
+            val again = BcmMonitorForegroundService.drainNativeEvents()
+            if (again.isNotEmpty()) {
+                invoke.resolve(JSObject().apply { put("events", toJsArray(again)) })
+                return
+            }
+            staleInvoke = pendingEventsInvoke
+            pendingEventsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingEventsInvoke = invoke
+            val timeoutRunnable = Runnable {
+                val timedOutInvoke: Invoke? = synchronized(pendingEventsLock) {
+                    if (pendingEventsInvoke === invoke) {
+                        pendingEventsInvoke = null
+                        pendingEventsTimeoutRunnable = null
+                        invoke
+                    } else {
+                        null
+                    }
+                }
+                timedOutInvoke?.resolve(JSObject().apply { put("events", JSArray()) })
+            }
+            pendingEventsTimeoutRunnable = timeoutRunnable
+            mainHandler.postDelayed(timeoutRunnable, 25_000L)
+        }
+        staleInvoke?.resolve(JSObject().apply { put("events", JSArray()) })
     }
 
     @Command
@@ -106,7 +316,9 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             BcmMonitorForegroundService.ensureChannels(activity)
             val intent = Intent(activity, BcmMonitorForegroundService::class.java)
             ContextCompat.startForegroundService(activity, intent)
-            invoke.resolve(buildStatusObject())
+            BcmMonitorForegroundService.awaitNextStart(1500L) {
+                invoke.resolve(buildStatusObject())
+            }
         } catch (ex: Exception) {
             invoke.reject("启动后台监控前台服务失败: ${ex.message ?: "unknown"}")
         }
@@ -115,14 +327,9 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun stopForegroundService(invoke: Invoke) {
         try {
-            if (BcmMonitorForegroundService.isRunning.get()) {
-                val stopIntent = Intent(activity, BcmMonitorForegroundService::class.java).apply {
-                    action = BcmMonitorForegroundService.ACTION_STOP
-                }
-                activity.startService(stopIntent)
-            }
             activity.stopService(Intent(activity, BcmMonitorForegroundService::class.java))
             BcmMonitorForegroundService.isRunning.set(false)
+            BcmMonitorForegroundService.lastStopReason.set(null)
             invoke.resolve(buildStatusObject())
         } catch (ex: Exception) {
             invoke.reject("停止后台监控前台服务失败: ${ex.message ?: "unknown"}")
@@ -225,8 +432,7 @@ class BcmAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 .build()
 
-            val rawHash = args.id.hashCode() and 0x7fffffff
-            val notifId = if (rawHash < 1000) rawHash + 1000 else rawHash
+            val notifId = allocateNotificationId(args.id)
             NotificationManagerCompat.from(activity).notify(notifId, notification)
             invoke.resolve(JSObject().apply { put("posted", true) })
         } catch (ex: Exception) {
