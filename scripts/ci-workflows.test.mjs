@@ -104,8 +104,14 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     );
 
     expect(releaseYml).toContain('scripts/configure-gradle-network.sh');
-    expect(releaseYml).toMatch(/sdkmanager[\s\S]{0,200}--install[\s\S]{0,300}attempt/);
-    expect(releaseYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init/);
+    expect(releaseYml).toContain('scripts/configure-android-env.sh');
+    const androidEnvSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'configure-android-env.sh'), 'utf8');
+    expect(androidEnvSh).toMatch(/sdkmanager[\s\S]{0,200}--install[\s\S]{0,300}attempt/);
+    expect(androidEnvSh).toContain('platforms;android-36');
+    expect(androidEnvSh).toContain('build-tools;36.0.0');
+    expect(androidEnvSh).toContain('CC_aarch64_linux_android');
+    expect(releaseYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init[^\n]*-c "\$CFG_JSON"/);
+    expect(releaseYml).not.toMatch(/collect-release-issues\.mjs[^\n]*\|\|\s*true/);
   });
 
   it('skips redundant Rust builds on docs-only commits while gating Linux amd64+arm64 and Android aarch64 in ci.yml', () => {
@@ -115,15 +121,18 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     );
 
     expect(ciYml).toContain('detect-changes:');
+    expect(ciYml).not.toContain('docs_only:');
     expect(ciYml).toContain('concurrency:');
     expect(ciYml).toContain("group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}");
     expect(ciYml).toContain("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}");
     expect(ciYml).toContain('scripts/ci-path-filter.mjs');
-    expect(ciYml).toContain('verify-privacy:');
-    expect(ciYml).toContain('node scripts/check-invariants.mjs');
+    const verifyPrivacyBlock = ciYml.match(/verify-privacy:[\s\S]*?(?=\n\s{2}verify-frontend:)/)?.[0] || '';
+    expect(verifyPrivacyBlock).toContain('node scripts/check-invariants.mjs');
+    expect(verifyPrivacyBlock).toContain('node scripts/dogfood/lib/redact.test.mjs');
     const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows)/)?.[0] || '';
-    expect(verifyFeBlock).toContain('node scripts/check-invariants.mjs');
-    expect(verifyFeBlock).toContain('node scripts/dogfood/lib/redact.test.mjs');
+    expect(verifyFeBlock).not.toContain('node scripts/check-invariants.mjs');
+    expect(verifyFeBlock).not.toContain('node scripts/dogfood/lib/redact.test.mjs');
+    expect(verifyFeBlock).toContain('scripts/generate-release-notes.mjs --check-zh');
     expect(ciYml).toContain('verify-windows-scripts:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
@@ -133,11 +142,13 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(verifyLinuxBlock).toContain('ubuntu-22.04-arm');
     expect(verifyLinuxBlock).toContain('arch: arm64');
     expect(verifyLinuxBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
+    expect(verifyLinuxBlock).not.toContain('npm ci');
 
     const verifyMacosBlock = ciYml.match(/verify-macos:[\s\S]*?(?=\n\s{2}verify-android:)/)?.[0] || '';
     expect(verifyMacosBlock).not.toContain('ci-linux');
     expect(verifyMacosBlock).not.toContain('matrix.arch');
     expect(verifyMacosBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
+    expect(verifyMacosBlock).not.toContain('npm ci');
 
     const releaseYml = fs
       .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
@@ -149,15 +160,22 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
 
     expect(ciYml).toContain('verify-android:');
     expect(ciYml).toContain('aarch64-linux-android');
-    expect(ciYml).toContain(
+    const verifyAndroidBlock = ciYml.match(/verify-android:[\s\S]*$/)?.[0] || '';
+    expect(verifyAndroidBlock).toContain('scripts/configure-android-env.sh');
+    expect(verifyAndroidBlock).toContain('scripts/install-tauri-cli.mjs');
+    expect(verifyAndroidBlock).not.toContain('cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android');
+    expect(verifyAndroidBlock).toContain(
       'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings',
     );
     expect(ciYml).toContain('scripts/configure-gradle-network.sh');
     expect(ciYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init/);
     expect(ciYml).toMatch(/verify-android:[\s\S]*?\n\s+needs:\s*detect-changes\b/);
     expect(ciYml).toMatch(/verify-android:[\s\S]*?\n\s+timeout-minutes:\s*\d+/);
-    expect(ciYml).toContain(
-      'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings',
+    const verifyWinBlock = ciYml.match(/verify-windows:[\s\S]*?(?=\n\s{2}verify-linux:)/)?.[0] || '';
+    expect(verifyWinBlock).toContain('x86_64-pc-windows-msvc');
+    expect(verifyWinBlock).toContain('aarch64-pc-windows-msvc');
+    expect(verifyWinBlock).toContain(
+      'cargo clippy --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET --workspace --all-targets -- -D warnings',
     );
     expect(ciYml.match(/src-tauri\/crates\/\*\/bindings/g) || []).toHaveLength(3);
   });
@@ -658,11 +676,14 @@ fi
       expect(jobSection, `${buildJob} must disable duplicate beforeBuildCommand`).toContain('beforeBuildCommand');
     }
 
-    // Dispatch safety gate: origin/main ancestry + green ci.yml check
+    // Release safety gate: origin/main ancestry + green ci.yml check + early --strict-zh preflight for BOTH push tags and workflow_dispatch (#588, #591)
     const feSection = releaseYml.match(/^  build-frontend:[\s\S]*?(?=^  build-windows:)/m)?.[0] || '';
     expect(feSection).toContain('actions: read');
     expect(feSection).toContain('merge-base --is-ancestor');
     expect(feSection).toContain('gh run list');
+    expect(feSection).toContain('scripts/generate-release-notes.mjs');
+    expect(feSection).toContain('--strict-zh');
+    expect(feSection).not.toMatch(/GITHUB_EVENT_NAME[^\n]*workflow_dispatch[\s\S]{0,200}merge-base --is-ancestor/);
 
     // Bundle cleanup & exact version matching
     expect(releaseYml).toContain('CFBundleShortVersionString');
@@ -760,18 +781,19 @@ fi
   });
 });
 
-describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #470)', () => {
-  it('runs check-invariants once in verify-frontend, aligns verify-linux packages, and unifies Rust/Gradle cache keys', () => {
+describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #470, #588)', () => {
+  it('runs check-invariants once in verify-privacy, aligns verify-linux packages, and unifies Rust/Gradle cache keys', () => {
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
     const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+    const checkPs1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'check.ps1'), 'utf8');
 
-    const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows-scripts:)/)?.[0] || '';
-    expect(verifyFeBlock.match(/node scripts\/check-invariants\.mjs/g) || []).toHaveLength(1);
+    expect(ciYml.match(/node scripts\/check-invariants\.mjs/g) || []).toHaveLength(1);
+    expect(checkPs1).not.toContain('|^Cargo\\.toml$');
 
     const verifyWinBlock = ciYml.match(/verify-windows:[\s\S]*?(?=\n\s{2}verify-linux:)/)?.[0] || '';
     expect(verifyWinBlock).toContain('timeout-minutes:');
     expect(verifyWinBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
-    expect(verifyWinBlock).toContain('key: win-amd64');
+    expect(verifyWinBlock).toContain('key: win-${{ matrix.arch }}');
     expect(verifyWinBlock).not.toContain('./scripts/check.ps1');
 
     const verifyLinuxBlock = ciYml.match(/verify-linux:[\s\S]*?(?=\n\s{2}verify-macos:)/)?.[0] || '';
@@ -895,5 +917,18 @@ describe('Tauri CSP & NSIS installer-hooks security hardening (#543)', () => {
     expect(cleanMacroBlock).toContain('RMDir "$LegacyValidatedDir"');
     expect(cleanMacroBlock).not.toContain('Delete "${_dir}');
     expect(cleanMacroBlock).not.toContain('RMDir "${_dir}');
+  });
+
+  it('validates configure-android-env.sh and install-tauri-cli.mjs lockfile pin resolution (#588)', async () => {
+    const { resolveLockedPackageVersion } = await import('./install-tauri-cli.mjs');
+    const cliVer = resolveLockedPackageVersion(REPO_ROOT, '@tauri-apps/cli');
+    expect(cliVer).toMatch(/^\d+\.\d+\.\d+/);
+
+    if (process.platform !== 'win32') {
+      const { execFileSync } = await import('node:child_process');
+      execFileSync('bash', ['-n', path.join(REPO_ROOT, 'scripts', 'configure-android-env.sh')], {
+        stdio: 'pipe',
+      });
+    }
   });
 });

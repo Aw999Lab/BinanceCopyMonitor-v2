@@ -450,13 +450,131 @@ function Write-SandboxInstance {
     Write-Utf8Atomic -Path $instPath -Content ($payload | ConvertTo-Json)
 }
 
+function ConvertTo-UtcDateTime {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
+            return [DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+        }
+        return $Value.ToUniversalTime()
+    }
+    $s = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+    $dto = [DateTimeOffset]::MinValue
+    if ($s -match '(Z|[+-]\d{2}:?\d{2}|[+-]\d{4})$') {
+        if ([DateTimeOffset]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dto)) {
+            return $dto.UtcDateTime
+        }
+    } else {
+        if ([DateTimeOffset]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$dto)) {
+            return $dto.UtcDateTime
+        }
+    }
+    return $null
+}
+
 function Get-RecentCrashEvents {
     param(
         [string]$TargetExeName = "binance-copy-monitor.exe",
-        [datetime]$Since = (Get-Date).AddMinutes(-15)
+        [datetime]$Since = (Get-Date).AddMinutes(-15),
+        [string]$DiagnosticReportsDir = ""
     )
-    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
-        return @()
+    $overrideDir = if (-not [string]::IsNullOrWhiteSpace($DiagnosticReportsDir)) {
+        $DiagnosticReportsDir
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:BCM_DIAGNOSTIC_REPORTS_DIR)) {
+        $env:BCM_DIAGNOSTIC_REPORTS_DIR
+    } else {
+        ""
+    }
+    $isNonWin = ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows)
+    if (-not [string]::IsNullOrWhiteSpace($overrideDir) -or $isNonWin) {
+        $isMac = ($PSVersionTable.PSVersion.Major -ge 6) -and [bool]$IsMacOS
+        if ([string]::IsNullOrWhiteSpace($overrideDir) -and -not $isMac) {
+            return @()
+        }
+        $diagDir = if (-not [string]::IsNullOrWhiteSpace($overrideDir)) {
+            $overrideDir
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+            [System.IO.Path]::Combine($env:HOME, "Library", "Logs", "DiagnosticReports")
+        } else {
+            ""
+        }
+        if ([string]::IsNullOrWhiteSpace($diagDir) -or -not (Test-Path -LiteralPath $diagDir)) {
+            return @()
+        }
+        $sinceUtc = $Since.ToUniversalTime()
+        $targetStem = if ($TargetExeName) { [System.IO.Path]::GetFileNameWithoutExtension($TargetExeName) } else { "" }
+        $events = @()
+        try {
+            $ipsFiles = @(Get-ChildItem -LiteralPath $diagDir -Filter "*.ips" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTimeUtc -ge $sinceUtc } |
+                Sort-Object LastWriteTimeUtc -Descending)
+            foreach ($f in $ipsFiles) {
+                if ($events.Count -ge 5) { break }
+                try {
+                    $rawText = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+                    if ([string]::IsNullOrWhiteSpace($rawText)) { continue }
+                    $lines = $rawText -split "`r?`n", 2
+                    $hdr = $lines[0] | ConvertFrom-Json -ErrorAction Stop
+                    $body = $null
+                    if ($lines.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($lines[1])) {
+                        try { $body = $lines[1] | ConvertFrom-Json -ErrorAction SilentlyContinue } catch { $body = $null }
+                    }
+                    $tsUtc = $f.LastWriteTimeUtc
+                    $rawTs = if ($hdr -and $hdr.timestamp) { $hdr.timestamp } elseif ($body -and $body.captureTime) { $body.captureTime } else { $null }
+                    $parsedTs = ConvertTo-UtcDateTime -Value $rawTs
+                    if ($null -ne $parsedTs) {
+                        $tsUtc = $parsedTs
+                    }
+                    if ($tsUtc -lt $sinceUtc) { continue }
+
+                    $candidates = @(
+                        $(if ($hdr -and $hdr.app_name) { [string]$hdr.app_name } else { "" }),
+                        $(if ($hdr -and $hdr.name) { [string]$hdr.name } else { "" }),
+                        $(if ($body -and $body.procName) { [string]$body.procName } else { "" }),
+                        $f.BaseName
+                    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                    $matched = $false
+                    foreach ($cand in $candidates) {
+                        if (
+                            $cand -match '(?i)^(?:binance-copy-monitor|BCM Terminal|com\.apple\.WebKit\.WebContent|WebKit\.WebContent|pwsh)(?:[-_.]|$)' -or
+                            ($targetStem -and $cand -match ("(?i)^" + [regex]::Escape($targetStem) + "(?:[-_.]|$)"))
+                        ) {
+                            $matched = $true
+                            break
+                        }
+                    }
+                    if (-not $matched) { continue }
+
+                    $procLabel = if ($body -and $body.procName) { [string]$body.procName } elseif ($hdr -and $hdr.app_name) { [string]$hdr.app_name } elseif ($hdr -and $hdr.name) { [string]$hdr.name } else { $f.BaseName }
+                    $bugType = if ($hdr -and $hdr.bug_type) { [string]$hdr.bug_type } else { "unknown" }
+                    $detailParts = [System.Collections.Generic.List[string]]::new()
+                    if ($body -and $body.exception) {
+                        $excType = if ($body.exception.type) { [string]$body.exception.type } else { "" }
+                        $excSig = if ($body.exception.signal) { [string]$body.exception.signal } else { "" }
+                        if ($excType -or $excSig) {
+                            $detailParts.Add(("{0} {1}" -f $excType, $excSig).Trim())
+                        }
+                    }
+                    if ($body -and $body.termination) {
+                        $termNs = if ($body.termination.namespace) { [string]$body.termination.namespace } else { "" }
+                        $termInd = if ($body.termination.indicator) { [string]$body.termination.indicator } else { "" }
+                        if ($termNs -or $termInd) {
+                            $detailParts.Add(("termination={0}" -f (@($termNs, $termInd) | Where-Object { $_ }) -join "/"))
+                        }
+                    }
+                    $detailSummary = if ($detailParts.Count -gt 0) { $detailParts -join ", " } else { "crash report" }
+                    $events += ("[{0}] DiagnosticReport ({1}, bug_type={2}): {3} ({4})" -f $tsUtc.ToString("o"), $procLabel, $bugType, $detailSummary, $f.Name)
+                } catch {
+                    Write-Warning ("Get-RecentCrashEvents failed to parse {0}: {1}" -f $f.Name, $_)
+                }
+            }
+        } catch {
+            Write-Warning ("Get-RecentCrashEvents macOS scan failed: {0}" -f $_)
+        }
+        return $events
     }
     $events = @()
     try {
@@ -525,10 +643,11 @@ function Get-SandboxExitDiagnostics {
     $hasPanic = [bool]($stderrFull -match $panicPattern)
     $since = (Get-Date).AddMinutes(-15)
     if ($inst -and $inst.started_at) {
-        try {
-            $since = [DateTimeOffset]::Parse([string]$inst.started_at).LocalDateTime.AddSeconds(-5)
-        } catch {
-            Write-Warning ("Failed to parse sandbox started_at: {0}" -f $_)
+        $parsedStart = ConvertTo-UtcDateTime -Value $inst.started_at
+        if ($null -ne $parsedStart) {
+            $since = $parsedStart.ToLocalTime().AddSeconds(-5)
+        } else {
+            Write-Warning ("Failed to parse sandbox started_at: {0}" -f $inst.started_at)
         }
     }
     $exeName = if ($exePath) { [System.IO.Path]::GetFileName($exePath) } else { "binance-copy-monitor.exe" }
@@ -551,7 +670,8 @@ function Get-SandboxExitDiagnostics {
         $parts.Add(("Stdout: {0}" -f $clippedOut))
     }
     if ($winEvents.Count -gt 0) {
-        $parts.Add(("WindowsEventLogs: {0}" -f ($winEvents -join " ; ")))
+        $evLabel = if (Test-IsWindowsHost) { "WindowsEventLogs" } else { "CrashReports" }
+        $parts.Add(("{0}: {1}" -f $evLabel, ($winEvents -join " ; ")))
     }
 
     return [pscustomobject]@{
@@ -723,11 +843,17 @@ function Test-AiUserLockFileRecent {
         [Parameter(Mandatory = $true)][int]$MaxAgeMinutes
     )
     try {
+        if (-not (Test-Path -LiteralPath $LockPath)) {
+            return $false
+        }
         $item = Get-Item -LiteralPath $LockPath -Force -ErrorAction Stop
         $fileAgeMin = ((Get-Date).ToUniversalTime() - $item.LastWriteTimeUtc).TotalMinutes
         return ($fileAgeMin -ge -5 -and $fileAgeMin -le $MaxAgeMinutes)
+    } catch [System.Management.Automation.ItemNotFoundException], [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        return $false
     } catch {
-        return $true
+        Write-Warning ("AI-USER-LOCK-STAT-WARN: failed to inspect lock file mtime ({0}); treating as non-recent" -f $_)
+        return $false
     }
 }
 

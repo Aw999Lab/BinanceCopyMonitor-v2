@@ -257,6 +257,6 @@ try {
   }
 } finally {
   if (browser) {
-    await browser.close().catch(() => {});
+    await browser.close().catch(() => { /* best-effort CDP browser disconnect */ });
   }
 }

@@ -97,7 +97,7 @@ try {
         if ($changedFiles.Count -gt 0) {
             $touchesRust = $false
             foreach ($cf in $changedFiles) {
-                if ($cf -match '^src-tauri/|^Cargo\.toml$|^Cargo\.lock$') {
+                if ($cf -match '^src-tauri/') {
                     $touchesRust = $true
                     break
                 }
@@ -111,7 +111,7 @@ try {
                 foreach ($cf in $changedFiles) {
                     if ($cf -match '^src-tauri/crates/([^/]+)/') {
                         [void]$crateSet.Add($matches[1])
-                    } elseif ($cf -match '^src-tauri/|^Cargo\.toml$|^Cargo\.lock$') {
+                    } elseif ($cf -match '^src-tauri/') {
                         $onlyCrateFiles = $false
                         break
                     }

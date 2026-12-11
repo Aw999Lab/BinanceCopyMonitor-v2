@@ -312,12 +312,13 @@ if ($failedReason) {
     $stdoutText = if (Test-Path $stdoutFile) { (Get-Content $stdoutFile -Raw -ErrorAction SilentlyContinue) } else { "" }
     $winEvents = Get-RecentCrashEvents -TargetExeName $ExeName -Since $launchStart.AddMinutes(-2)
 
+    $crashLabel = if ($isWinHost) { "Windows Event Logs" } else { "Crash Reports" }
     Write-Error (@(
         "LAUNCH SMOKE FAILED: $failedReason",
         "Exe: $ExePath",
         "Stderr: $(if ($stderrText) { $stderrText.Trim() } else { '<empty>' })",
         "Stdout: $(if ($stdoutText) { $stdoutText.Trim() } else { '<empty>' })",
-        "Windows Event Logs: $(if ($winEvents.Count -gt 0) { $winEvents -join ' | ' } else { '<none>' })"
+        "${crashLabel}: $(if ($winEvents.Count -gt 0) { $winEvents -join ' | ' } else { '<none>' })"
     ) -join "`n")
     exit 1
 }

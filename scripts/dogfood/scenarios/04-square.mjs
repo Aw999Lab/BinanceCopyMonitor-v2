@@ -83,8 +83,12 @@ export async function run(page, ctx) {
     await backBtn.click({ timeout: 8000 });
     await page.locator('.sq-post-card').first().waitFor({ state: 'visible', timeout: 8000 });
   } finally {
-    await dismissLightboxIfOpen(page).catch(() => {});
-    await exitDetailIfOpen(page).catch(() => {});
+    await dismissLightboxIfOpen(page).catch((err) => {
+      console.warn(`[04-square] finally dismissLightboxIfOpen failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await exitDetailIfOpen(page).catch((err) => {
+      console.warn(`[04-square] finally exitDetailIfOpen failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
   return { feedPostCount: cardCount };

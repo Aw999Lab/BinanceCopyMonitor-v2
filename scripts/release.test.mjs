@@ -271,9 +271,49 @@ describe.skipIf(!PWSH_BIN)('scripts/release.ps1 branch, detached HEAD, worktree,
   }, 60000);
 });
 
-describe('scripts/release.ps1 smoke gate strictness (#470)', () => {
+describe('scripts/release.ps1 smoke gate strictness (#470, #559)', () => {
   it('never weakens sandbox launch-smoke with -CdpBestEffort', () => {
     const releasePs1 = fs.readFileSync(RELEASE_PS1, 'utf8');
     expect(releasePs1).not.toContain('-CdpBestEffort');
   });
+
+  it.skipIf(!PWSH_BIN)('probes $env:CARGO_TARGET_DIR before default src-tauri/target during pre-flight smoke check (#559)', () => {
+    const tmpBase = makeTmpBase('bcm-release-target-dir-');
+    try {
+      const { mainRepo, stubBin } = setupTempOriginAndMain(tmpBase, '0.9.1');
+      fs.writeFileSync(
+        path.join(mainRepo, 'scripts', 'smoke-launch.ps1'),
+        'param([string]$Exe,[int]$Seconds=15,[switch]$CheckSecondInstance)\nWrite-Output "STUB_SMOKE_EXE=$Exe"\nexit 1\n',
+        'utf8',
+      );
+      runGit(mainRepo, ['add', 'scripts/smoke-launch.ps1']);
+      runGit(mainRepo, ['commit', '-m', 'add smoke stub']);
+      runGit(mainRepo, ['push', 'origin', 'main']);
+
+      const customTarget = path.join(tmpBase, 'shared-cargo-target');
+      const binPath =
+        process.platform === 'win32'
+          ? path.join(customTarget, 'release', 'binance-copy-monitor.exe')
+          : path.join(customTarget, 'release', 'binance-copy-monitor');
+      fs.mkdirSync(path.dirname(binPath), { recursive: true });
+      fs.writeFileSync(binPath, 'fresh-binary', 'utf8');
+      const futureTime = new Date(Date.now() + 60000);
+      fs.utimesSync(binPath, futureTime, futureTime);
+
+      const env = { ...process.env, CARGO_TARGET_DIR: customTarget };
+      const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      env[pathKey] = `${stubBin}${path.delimiter}${env[pathKey] || ''}`;
+
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'release.ps1'), '-Tag', 'v0.9.1'],
+        { cwd: mainRepo, env, encoding: 'utf8', timeout: 30000 },
+      );
+      const out = normalizePsOutput(res);
+      expect(res.status).not.toBe(0);
+      expect(out).toContain(`STUB_SMOKE_EXE=${binPath}`);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 45000);
 });

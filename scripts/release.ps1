@@ -164,18 +164,36 @@ try {
     Write-Host "==> Pre-flight check: ensure desktop release binary passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
     $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
     $headTime = [datetime]::Parse(((git log -1 --format=%cI HEAD) | Out-String).Trim())
-    $localCandidates = if ($isWinHost) {
-        @(
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe")),
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "binance-copy-monitor.exe"))
-        )
-    } else {
-        @(
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "aarch64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "x86_64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
-            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "binance-copy-monitor"))
-        )
+    $targetRoots = [System.Collections.Generic.List[string]]::new()
+    $seenTargetRoots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rawTargetRoot in @($env:CARGO_TARGET_DIR, ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target")))) {
+        if ([string]::IsNullOrWhiteSpace($rawTargetRoot)) { continue }
+        try {
+            $trimmedRoot = $rawTargetRoot.Trim()
+            $rootedTarget = if ([System.IO.Path]::IsPathRooted($trimmedRoot)) {
+                $trimmedRoot
+            } else {
+                [System.IO.Path]::Combine($RepoRoot, $trimmedRoot)
+            }
+            $normRoot = [System.IO.Path]::GetFullPath($rootedTarget).TrimEnd('\', '/')
+        } catch {
+            $normRoot = $rawTargetRoot.Trim()
+        }
+        if ($normRoot -and $seenTargetRoots.Add($normRoot)) {
+            $targetRoots.Add($normRoot)
+        }
+    }
+    $localCandidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($tRoot in $targetRoots) {
+        if ($isWinHost) {
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe"))
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "release", "binance-copy-monitor.exe"))
+        } else {
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "aarch64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor"))
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "x86_64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor"))
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor"))
+            $localCandidates.Add([System.IO.Path]::Combine($tRoot, "release", "binance-copy-monitor"))
+        }
     }
     foreach ($candidate in $localCandidates) {
         if (Test-Path -LiteralPath $candidate) {

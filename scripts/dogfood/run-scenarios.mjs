@@ -266,7 +266,7 @@ export async function executeScenarios({
         break;
       }
       // Dismiss any leftover modal/drawer so one scenario failure doesn't block subsequent scenarios
-      await page.keyboard.press('Escape').catch(() => {});
+      await page.keyboard.press('Escape').catch(() => { /* best-effort cleanup after scenario */ });
     }
     checkedConsoleCursor = currentConsoleErrors.length;
     checkedPageCursor = currentPageErrors.length;
@@ -404,7 +404,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     });
   } finally {
     if (browser) {
-      await browser.close().catch(() => {});
+      await browser.close().catch(() => { /* best-effort CDP browser disconnect */ });
     }
   }
 

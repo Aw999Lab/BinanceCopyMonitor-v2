@@ -113,18 +113,50 @@ describe('ci-path-filter', () => {
     }
   });
 
-  it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, manifests, or core infra ps1 scripts change', () => {
+  it('triggers frontend + windows scripts without Rust/Android builds when core ps1 scripts change (#588)', () => {
     for (const file of [
-      'src-tauri/crates/bcm-app/src/lib.rs',
-      '.github/workflows/ci.yml',
-      '.github/workflows/release.yml',
       'scripts/check.ps1',
       'scripts/release.ps1',
       'scripts/smoke-launch.ps1',
       'scripts/lib/check-env.ps1',
       'scripts/check.test.mjs',
+    ]) {
+      const res = classifyChangedFiles([file]);
+      expect(res, file).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: false,
+        runWindowsScripts: true,
+        reason: 'frontend-only',
+      });
+    }
+  });
+
+  it('triggers only frontend + Android checks without desktop Rust builds when Android shell scripts or install-tauri-cli.mjs change (#588)', () => {
+    for (const file of [
       'scripts/sign-android-apk.sh',
       'scripts/configure-gradle-network.sh',
+      'scripts/configure-android-env.sh',
+      'scripts/install-tauri-cli.mjs',
+    ]) {
+      const res = classifyChangedFiles([file]);
+      expect(res, file).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: true,
+        runWindowsScripts: false,
+        reason: 'android-infra',
+      });
+    }
+  });
+
+  it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, or manifests change', () => {
+    for (const file of [
+      'src-tauri/crates/bcm-app/src/lib.rs',
+      '.github/workflows/ci.yml',
+      '.github/workflows/release.yml',
       'package.json',
       'src-tauri/Cargo.toml',
     ]) {

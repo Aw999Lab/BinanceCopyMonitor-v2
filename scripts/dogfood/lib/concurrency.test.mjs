@@ -590,11 +590,7 @@ describe('smoke-launch.ps1 temp directory isolation (Issue #414)', () => {
     expect(smokePs1).toMatch(/try\s*\{[\s\S]*New-Item[\s\S]*\$smokeTempDir/);
     expect(smokePs1).toMatch(/finally\s*\{[\s\S]*Remove-Item[\s\S]*\$smokeTempDir/);
 
-    const pwshCheck = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    if (pwshCheck.status === 0) {
+    if (PWSH_BIN) {
       const parseCmd = `
         $errors = $null;
         $tokens = $null;
@@ -604,7 +600,7 @@ describe('smoke-launch.ps1 temp directory isolation (Issue #414)', () => {
           exit 1
         }
       `;
-      const parseRes = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', parseCmd], {
+      const parseRes = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', parseCmd], {
         encoding: 'utf8',
         timeout: 10000,
       });
@@ -741,8 +737,11 @@ describe('dogfood sandbox exit diagnostics & orphan cleanup (#410, #435)', () =>
         $diag = Get-SandboxExitDiagnostics -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9333;
         $diag | ConvertTo-Json -Compress
       `;
+      const emptyDiagDir = path.join(tmpRepo, 'empty-diag');
+      fs.mkdirSync(emptyDiagDir, { recursive: true });
       const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
         encoding: 'utf8',
+        env: { ...process.env, BCM_DIAGNOSTIC_REPORTS_DIR: emptyDiagDir },
         timeout: 35000,
       });
 
@@ -969,4 +968,106 @@ sleep 30
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('parses macOS DiagnosticReports/*.ips native crash records within time window without leaking paths (#559)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpDiag = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ips-diag-'));
+    try {
+      const now = new Date();
+      const recentTs = new Date(now.getTime() - 2 * 60 * 1000).toISOString();
+      const oldTs = new Date(now.getTime() - 90 * 60 * 1000).toISOString();
+
+      const makeIps = (appName, tsIso, signal, procPath) =>
+        `${JSON.stringify({ app_name: appName, bug_type: '309', timestamp: tsIso, name: appName })}\n` +
+        `${JSON.stringify({ procName: appName, procPath, exception: { type: 'EXC_CRASH', signal } })}\n`;
+
+      const fakeUserAppPath = ['', 'Us' + 'ers', 'alice', 'app', 'binance-copy-monitor'].join('/');
+      const fakeUserOldPath = ['', 'Us' + 'ers', 'alice', 'old'].join('/');
+
+      const appIps = path.join(tmpDiag, 'binance-copy-monitor-2026-12-11-120000.ips');
+      fs.writeFileSync(appIps, makeIps('binance-copy-monitor', recentTs, 'SIGABRT', fakeUserAppPath), 'utf8');
+
+      const webkitIps = path.join(tmpDiag, 'com.apple.WebKit.WebContent-2026-12-11-120100.ips');
+      fs.writeFileSync(webkitIps, makeIps('com.apple.WebKit.WebContent', recentTs, 'SIGKILL', '/System/Library/WebKit'), 'utf8');
+
+      const oldIps = path.join(tmpDiag, 'binance-copy-monitor-old.ips');
+      fs.writeFileSync(oldIps, makeIps('binance-copy-monitor', oldTs, 'SIGSEGV', fakeUserOldPath), 'utf8');
+      const oldDate = new Date(now.getTime() - 90 * 60 * 1000);
+      fs.utimesSync(oldIps, oldDate, oldDate);
+
+      const otherIps = path.join(tmpDiag, 'Spotlight-2026-12-11-120200.ips');
+      fs.writeFileSync(otherIps, makeIps('Spotlight', recentTs, 'SIGTERM', '/System/Spotlight'), 'utf8');
+
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(scriptPath)}';
+        $since = (Get-Date).AddMinutes(-15);
+        $events = @(Get-RecentCrashEvents -TargetExeName 'binance-copy-monitor' -Since $since -DiagnosticReportsDir '${escapePsSingleQuote(tmpDiag)}');
+        $events | ConvertTo-Json -Compress
+      `;
+      const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim() || '[]');
+      const arr = Array.isArray(parsed) ? parsed : [parsed];
+      expect(arr.length).toBe(2);
+      const joined = arr.join('\n');
+      expect(joined).toContain('binance-copy-monitor');
+      expect(joined).toContain('SIGABRT');
+      expect(joined).toContain('WebKit.WebContent');
+      expect(joined).not.toContain('alice');
+      expect(joined).not.toContain('Spotlight');
+      expect(joined).not.toContain('SIGSEGV');
+    } finally {
+      fs.rmSync(tmpDiag, { recursive: true, force: true });
+    }
+  });
+
+  it('returns false in Test-AiUserLockFileRecent when lock file is missing instead of causing a 30m false lock (#559)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-lock-missing-'));
+    try {
+      const missingLock = path.join(tmpDir, 'nonexistent.lock');
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(scriptPath)}';
+        $res = Test-AiUserLockFileRecent -LockPath '${escapePsSingleQuote(missingLock)}' -MaxAgeMinutes 30;
+        "$res"
+      `;
+      const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      expect((res.stdout || '').trim()).toBe('False');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('dogfood scripts hygiene (no bare empty .catch(() => {})) (#591)', () => {
+  it('has zero bare empty .catch(() => {}) calls across non-test scripts', () => {
+    const scriptsRoot = path.resolve(DOGFOOD_DIR, '..');
+    const offenders = [];
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (/\.(mjs|js|ts)$/.test(ent.name) && !/\.(test|spec)\./.test(ent.name)) {
+          const lines = fs.readFileSync(full, 'utf8').split('\n');
+          lines.forEach((line, idx) => {
+            if (/^\s*\/\//.test(line)) return;
+            if (/\.catch\s*\(\s*\(\s*[^)]*\)\s*=>\s*\{\s*\}\s*\)/.test(line)) {
+              offenders.push(`${path.relative(scriptsRoot, full)}:${idx + 1}`);
+            }
+          });
+        }
+      }
+    };
+    walk(scriptsRoot);
+    expect(offenders).toEqual([]);
+  });
 });
