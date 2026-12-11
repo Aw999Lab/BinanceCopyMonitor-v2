@@ -136,7 +136,10 @@ pub fn parse_depth_levels(arr: Option<&Vec<Value>>, limit: usize) -> Vec<OrderBo
         let Some(qty) = parse_f64_val(pair.get(1)).filter(|&q| q > 0.0) else {
             continue;
         };
-        running += qty;
+        let next_running = running + qty;
+        if next_running.is_finite() {
+            running = next_running;
+        }
         out.push(OrderBookLevel {
             price,
             qty,
@@ -1029,5 +1032,16 @@ mod tests {
             "trailing bar closing after calibrated server_now must NOT be marked closed when local clock is fast (offset={})",
             client.server_time_offset_ms()
         );
+    }
+
+    #[test]
+    fn test_issue_532_parse_depth_levels_total_stays_finite() {
+        let rows = vec![
+            serde_json::json!(["100.0", "1e308"]),
+            serde_json::json!(["101.0", "1e308"]),
+        ];
+        let levels = parse_depth_levels(Some(&rows), 10);
+        assert_eq!(levels.len(), 2);
+        assert!(levels.iter().all(|l| l.total.is_finite()));
     }
 }

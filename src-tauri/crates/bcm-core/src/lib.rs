@@ -5,6 +5,22 @@ pub use copy::*;
 pub use futures::*;
 pub use personal::*;
 
+/// Returns `val` when finite (`!NaN && !Infinity`), otherwise `fallback`.
+#[inline]
+pub fn finite_or(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val
+    } else {
+        fallback
+    }
+}
+
+/// Returns `val` when finite (`!NaN && !Infinity`), otherwise `0.0`.
+#[inline]
+pub fn finite_or_zero(val: f64) -> f64 {
+    finite_or(val, 0.0)
+}
+
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;

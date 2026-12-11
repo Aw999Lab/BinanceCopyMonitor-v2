@@ -119,15 +119,25 @@ impl AggLeg {
         if !qty.is_finite() || qty <= 0.0 {
             return;
         }
-        self.qty += qty;
+        let next_qty = self.qty + qty;
+        if next_qty.is_finite() {
+            self.qty = next_qty;
+        }
         if notional.is_finite() && notional > 0.0 {
-            self.notional_usdt += notional;
+            let next_notional = self.notional_usdt + notional;
+            if next_notional.is_finite() {
+                self.notional_usdt = next_notional;
+            }
         }
         if entry_price.is_finite() && entry_price > 0.0 {
             let weighted = qty * entry_price;
             if weighted.is_finite() {
-                self.entry_weighted_sum += weighted;
-                self.entry_qty += qty;
+                let next_sum = self.entry_weighted_sum + weighted;
+                let next_eqty = self.entry_qty + qty;
+                if next_sum.is_finite() && next_eqty.is_finite() {
+                    self.entry_weighted_sum = next_sum;
+                    self.entry_qty = next_eqty;
+                }
             }
         }
     }
@@ -850,5 +860,14 @@ mod tests {
         let obj = v.as_object().expect("json object");
         assert!(!obj.contains_key("personal_isolated"));
         assert!(!obj.contains_key("personal_liquidation_price"));
+    }
+
+    #[test]
+    fn test_issue_532_agg_leg_overflow_stays_finite() {
+        let mut leg = AggLeg::default();
+        leg.add(1e308, 1.0, 1e308);
+        leg.add(1e308, 1.0, 1e308);
+        assert!(leg.qty.is_finite());
+        assert!(leg.notional_usdt.is_finite());
     }
 }
