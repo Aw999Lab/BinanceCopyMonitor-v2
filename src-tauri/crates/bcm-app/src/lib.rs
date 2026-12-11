@@ -167,13 +167,14 @@ pub fn should_hide_window_on_close(
 }
 
 pub fn format_webview_startup_error_zh(err: &str) -> String {
+    let safe_err = bcm_core::sanitize_error_for_ui(err);
     let lower = err.to_ascii_lowercase();
     if err.contains("沙盒")
         || err.contains("已在运行中")
         || err.contains("互斥锁")
         || lower.contains("bcm-profile.lock")
     {
-        format!("沙盒实例启动失败：{err}")
+        format!("沙盒实例启动失败：{safe_err}")
     } else if lower.contains("setup hook")
         || lower.contains("sqlite")
         || err.contains("数据目录")
@@ -181,7 +182,7 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
         || err.contains("数据库")
     {
         format!(
-            "客户端初始化失败：本地数据或运行状态准备异常，请检查数据目录权限或关闭残留进程后重试。\n\n技术详情：{err}"
+            "客户端初始化失败：本地数据或运行状态准备异常，请检查数据目录权限或关闭残留进程后重试。\n\n技术详情：{safe_err}"
         )
     } else if lower.contains("0x800700aa")
         || lower.contains("ebwebview")
@@ -189,7 +190,7 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
         || lower.contains("in use")
     {
         format!(
-            "客户端界面启动失败：WebView2 数据目录（%LOCALAPPDATA%\\com.bcm.terminal\\EBWebView）正被其他进程占用或锁定。\n\n请先关闭残留的 binance-copy-monitor / msedgewebview2 进程后重试。\n\n技术详情：{err}"
+            "客户端界面启动失败：WebView2 数据目录（%LOCALAPPDATA%\\com.bcm.terminal\\EBWebView）正被其他进程占用或锁定。\n\n请先关闭残留的 binance-copy-monitor / msedgewebview2 进程后重试。\n\n技术详情：{safe_err}"
         )
     } else if lower.contains("webview2")
         || lower.contains("edge")
@@ -197,11 +198,11 @@ pub fn format_webview_startup_error_zh(err: &str) -> String {
         || lower.contains("0x80070002")
     {
         format!(
-            "客户端界面启动失败：未检测到可用的 Microsoft Edge WebView2 运行时。\n\n请安装或修复 Microsoft Edge WebView2 Runtime 后重新打开客户端。\n\n技术详情：{err}"
+            "客户端界面启动失败：未检测到可用的 Microsoft Edge WebView2 运行时。\n\n请安装或修复 Microsoft Edge WebView2 Runtime 后重新打开客户端。\n\n技术详情：{safe_err}"
         )
     } else {
         format!(
-            "客户端界面初始化失败，无法创建应用窗口。\n\n请检查显卡驱动或 WebView2 运行环境后重试。\n\n技术详情：{err}"
+            "客户端界面初始化失败，无法创建应用窗口。\n\n请检查显卡驱动或 WebView2 运行环境后重试。\n\n技术详情：{safe_err}"
         )
     }
 }
@@ -918,7 +919,7 @@ pub fn run() {
                 preacquired,
             )
             .map_err(|err| {
-                eprintln!("[bcm-app] {err}");
+                eprintln!("[bcm-app] {}", bcm_core::sanitize_error_for_ui(&err));
                 std::io::Error::other(err)
             })?;
             let state = Arc::new(state);
@@ -1974,5 +1975,37 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
             .await
             .expect("supervised worker must stop cleanly on shutdown");
+    }
+
+    #[test]
+    fn test_issue_541_webview_startup_error_sanitizes_paths_and_credentials() {
+        let win_dir = "Users";
+        let unix_dir = "home";
+        let eb_raw = format!(
+            r#"HRESULT(0x800700AA) EBWebView in use at C:\{win_dir}\alice\AppData\Local\com.bcm.terminal\EBWebView via http://bob:pw123@127.0.0.1:7890"#
+        );
+        let eb_msg = super::format_webview_startup_error_zh(&eb_raw);
+        assert!(eb_msg.contains("WebView2 数据目录"));
+        assert!(
+            !eb_msg.contains("alice") && !eb_msg.contains("bob") && !eb_msg.contains("pw123") && !eb_msg.contains(win_dir),
+            "webview startup error must sanitize local paths and credentials: {eb_msg}"
+        );
+        assert!(eb_msg.contains("http://***@127.0.0.1:7890"), "got: {eb_msg}");
+
+        let sqlite_raw = format!("setup hook sqlite error at /{unix_dir}/alice/.local/share/bcm/data.sqlite3");
+        let sqlite_msg = super::format_webview_startup_error_zh(&sqlite_raw);
+        assert!(sqlite_msg.contains("本地数据或运行状态准备异常"));
+        assert!(
+            !sqlite_msg.contains("alice") && !sqlite_msg.contains(unix_dir),
+            "sqlite startup error must sanitize unix home path: {sqlite_msg}"
+        );
+
+        let sandbox_raw = format!("沙盒互斥锁打开失败 /{unix_dir}/alice/bcm-profile.lock");
+        let sandbox_msg = super::format_webview_startup_error_zh(&sandbox_raw);
+        assert!(sandbox_msg.contains("沙盒实例启动失败"));
+        assert!(
+            !sandbox_msg.contains("alice") && !sandbox_msg.contains(unix_dir),
+            "sandbox startup error must sanitize unix home path: {sandbox_msg}"
+        );
     }
 }

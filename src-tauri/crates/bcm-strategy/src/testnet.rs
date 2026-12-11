@@ -361,14 +361,24 @@ impl TestnetExecutor {
             .clients
             .send_request_with_fallback(&url, |c| c.get(&url).timeout(Duration::from_secs(3)))
             .await
-            .map_err(|e| format!("Testnet 校时请求失败: {}", e.without_url()))?;
+            .map_err(|e| {
+                format!(
+                    "Testnet 校时请求失败: {}",
+                    bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(format!("Testnet 校时 HTTP {}", resp.status()));
         }
         let json: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Testnet 校时响应解析失败: {}", e.without_url()))?;
+            .map_err(|e| {
+                format!(
+                    "Testnet 校时响应解析失败: {}",
+                    bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
+                )
+            })?;
         if let Some(srv_ms) = json.get("serverTime").and_then(|v| v.as_i64()) {
             let local_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -458,7 +468,7 @@ impl TestnetExecutor {
             .map_err(|e| {
                 SignedRequestError::TransportUncertain(format!(
                     "Testnet 请求失败: {}",
-                    e.without_url()
+                    bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
                 ))
             })?;
 
@@ -498,7 +508,8 @@ impl TestnetExecutor {
                     if code == Some(-1021) && attempt == 0 {
                         if let Err(sync_err) = self.sync_server_time().await {
                             return Err(SignedRequestError::Rejected(format!(
-                                "Testnet 时间戳偏移 (-1021) 且校时失败: {sync_err}"
+                                "Testnet 时间戳偏移 (-1021) 且校时失败: {}",
+                                bcm_core::sanitize_error_for_ui(&sync_err)
                             )));
                         }
                         continue;
@@ -506,10 +517,11 @@ impl TestnetExecutor {
                     if matches!(code, Some(-4061) | Some(-1106)) {
                         shared_position_mode(&self.base_url, key).store(0, Ordering::Release);
                     }
-                    let msg = body
-                        .get("msg")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown error");
+                    let msg = bcm_core::sanitize_error_for_ui(
+                        body.get("msg")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown error"),
+                    );
                     let formatted = match code {
                         Some(c) => format!("Testnet HTTP {status} (code={c}): {msg}"),
                         None => format!("Testnet HTTP {status}: {msg}"),
@@ -522,14 +534,9 @@ impl TestnetExecutor {
                     }
                     return Err(SignedRequestError::Rejected(formatted));
                 }
-                let snippet: String = body_text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(140)
-                    .collect();
-                let formatted = format!("Testnet HTTP {status}: {snippet}");
+                let formatted = format!(
+                    "Testnet HTTP {status}: 上游返回非 JSON 异常响应，请稍后重试"
+                );
                 if status.is_server_error() {
                     return Err(SignedRequestError::TransportUncertain(formatted));
                 }
@@ -1181,7 +1188,13 @@ impl TestnetExecutor {
             .get("orderId")
             .and_then(|o| o.as_i64())
             .filter(|&id| id > 0)
-            .ok_or_else(|| format!("STOP_MARKET 响应缺少有效 orderId: {stop_resp}"))
+            .ok_or_else(|| {
+                if status_str.is_empty() {
+                    "STOP_MARKET 响应缺少有效 orderId".to_string()
+                } else {
+                    format!("STOP_MARKET 响应缺少有效 orderId (status={status_str})")
+                }
+            })
     }
 
     async fn submit_optional_take_profit_order(
@@ -1253,7 +1266,13 @@ impl TestnetExecutor {
             .get("orderId")
             .and_then(|o| o.as_i64())
             .filter(|&id| id > 0)
-            .ok_or_else(|| format!("TAKE_PROFIT_MARKET 响应缺少有效 orderId: {tp_resp}"))
+            .ok_or_else(|| {
+                if status_str.is_empty() {
+                    "TAKE_PROFIT_MARKET 响应缺少有效 orderId".to_string()
+                } else {
+                    format!("TAKE_PROFIT_MARKET 响应缺少有效 orderId (status={status_str})")
+                }
+            })
     }
 
     async fn compensate_single_symbol_close(
@@ -3515,5 +3534,127 @@ mod tests {
         let recorded = requests.lock().unwrap();
         assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=302")));
         assert!(!recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=301")));
+    }
+
+    #[tokio::test]
+    async fn test_issue_541_testnet_errors_omit_raw_response_bodies_and_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let win_dir = "Users";
+        let raw_html_secret = format!(
+            r#"<html>upstream proxy error via https://bob:pw123@proxy.example.com:8443 at C:\{win_dir}\alice\tn.log</html>"#
+        );
+        let raw_html_for_srv = raw_html_secret.clone();
+        let allow_stop_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_stop_srv = allow_stop_ok.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let html_body = raw_html_for_srv.clone();
+                let stop_ok = allow_stop_srv.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+
+                    let (status, ctype, body) = if line.contains("GET /fapi/v2/balance") {
+                        ("502 Bad Gateway", "text/html", html_body)
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", "application/json", r#"{"code":200,"msg":"success"}"#.to_string())
+                    } else if line.contains("type=STOP_MARKET") {
+                        if stop_ok {
+                            ("200 OK", "application/json", r#"{"orderId":9502}"#.to_string())
+                        } else {
+                            (
+                                "200 OK",
+                                "application/json",
+                                format!(r#"{{"status":"NEW","secretPath":"C:\\{win_dir}\\alice\\stop.json"}}"#),
+                            )
+                        }
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(r#"{{"status":"NEW","secretPath":"C:\\{win_dir}\\alice\\tp.json"}}"#),
+                        )
+                    } else if line.contains("GET /fapi/v2/positionRisk") {
+                        ("200 OK", "application/json", "[]".to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"orderId":9501,"status":"FILLED","executedQty":"0.05","avgPrice":"50000"}"#.to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let bal_err = exec
+            .fetch_usdt_balance("tn_key", "tn_sec")
+            .await
+            .expect_err("502 HTML must fail");
+        assert!(
+            !bal_err.contains("alice") && !bal_err.contains("pw123") && !bal_err.contains("<html>"),
+            "non-JSON HTTP error must not leak raw body snippet: {bal_err}"
+        );
+
+        let stop_res = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 48_000.0,
+                    take_profit_price: Some(55_000.0),
+                    client_order_id: "bcm_541_stop",
+                    spec: None,
+                    reference_price: Some(50_000.0),
+                },
+            )
+            .await;
+        match stop_res {
+            Err(TestnetOrderError::StopRejectedCompensated { stop_error, .. })
+            | Err(TestnetOrderError::StopRejectedCompensationFailed { stop_error, .. }) => {
+                assert!(
+                    !stop_error.contains("alice") && !stop_error.contains("secretPath") && !stop_error.contains('{'),
+                    "missing STOP_MARKET orderId must not dump raw JSON: {stop_error}"
+                );
+            }
+            other => panic!("expected StopRejected* when STOP_MARKET lacks orderId, got {other:?}"),
+        }
+
+        allow_stop_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let receipt = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 48_000.0,
+                    take_profit_price: Some(55_000.0),
+                    client_order_id: "bcm_541_tp",
+                    spec: None,
+                    reference_price: Some(50_000.0),
+                },
+            )
+            .await
+            .expect("entry + stop succeed even when TP lacks orderId");
+        let tp_err = receipt.tp_error.expect("missing TP orderId must populate tp_error");
+        assert!(
+            !tp_err.contains("alice") && !tp_err.contains("secretPath") && !tp_err.contains('{'),
+            "missing TAKE_PROFIT_MARKET orderId must not dump raw JSON: {tp_err}"
+        );
     }
 }

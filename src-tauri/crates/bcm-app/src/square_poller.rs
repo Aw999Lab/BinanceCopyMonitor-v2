@@ -611,12 +611,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     last_poll_failed = false;
                     let _ = app.emit(
                         "poller-sync-status",
-                        PollerSyncStatus {
-                            source: PollerSyncSource::Square,
-                            ok: true,
-                            error: None,
-                            timestamp_ms: current_epoch_ms(),
-                        },
+                        PollerSyncStatus::ok(PollerSyncSource::Square, current_epoch_ms()),
                     );
                 }
                 let _ = state
@@ -717,19 +712,17 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             }
             if dedup.is_empty() || health.all_live_failed {
                 if let Some(err_msg) = first_err {
+                    let status_payload = PollerSyncStatus::failure(
+                        PollerSyncSource::Square,
+                        &err_msg,
+                        current_epoch_ms(),
+                    );
+                    let safe_err_msg = status_payload.error.as_deref().unwrap_or("");
                     if !last_poll_failed {
-                        eprintln!("[bcm-app] square_poller feed fetch failed: {err_msg}");
+                        eprintln!("[bcm-app] square_poller feed fetch failed: {safe_err_msg}");
                     }
                     last_poll_failed = true;
-                    let _ = app.emit(
-                        "poller-sync-status",
-                        PollerSyncStatus {
-                            source: PollerSyncSource::Square,
-                            ok: false,
-                            error: Some(err_msg),
-                            timestamp_ms: current_epoch_ms(),
-                        },
-                    );
+                    let _ = app.emit("poller-sync-status", status_payload);
                 }
                 let wait = square_poller_throttle_backoff(ip_banned, rate_limited)
                     .unwrap_or(Duration::from_secs(30));
@@ -742,12 +735,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 last_poll_failed = false;
                 let _ = app.emit(
                     "poller-sync-status",
-                    PollerSyncStatus {
-                        source: PollerSyncSource::Square,
-                        ok: true,
-                        error: None,
-                        timestamp_ms: current_epoch_ms(),
-                    },
+                    PollerSyncStatus::ok(PollerSyncSource::Square, current_epoch_ms()),
                 );
             }
             let combined: Vec<SquarePost> = dedup.into_values().collect();
@@ -1080,5 +1068,25 @@ mod tests {
             diff.new_post_alerts[0].0.timestamp_ms, now_ms,
             "overflowing published_at_sec * 1_000 must fall back to now_ms without panicking or wrapping"
         );
+    }
+
+    #[test]
+    fn test_issue_541_square_poller_sync_status_sanitizes_error_payload() {
+        let win_dir = "Users";
+        let unix_dir = "home";
+        let raw_err = format!(
+            r#"square feed error via socks5h://bob:secret@127.0.0.1:1080 at C:\{win_dir}\bob\cache.db and /{unix_dir}/bob/sq.log"#
+        );
+        let st = PollerSyncStatus::failure(PollerSyncSource::Square, &raw_err, 1_700_000_000_000);
+        assert!(!st.ok);
+        let err_text = st.error.as_deref().expect("error payload must be present");
+        assert!(
+            !err_text.contains("bob")
+                && !err_text.contains("secret")
+                && !err_text.contains(win_dir)
+                && !err_text.contains(unix_dir),
+            "square_poller PollerSyncStatus error must redact paths and credentials: {err_text}"
+        );
+        assert!(err_text.contains("socks5h://***@127.0.0.1:1080"), "got: {err_text}");
     }
 }

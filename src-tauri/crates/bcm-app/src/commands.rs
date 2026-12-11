@@ -368,6 +368,26 @@ pub struct PollerSyncStatus {
     pub timestamp_ms: i64,
 }
 
+impl PollerSyncStatus {
+    pub fn ok(source: PollerSyncSource, timestamp_ms: i64) -> Self {
+        Self {
+            source,
+            ok: true,
+            error: None,
+            timestamp_ms,
+        }
+    }
+
+    pub fn failure(source: PollerSyncSource, raw_error: &str, timestamp_ms: i64) -> Self {
+        Self {
+            source,
+            ok: false,
+            error: Some(sanitize_error_for_ui(raw_error)),
+            timestamp_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
@@ -1411,7 +1431,7 @@ impl AppCoreState {
             .unwrap_or(0);
 
         let core = Self::hydrate_core_tables(&storage);
-        startup_warnings.extend(core.warnings);
+        startup_warnings.extend(core.warnings.into_iter().map(|w| sanitize_error_for_ui(&w)));
         let settings = core.settings;
         let settings_persistence_locked = core.settings_persistence_locked;
         let custom_proxy_secret_locked = core.custom_proxy_secret_locked;
@@ -1438,12 +1458,13 @@ impl AppCoreState {
         let (hydrated_cfg, hydrated_portfolio, strat_locked, strat_warn) =
             Self::hydrate_strategy_state(&storage, now_ms);
         if let Some(msg) = strat_warn {
-            startup_warnings.push(msg.clone());
+            let safe_msg = sanitize_error_for_ui(&msg);
+            startup_warnings.push(safe_msg.clone());
             initial_strategy_logs.push_front(StrategyLogEntry {
                 timestamp_ms: now_ms,
                 level: "ERROR".to_string(),
                 symbol: "SYSTEM".to_string(),
-                message: msg,
+                message: safe_msg,
             });
         }
         let strategy_persistence_locked = strat_locked;
@@ -1451,8 +1472,9 @@ impl AppCoreState {
         let (hydrated_meme_cfg, hydrated_meme_portfolio, meme_locked, meme_warn) =
             Self::hydrate_meme_state(&storage);
         if let Some(msg) = meme_warn {
-            startup_warnings.push(msg.clone());
-            initial_meme_error = Some(msg);
+            let safe_msg = sanitize_error_for_ui(&msg);
+            startup_warnings.push(safe_msg.clone());
+            initial_meme_error = Some(safe_msg);
         }
         let meme_persistence_locked = meme_locked;
 
@@ -1579,10 +1601,10 @@ impl AppCoreState {
             .map(|g| g.clone())
             .unwrap_or(None);
         let sandbox = self.is_sandbox();
-        let warnings = self
+        let warnings: Vec<String> = self
             .startup_warnings
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.iter().map(|w| sanitize_error_for_ui(w)).collect())
             .unwrap_or_default();
         let db_degraded = self.db_degraded.load(Ordering::SeqCst);
         let db_error_summary = self
@@ -1736,7 +1758,7 @@ impl AppCoreState {
                 *cfg_guard = meme_cfg;
                 *port_guard = meme_port;
             }
-            *self.meme_last_error.write().await = meme_warn.clone();
+            *self.meme_last_error.write().await = meme_warn.as_deref().map(sanitize_error_for_ui);
             self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -1757,8 +1779,9 @@ impl AppCoreState {
                 !msg.contains("只读保护态") && !Self::is_custom_proxy_startup_warning(msg)
             });
             for msg in reopen_warnings {
-                if !w.contains(&msg) {
-                    w.push(msg);
+                let safe_msg = sanitize_error_for_ui(&msg);
+                if !w.contains(&safe_msg) {
+                    w.push(safe_msg);
                 }
             }
             if let Some(v) = newer_ver {
@@ -1770,13 +1793,15 @@ impl AppCoreState {
                 }
             }
             if let Some(msg) = strat_warn {
-                if !w.contains(&msg) {
-                    w.push(msg);
+                let safe_msg = sanitize_error_for_ui(&msg);
+                if !w.contains(&safe_msg) {
+                    w.push(safe_msg);
                 }
             }
             if let Some(msg) = meme_warn {
-                if !w.contains(&msg) {
-                    w.push(msg);
+                let safe_msg = sanitize_error_for_ui(&msg);
+                if !w.contains(&safe_msg) {
+                    w.push(safe_msg);
                 }
             }
         }
@@ -6273,12 +6298,13 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let safe_message = sanitize_error_for_ui(&message);
         let mut logs = self.strategy_logs.write().await;
         logs.push_front(StrategyLogEntry {
             timestamp_ms: now_ms,
             level: level.to_string(),
             symbol: symbol.to_string(),
-            message,
+            message: safe_message,
         });
         while logs.len() > 80 {
             logs.pop_back();
@@ -6314,9 +6340,13 @@ impl AppCoreState {
     }
 
     pub async fn get_strategy_dashboard_state(&self) -> StrategyDashboardState {
+        let mut portfolio = self.paper_portfolio.read().await.clone();
+        if let Some(reason) = portfolio.circuit_breaker_reason.as_deref() {
+            portfolio.circuit_breaker_reason = Some(sanitize_error_for_ui(reason));
+        }
         StrategyDashboardState {
             config: self.strategy_config.read().await.clone(),
-            portfolio: self.paper_portfolio.read().await.clone(),
+            portfolio,
             logs: self.strategy_logs.read().await.iter().cloned().collect(),
         }
     }
@@ -6745,16 +6775,17 @@ impl AppCoreState {
                 _ => {}
             }
             if let Some(ref err) = testnet_close_err {
+                let safe_err = sanitize_error_for_ui(err);
                 {
                     let mut paper = self.paper_portfolio.write().await;
                     paper.trigger_persistent_circuit_breaker(format!(
-                        "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
+                        "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {safe_err}"
                     ));
                 }
                 self.append_strategy_log(
                     "ERROR",
                     "TESTNET",
-                    format!("Testnet Kill Switch 清仓报错: {err}"),
+                    format!("Testnet Kill Switch 清仓报错: {safe_err}"),
                 )
                 .await;
             }
@@ -7010,8 +7041,9 @@ impl AppCoreState {
                 if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
                     return Ok(());
                 }
+                let safe_err = sanitize_error_for_ui(&err);
                 {
-                    *self.meme_last_error.write().await = Some(err.clone());
+                    *self.meme_last_error.write().await = Some(safe_err.clone());
                 }
                 let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
                 if !price_map.is_empty() {
@@ -12853,5 +12885,60 @@ mod tests {
             .expect("pos-ok kept");
         assert_eq!(evil_pos.dex_url, "");
         assert_eq!(ok_pos.dex_url, "https://dexscreener.com/solana/pair1");
+    }
+
+    #[tokio::test]
+    async fn test_issue_541_strategy_logs_circuit_breaker_and_meme_error_sanitized() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let win_dir = "Users";
+        let unix_dir = "home";
+        let raw_err = format!(
+            r#"io failed at C:\{win_dir}\alice\secret.db via https://bob:pw123@proxy.example.com:8443 and /{unix_dir}/alice/key.bin"#
+        );
+
+        state
+            .append_strategy_log("ERROR", "TESTNET", format!("Testnet 下单失败: {raw_err}"))
+            .await;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.trigger_persistent_circuit_breaker(format!(
+                "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {raw_err}"
+            ));
+        }
+        let _ = state
+            .apply_meme_scan_outcome(
+                &bcm_strategy::MemeSniperConfig::default(),
+                Err(raw_err.clone()),
+                HashMap::new(),
+                1_700_000_000_000,
+                None,
+            )
+            .await;
+
+        let strat_dash = state.get_strategy_dashboard_state().await;
+        let log_msg = &strat_dash.logs[0].message;
+        assert!(
+            !log_msg.contains("alice") && !log_msg.contains("bob") && !log_msg.contains("pw123") && !log_msg.contains(win_dir) && !log_msg.contains(unix_dir),
+            "strategy_logs must sanitize paths and proxy userinfo: {log_msg}"
+        );
+        assert!(log_msg.contains("https://***@proxy.example.com:8443"), "got: {log_msg}");
+
+        let cb_reason = strat_dash
+            .portfolio
+            .circuit_breaker_reason
+            .as_deref()
+            .expect("circuit_breaker_reason set");
+        assert!(
+            !cb_reason.contains("alice") && !cb_reason.contains("bob") && !cb_reason.contains("pw123") && !cb_reason.contains(win_dir) && !cb_reason.contains(unix_dir),
+            "circuit_breaker_reason must sanitize paths and proxy userinfo: {cb_reason}"
+        );
+        assert!(cb_reason.contains("https://***@proxy.example.com:8443"), "got: {cb_reason}");
+
+        let meme_dash = state.get_meme_radar_dashboard_state().await;
+        let meme_err = meme_dash.last_error.as_deref().expect("meme_last_error set");
+        assert!(
+            !meme_err.contains("alice") && !meme_err.contains("bob") && !meme_err.contains("pw123") && !meme_err.contains(win_dir) && !meme_err.contains(unix_dir),
+            "meme_last_error must sanitize paths and proxy userinfo: {meme_err}"
+        );
     }
 }
