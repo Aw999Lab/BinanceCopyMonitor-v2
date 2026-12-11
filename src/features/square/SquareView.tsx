@@ -839,26 +839,6 @@ export const SquareView = memo(function SquareView({
     }
   }, [leftTab, selectedCoin, loadFeed]);
 
-  useEffect(() => {
-    if (prevCacheEpochRef.current === cacheEpoch) return;
-    prevCacheEpochRef.current = cacheEpoch;
-    tabFeedSnapshotRef.current.clear();
-    setWatchedRefreshedPosts([]);
-    feedFetchedAtMsRef.current = 0;
-    restoredSkipKeyRef.current = null;
-    contextSnapshotRef.current = {
-      ...contextSnapshotRef.current,
-      feedFetchedAtMs: 0,
-      pageIndex: 1,
-      hasMoreFeed: false,
-    };
-    setPageIndex(1);
-    setHasMoreFeed(false);
-    if (leftTab === 'discover' || leftTab === 'news') {
-      void loadFeed(leftTab === 'news' ? 'News' : 'Discover', 1, selectedCoin, false, true);
-    }
-  }, [cacheEpoch, leftTab, selectedCoin, loadFeed]);
-
   const loadComments = useCallback(
     async (postId: string, page: number, append: boolean) => {
       const reqId = ++commentSeqRef.current;
@@ -894,6 +874,31 @@ export const SquareView = memo(function SquareView({
     },
     [bridge],
   );
+
+  useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    tabFeedSnapshotRef.current.clear();
+    setWatchedRefreshedPosts([]);
+    feedFetchedAtMsRef.current = 0;
+    restoredSkipKeyRef.current = null;
+    contextSnapshotRef.current = {
+      ...contextSnapshotRef.current,
+      feedFetchedAtMs: 0,
+      pageIndex: 1,
+      hasMoreFeed: false,
+    };
+    setPageIndex(1);
+    setHasMoreFeed(false);
+    setFeedError(null);
+    setCommentsError(null);
+    if (leftTab === 'discover' || leftTab === 'news') {
+      void loadFeed(leftTab === 'news' ? 'News' : 'Discover', 1, selectedCoin, false, true);
+    }
+    if (detailPostRef.current) {
+      void loadComments(detailPostRef.current.id, 1, false);
+    }
+  }, [cacheEpoch, leftTab, selectedCoin, loadFeed, loadComments]);
 
   const openPostDetail = (post: SquarePost) => {
     if (detailPost?.id === post.id) {

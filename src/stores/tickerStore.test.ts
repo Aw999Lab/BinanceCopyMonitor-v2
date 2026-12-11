@@ -63,4 +63,21 @@ describe('tickerStore per-symbol subscription isolation', () => {
     expect(store.getTick('BTCUSDT')).toBeUndefined();
     expect(store.getTick('ETHUSDT')?.last_price).toBe(3500);
   });
+
+  it('refreshes existing symbols when setInitial has newer event_time_ms and guards applyBatch against regressive timestamps (#459)', () => {
+    const store = createTickerStore();
+    store.applyBatch([makeTick('BTCUSDT', 95000, 5000)]);
+
+    // Older setInitial must NOT overwrite
+    store.setInitial([makeTick('BTCUSDT', 94000, 4000)]);
+    expect(store.getTick('BTCUSDT')?.last_price).toBe(95000);
+
+    // Newer setInitial (e.g. online recovery getInitialTicks) MUST update existing symbol
+    store.setInitial([makeTick('BTCUSDT', 98500, 8000)]);
+    expect(store.getTick('BTCUSDT')?.last_price).toBe(98500);
+
+    // Out-of-order older applyBatch must NOT regress price
+    store.applyBatch([makeTick('BTCUSDT', 91000, 6000)]);
+    expect(store.getTick('BTCUSDT')?.last_price).toBe(98500);
+  });
 });

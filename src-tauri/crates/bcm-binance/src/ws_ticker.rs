@@ -510,13 +510,10 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
                                     update_futures_status_if_active(status_tx.as_ref(), &cancel, |st| {
                                         st.last_frame_at_ms = Some(now_ms);
                                     });
-                                    let send_res = tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => return,
-                                        res = tx.send(ev) => res,
-                                    };
-                                    if send_res.is_err() {
-                                        return;
+                                    match tx.try_send(ev) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                                     }
                                 }
                             }
@@ -532,20 +529,16 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
                                         update_futures_status_if_active(status_tx.as_ref(), &cancel, |st| {
                                             st.last_frame_at_ms = Some(now_ms);
                                         });
-                                        let send_res = tokio::select! {
-                                            biased;
-                                            _ = cancel.cancelled() => return,
-                                            res = tx.send(ev) => res,
-                                        };
-                                        if send_res.is_err() {
-                                            return;
+                                        match tx.try_send(ev) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                                         }
                                     }
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
                                 let now = tokio::time::Instant::now();
-                                idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                                 let ok = tokio::select! {
                                     biased;
@@ -562,10 +555,8 @@ pub fn spawn_futures_market_ws_stream_with_idle_and_status(
                                 }
                             }
                             Some(Ok(Message::Pong(_))) => {
-                                received_any_frame = true;
-                                backoff_ms = 500;
+                                // Control-plane pong proves socket liveness, not business data flow on 1s/100ms feeds.
                                 let now = tokio::time::Instant::now();
-                                idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
@@ -796,16 +787,15 @@ async fn process_anomaly_payload(
         }
     });
     if let Some(ev) = parsed {
-        let send_res = tokio::select! {
-            _ = cancel.cancelled() => return false,
-            res = tx.send(ev) => res,
-        };
-        if send_res.is_err() {
-            update_status_if_active(status_tx, cancel, |st| {
-                st.connected = false;
-                st.last_error = Some("强平实时流接收通道已关闭".to_string());
-            });
-            return false;
+        match tx.try_send(ev) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                update_status_if_active(status_tx, cancel, |st| {
+                    st.connected = false;
+                    st.last_error = Some("强平实时流接收通道已关闭".to_string());
+                });
+                return false;
+            }
         }
     }
     true
@@ -1663,6 +1653,61 @@ async fn connect_ws_system_proxy_with_spec(
     Ok((ws, false))
 }
 
+async fn connect_ws_direct_first_with_proxy_state(
+    target_url: &str,
+    direct_timeout: Duration,
+    proxy_timeout: Duration,
+    cur_sig: Option<String>,
+    cur_proxy: Option<ProxySpec>,
+) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
+    let mut tried_proxy_first = false;
+    if cur_proxy.is_none() {
+        reset_ws_prefer_fallback_proxy();
+    } else if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {
+        let sig_matches = WS_FALLBACK_PROXY_SIG
+            .read()
+            .map(|g| *g == cur_sig)
+            .unwrap_or(false);
+        let set_at = WS_FALLBACK_SET_EPOCH_SECS.load(Ordering::Relaxed);
+        let fresh = set_at > 0
+            && now_epoch_secs().saturating_sub(set_at) < WS_FALLBACK_PREFER_TTL_SECS;
+        if sig_matches && fresh {
+            if let Some(ref proxy) = cur_proxy {
+                tried_proxy_first = true;
+                if let Ok(Ok(ws)) =
+                    tokio::time::timeout(proxy_timeout, connect_ws_via_proxy(target_url, proxy))
+                        .await
+                {
+                    return Ok((ws, true));
+                }
+            }
+        }
+        reset_ws_prefer_fallback_proxy();
+    }
+    if let Ok(Ok(ws)) = tokio::time::timeout(direct_timeout, connect_ws_direct(target_url)).await {
+        reset_ws_prefer_fallback_proxy();
+        return Ok((ws, false));
+    }
+    if tried_proxy_first {
+        return Err("ws fallback proxy connect failed and direct connect failed".into());
+    }
+    if let Some(proxy) = cur_proxy {
+        let res = tokio::time::timeout(proxy_timeout, connect_ws_via_proxy(target_url, &proxy))
+            .await
+            .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
+        if let Ok(ws) = res {
+            WS_PREFER_FALLBACK_PROXY.store(true, Ordering::Relaxed);
+            WS_FALLBACK_SET_EPOCH_SECS.store(now_epoch_secs(), Ordering::Relaxed);
+            if let Ok(mut guard) = WS_FALLBACK_PROXY_SIG.write() {
+                *guard = cur_sig;
+            }
+            return Ok((ws, true));
+        }
+        return res.map(|ws| (ws, true));
+    }
+    Err("direct ws connect failed and no fallback proxy configured".into())
+}
+
 async fn connect_ws_with_optional_proxy(
     target_url: &str,
     proxy_mode: &ProxyMode,
@@ -1692,51 +1737,14 @@ async fn connect_ws_with_optional_proxy(
             })
             .await
             .unwrap_or((None, None));
-            if cur_proxy.is_none() {
-                reset_ws_prefer_fallback_proxy();
-            } else if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {
-                let sig_matches = WS_FALLBACK_PROXY_SIG
-                    .read()
-                    .map(|g| *g == cur_sig)
-                    .unwrap_or(false);
-                let set_at = WS_FALLBACK_SET_EPOCH_SECS.load(Ordering::Relaxed);
-                let fresh = set_at > 0
-                    && now_epoch_secs().saturating_sub(set_at) < WS_FALLBACK_PREFER_TTL_SECS;
-                if sig_matches && fresh {
-                    if let Some(ref proxy) = cur_proxy {
-                        if let Ok(Ok(ws)) =
-                            tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, proxy))
-                                .await
-                        {
-                            return Ok((ws, true));
-                        }
-                    }
-                }
-                reset_ws_prefer_fallback_proxy();
-            }
-            let direct_timeout = Duration::from_secs(3);
-            if let Ok(Ok(ws)) =
-                tokio::time::timeout(direct_timeout, connect_ws_direct(target_url)).await
-            {
-                reset_ws_prefer_fallback_proxy();
-                return Ok((ws, false));
-            }
-            if let Some(proxy) = cur_proxy {
-                let res =
-                    tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
-                        .await
-                        .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
-                if let Ok(ws) = res {
-                    WS_PREFER_FALLBACK_PROXY.store(true, Ordering::Relaxed);
-                    WS_FALLBACK_SET_EPOCH_SECS.store(now_epoch_secs(), Ordering::Relaxed);
-                    if let Ok(mut guard) = WS_FALLBACK_PROXY_SIG.write() {
-                        *guard = cur_sig;
-                    }
-                    return Ok((ws, true));
-                }
-                return res.map(|ws| (ws, true));
-            }
-            Err("direct ws connect failed and no fallback proxy configured".into())
+            connect_ws_direct_first_with_proxy_state(
+                target_url,
+                Duration::from_secs(3),
+                timeout_dur,
+                cur_sig,
+                cur_proxy,
+            )
+            .await
         }
     }
 }
@@ -1848,7 +1856,6 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                             }
                             Some(Ok(Message::Ping(payload))) => {
                                 let now = tokio::time::Instant::now();
-                                idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                                 let ok = tokio::select! {
                                     biased;
@@ -1860,10 +1867,8 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                                 }
                             }
                             Some(Ok(Message::Pong(_))) => {
-                                received_any_frame = true;
-                                backoff_ms = 500;
+                                // Control-plane pong proves socket liveness, not 1s !miniTicker@arr data flow.
                                 let now = tokio::time::Instant::now();
-                                idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -3124,5 +3129,148 @@ mod tests {
         assert_eq!(spec_v6.port, 7890);
 
         assert!(macos_scutil_proxy_spec_from(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_ws_hot_loop_does_not_deadlock_ping_pong_when_channel_full() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+        let pong_received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pong_srv = std::sync::Arc::clone(&pong_received);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let frame = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1700000005000,"s":"BTCUSDT","p":"95100.5","r":"0.0001","T":1700003600000}}"#;
+                // Send 5 frames to saturate capacity=1 channel (no receiver draining)
+                for _ in 0..5 {
+                    let _ = ws.send(Message::Text(frame.into())).await;
+                }
+                let _ = ws.send(Message::Ping(vec![7, 8, 9].into())).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
+                        Ok(Some(Ok(Message::Pong(p)))) if p.as_ref() == [7, 8, 9] => {
+                            pong_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        let (tx, _rx) = mpsc::channel(1); // intentionally un-drained!
+        let cancel = CancellationToken::new();
+        let handle = spawn_futures_market_ws_stream_with_idle_and_status(
+            vec![format!("ws://{addr}/stream")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(10),
+            tx,
+            None,
+            cancel.clone(),
+        );
+
+        let _ = srv.await;
+        assert!(
+            pong_received.load(std::sync::atomic::Ordering::SeqCst),
+            "WS read loop must respond to Ping even when downstream mpsc channel is full"
+        );
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_mini_ticker_and_futures_ws_rotate_when_server_only_sends_pong() {
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind silent");
+        let silent_addr = silent_listener.local_addr().expect("silent addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = silent_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Ping(p) = msg {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                }
+            }
+        });
+
+        let active_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind active");
+        let active_addr = active_listener.local_addr().expect("active addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = active_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let payload = r#"[{"s":"BTCUSDT","c":"44850.5","o":"44000.0","h":"45100.0","l":"43500.0","q":"123456789.0","E":1796554300000}]"#;
+                let _ = ws.send(Message::Text(payload.into())).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_idle_timeout(
+            vec![
+                format!("ws://{silent_addr}/ws/!miniTicker@arr"),
+                format!("ws://{active_addr}/ws/!miniTicker@arr"),
+            ],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_millis(120),
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must rotate away from pong-only silent miniTicker mirror")
+            .expect("tick batch");
+        assert_eq!(batch[0].symbol, "BTCUSDT");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_direct_first_ws_connect_does_not_hit_proxy_twice_on_same_url() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let proxy_spec = parse_proxy_url_spec(&proxy_url).expect("proxy spec");
+        WS_PREFER_FALLBACK_PROXY.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = WS_FALLBACK_PROXY_SIG.write() {
+            *guard = Some(proxy_url.clone());
+        }
+        WS_FALLBACK_SET_EPOCH_SECS.store(now_epoch_secs(), Ordering::SeqCst);
+
+        let res = connect_ws_direct_first_with_proxy_state(
+            &format!("ws://{dead_addr}/ws"),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+            Some(proxy_url),
+            Some(proxy_spec),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "failed proxy-first attempt must NOT retry proxy a second time on the same target_url"
+        );
     }
 }

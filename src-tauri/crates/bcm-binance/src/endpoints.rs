@@ -59,13 +59,17 @@ impl<'a> RequestPath<'a> {
     fn resolve(&self) -> std::borrow::Cow<'a, str> {
         match self {
             Self::Static(s) => std::borrow::Cow::Borrowed(s),
-            Self::Dynamic(build) => std::borrow::Cow::Owned(build()),
+            Self::Dynamic(f) => std::borrow::Cow::Owned(f()),
         }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
     }
 }
 
 struct RequestSpec<'a> {
-    path: RequestPath<'a>,
+    path_source: RequestPath<'a>,
     post_body: Option<&'a serde_json::Value>,
     extra_headers: Option<&'a [(&'a str, &'a str)]>,
 }
@@ -802,6 +806,10 @@ impl ProxyHttpClients {
                 .connect_timeout(connect_timeout)
                 .read_timeout(timeout)
                 .tcp_keepalive(Duration::from_secs(30))
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(5))
+                .http2_keep_alive_while_idle(true)
+                .http2_adaptive_window(true)
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(45));
             if let Some(ua) = user_agent {
@@ -898,17 +906,33 @@ impl ProxyHttpClients {
     where
         F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
     {
-        match build_req(&self.primary).send().await {
-            Ok(resp) => Ok(resp),
-            Err(primary_err) => {
-                #[cfg(test)]
-                let skip_loopback = self.skip_loopback_fallback;
-                #[cfg(not(test))]
-                let skip_loopback = true;
-                if let Some(ref fb) = self.fallback {
-                    if !skip_loopback || !is_loopback_url(url) {
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
+        let fallback_client = self
+            .fallback
+            .as_ref()
+            .filter(|_| !skip_loopback || !is_loopback_url(url));
+
+        let primary_req = build_req(&self.primary).build()?;
+        let is_idempotent = matches!(
+            primary_req.method(),
+            &reqwest::Method::GET | &reqwest::Method::HEAD
+        );
+
+        match self.primary.execute(primary_req).await {
+            Ok(resp) => {
+                if is_idempotent && matches!(resp.status().as_u16(), 451 | 403) {
+                    if let Some(fb) = fallback_client {
                         return build_req(fb).send().await;
                     }
+                }
+                Ok(resp)
+            }
+            Err(primary_err) => {
+                if let Some(fb) = fallback_client {
+                    return build_req(fb).send().await;
                 }
                 Err(primary_err)
             }
@@ -1536,25 +1560,6 @@ impl EndpointPool {
         self.set_prefer_fallback_proxy(val);
     }
 
-    async fn fetch_checked_with_timeout(
-        client: &reqwest::Client,
-        base_url: &str,
-        path_and_query: &str,
-        post_body: Option<&serde_json::Value>,
-        request_timeout: Option<Duration>,
-    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
-        Self::fetch_checked_inner(
-            client,
-            base_url,
-            path_and_query,
-            post_body,
-            None,
-            request_timeout,
-        )
-        .await
-        .map_err(|(err, _)| err)
-    }
-
     async fn fetch_checked_with_headers(
         client: &reqwest::Client,
         base_url: &str,
@@ -1795,6 +1800,13 @@ impl EndpointPool {
         }
     }
 
+    fn active_rate_limit_until(&self, via_proxy: bool) -> Option<Instant> {
+        let now = Instant::now();
+        let guard = self.rate_limit_until.read().unwrap_or_else(|p| p.into_inner());
+        let slot = if via_proxy { guard.1 } else { guard.0 };
+        slot.filter(|until| *until > now)
+    }
+
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
         self.refresh_system_proxy_if_changed_async(Duration::ZERO).await;
         let (primary_client, primary_proxy, fallback_client) = self.snapshot_clients();
@@ -1803,6 +1815,10 @@ impl EndpointPool {
         let fallback_cooldown_until = fallback_client
             .as_ref()
             .and_then(|_| self.active_cooldown_until(true));
+        let primary_rate_limit_until = self.active_rate_limit_until(primary_proxy);
+        let fallback_rate_limit_until = fallback_client
+            .as_ref()
+            .and_then(|_| self.active_rate_limit_until(true));
         let (active_proxy_mode, active_sys_sig) = self.snapshot_proxy_context();
         let non_win_missing_sys_proxy = cfg!(not(windows))
             && matches!(active_proxy_mode, ProxyMode::SystemProxy)
@@ -1831,15 +1847,30 @@ impl EndpointPool {
                             .saturating_duration_since(Instant::now())
                             .as_secs()
                             .max(1);
-                        Err(BinanceNetError::IpBanned {
-                            message: format!("HTTP 418（出口冷却剩余 {rem_secs} 秒）"),
-                            cooldown_secs: rem_secs,
-                        })
+                        Err((
+                            BinanceNetError::IpBanned {
+                                message: format!("HTTP 418（出口冷却剩余 {rem_secs} 秒）"),
+                                cooldown_secs: rem_secs,
+                            },
+                            None,
+                        ))
+                    } else if let Some(until) = primary_rate_limit_until {
+                        let rem_secs = until
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .max(1);
+                        Err((
+                            BinanceNetError::RateLimited(format!(
+                                "HTTP 429（限流冷却剩余 {rem_secs} 秒）"
+                            )),
+                            None,
+                        ))
                     } else {
-                        Self::fetch_checked_with_timeout(
+                        Self::fetch_checked_inner(
                             &client,
                             &base_url,
                             &path,
+                            None,
                             None,
                             Some(probe_timeout),
                         )
@@ -1854,18 +1885,33 @@ impl EndpointPool {
                                     .saturating_duration_since(Instant::now())
                                     .as_secs()
                                     .max(1);
-                                Some(Err(BinanceNetError::IpBanned {
-                                    message: format!(
-                                        "HTTP 418（代理出口冷却剩余 {rem_secs} 秒）"
-                                    ),
-                                    cooldown_secs: rem_secs,
-                                }))
+                                Some(Err((
+                                    BinanceNetError::IpBanned {
+                                        message: format!(
+                                            "HTTP 418（代理出口冷却剩余 {rem_secs} 秒）"
+                                        ),
+                                        cooldown_secs: rem_secs,
+                                    },
+                                    None,
+                                )))
+                            } else if let Some(until) = fallback_rate_limit_until {
+                                let rem_secs = until
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs()
+                                    .max(1);
+                                Some(Err((
+                                    BinanceNetError::RateLimited(format!(
+                                        "HTTP 429（代理限流冷却剩余 {rem_secs} 秒）"
+                                    )),
+                                    None,
+                                )))
                             } else {
                                 Some(
-                                    Self::fetch_checked_with_timeout(
+                                    Self::fetch_checked_inner(
                                         &sys_client,
                                         &base_url,
                                         &path,
+                                        None,
                                         None,
                                         Some(probe_timeout),
                                     )
@@ -1879,11 +1925,42 @@ impl EndpointPool {
                 let (primary_res, fallback_res) = tokio::join!(primary_fut, fallback_fut);
 
                 let mut cooldown_updates = Vec::new();
+                let mut rate_limit_updates: Vec<(bool, Duration)> = Vec::new();
+                let mut proxy_non_transport = false;
+                let record_rl = |via_proxy: bool,
+                                 err: &BinanceNetError,
+                                 hint: Option<Duration>,
+                                 gate_skipped: bool,
+                                 out: &mut Vec<(bool, Duration)>| {
+                    if gate_skipped {
+                        return;
+                    }
+                    if matches!(err, BinanceNetError::RateLimited(_)) {
+                        out.push((via_proxy, hint.unwrap_or_else(|| Duration::from_millis(600))));
+                    } else if matches!(err, BinanceNetError::BusinessBusy(_)) {
+                        out.push((via_proxy, Duration::from_millis(600)));
+                    }
+                };
                 let health = match primary_res {
                     Ok((_, latency_ms)) => {
                         cooldown_updates.push((primary_proxy, None));
                         if let Some(fb) = fallback_res {
-                            cooldown_updates.push((true, fb.err()));
+                            match fb {
+                                Ok(_) => cooldown_updates.push((true, None)),
+                                Err((fb_err, fb_hint)) => {
+                                    if !matches!(fb_err, BinanceNetError::Transport(_)) {
+                                        proxy_non_transport = true;
+                                    }
+                                    record_rl(
+                                        true,
+                                        &fb_err,
+                                        fb_hint,
+                                        fallback_rate_limit_until.is_some(),
+                                        &mut rate_limit_updates,
+                                    );
+                                    cooldown_updates.push((true, Some(fb_err)));
+                                }
+                            }
                         }
                         EndpointHealth {
                             base_url,
@@ -1893,10 +1970,17 @@ impl EndpointPool {
                             last_error: None,
                         }
                     }
-                    Err(primary_err) => {
+                    Err((primary_err, primary_hint)) => {
                         if primary_cooldown_until.is_none() {
                             cooldown_updates.push((primary_proxy, Some(primary_err.clone())));
                         }
+                        record_rl(
+                            primary_proxy,
+                            &primary_err,
+                            primary_hint,
+                            primary_rate_limit_until.is_some(),
+                            &mut rate_limit_updates,
+                        );
                         match fallback_res {
                             Some(Ok((_, latency_ms))) => {
                                 cooldown_updates.push((true, None));
@@ -1908,10 +1992,20 @@ impl EndpointPool {
                                     last_error: None,
                                 }
                             }
-                            Some(Err(fb_err)) => {
+                            Some(Err((fb_err, fb_hint))) => {
+                                if !matches!(fb_err, BinanceNetError::Transport(_)) {
+                                    proxy_non_transport = true;
+                                }
                                 if fallback_cooldown_until.is_none() {
                                     cooldown_updates.push((true, Some(fb_err.clone())));
                                 }
+                                record_rl(
+                                    true,
+                                    &fb_err,
+                                    fb_hint,
+                                    fallback_rate_limit_until.is_some(),
+                                    &mut rate_limit_updates,
+                                );
                                 let msg = if matches!(primary_err, BinanceNetError::Transport(_))
                                     && !matches!(fb_err, BinanceNetError::Transport(_))
                                 {
@@ -1947,13 +2041,17 @@ impl EndpointPool {
                         }
                     }
                 };
-                (health, cooldown_updates)
+                (health, cooldown_updates, rate_limit_updates, proxy_non_transport)
             }
         });
 
         let probed = join_all(futures).await;
         let mut results = Vec::with_capacity(probed.len());
-        for (health, cooldown_updates) in probed {
+        let mut any_proxy_non_transport = false;
+        for (health, cooldown_updates, rate_limit_updates, proxy_non_transport) in probed {
+            if proxy_non_transport {
+                any_proxy_non_transport = true;
+            }
             for (via_proxy, err_opt) in cooldown_updates {
                 match err_opt {
                     None => self.clear_cooldown(via_proxy),
@@ -1961,6 +2059,9 @@ impl EndpointPool {
                         self.set_cooldown_from_error(via_proxy, &err);
                     }
                 }
+            }
+            for (via_proxy, dur) in rate_limit_updates {
+                self.set_rate_limit_gate(via_proxy, dur);
             }
             results.push(health);
         }
@@ -1986,17 +2087,31 @@ impl EndpointPool {
 
         let any_direct_healthy = results.iter().any(|r| r.healthy && !r.via_proxy);
         let any_proxy_healthy = results.iter().any(|r| r.healthy && r.via_proxy);
-        self.set_prefer_fallback_proxy(
-            !primary_proxy && fallback_client.is_some() && !any_direct_healthy && any_proxy_healthy,
-        );
+        let next_prefer_proxy = if primary_proxy || fallback_client.is_none() || any_direct_healthy
+        {
+            false
+        } else if any_proxy_healthy {
+            true
+        } else if any_proxy_non_transport {
+            self.prefer_fallback_proxy()
+        } else {
+            false
+        };
+        self.set_prefer_fallback_proxy(next_prefer_proxy);
 
         *guard = results.clone();
         results
     }
 
     pub async fn get_json(&self, path_and_query: &str) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(RequestPath::Static(path_and_query), None, None)
-            .await
+        self.request_json_with_spec(
+            RequestSpec {
+                path_source: RequestPath::Static(path_and_query),
+                post_body: None,
+                extra_headers: None,
+            },
+        )
+        .await
     }
 
     pub async fn get_json_with_headers(
@@ -2004,28 +2119,31 @@ impl EndpointPool {
         path_and_query: &str,
         extra_headers: &[(&str, &str)],
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(
-            RequestPath::Static(path_and_query),
-            None,
-            Some(extra_headers),
+        self.request_json_with_spec(
+            RequestSpec {
+                path_source: RequestPath::Static(path_and_query),
+                post_body: None,
+                extra_headers: Some(extra_headers),
+            },
         )
         .await
     }
 
-    /// Executes a GET request where the path and signed query string are regenerated per mirror/retry attempt.
-    pub async fn get_json_with_headers_builder<F>(
+    /// Executes a signed/time-sensitive GET request where `build_path` is re-invoked before every
+    /// mirror failover or 429 retry attempt so `timestamp` & HMAC signatures stay fresh.
+    pub async fn get_json_with_signer<F>(
         &self,
-        build_path_and_query: F,
         extra_headers: &[(&str, &str)],
+        build_path: F,
     ) -> Result<serde_json::Value, BinanceNetError>
     where
         F: Fn() -> String + Send + Sync,
     {
-        self.request_json_with_headers(
-            RequestPath::Dynamic(&build_path_and_query),
-            None,
-            Some(extra_headers),
-        )
+        self.request_json_with_spec(RequestSpec {
+            path_source: RequestPath::Dynamic(&build_path),
+            post_body: None,
+            extra_headers: Some(extra_headers),
+        })
         .await
     }
 
@@ -2034,8 +2152,14 @@ impl EndpointPool {
         path_and_query: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json_with_headers(RequestPath::Static(path_and_query), Some(body), None)
-            .await
+        self.request_json_with_spec(
+            RequestSpec {
+                path_source: RequestPath::Static(path_and_query),
+                post_body: Some(body),
+                extra_headers: None,
+            },
+        )
+        .await
     }
 
     async fn try_client_pass(
@@ -2082,7 +2206,7 @@ impl EndpointPool {
                 ));
                 break;
             }
-            let resolved_path = req.path.resolve();
+            let resolved_path = req.path_source.resolve();
             let fetch_res = if target.abort_if_proxy_preferred {
                 tokio::select! {
                     _ = async {
@@ -2111,6 +2235,22 @@ impl EndpointPool {
                     req.extra_headers,
                 )
                 .await
+            };
+            let fetch_res = if req.path_source.is_dynamic()
+                && matches!(fetch_res, Err((BinanceNetError::TimestampSkew(_), _)))
+            {
+                // Re-sign once immediately in case socket stall aged timestamp past recvWindow.
+                let fresh_path = req.path_source.resolve();
+                Self::fetch_checked_with_headers(
+                    target.client,
+                    base_url,
+                    fresh_path.as_ref(),
+                    req.post_body,
+                    req.extra_headers,
+                )
+                .await
+            } else {
+                fetch_res
             };
             match fetch_res {
                 Ok((json, latency_ms)) => {
@@ -2275,11 +2415,9 @@ impl EndpointPool {
         }
     }
 
-    async fn request_json_with_headers(
+    async fn request_json_with_spec(
         &self,
-        path: RequestPath<'_>,
-        post_body: Option<&serde_json::Value>,
-        extra_headers: Option<&[(&str, &str)]>,
+        req: RequestSpec<'_>,
     ) -> Result<serde_json::Value, BinanceNetError> {
         self.refresh_system_proxy_if_changed_async(self.proxy_check_interval)
             .await;
@@ -2288,11 +2426,6 @@ impl EndpointPool {
         let urls: Vec<String> = {
             let guard = self.state.read().await;
             guard.iter().map(|e| e.base_url.clone()).collect()
-        };
-        let req = RequestSpec {
-            path,
-            post_body,
-            extra_headers,
         };
 
         let mut tried_fallback_proxy = false;
@@ -2508,6 +2641,133 @@ mod proxy_client_tests {
             .expect("get_text_with_fallback must fall back on dead direct endpoint");
         assert!(body.contains("ok"));
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_send_request_with_fallback_falls_back_on_get_451_403_but_not_post() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind primary");
+        let primary_addr = primary_listener.local_addr().expect("primary addr");
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = primary_listener.accept().await {
+                let h = p_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let fb_hits = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = fb_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(3),
+            None,
+            true,
+        )
+        .expect("clients");
+
+        let url = format!("http://{primary_addr}/test");
+        let get_resp = clients
+            .send_request_with_fallback(&url, |c| c.get(&url))
+            .await
+            .expect("GET 451 should fall back to proxy");
+        assert_eq!(get_resp.status().as_u16(), 200);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        let post_resp = clients
+            .send_request_with_fallback(&url, |c| c.post(&url).body("{}"))
+            .await
+            .expect("POST 451 should not double-send");
+        assert_eq!(post_resp.status().as_u16(), 451);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_probe_all_respects_429_gate_and_preserves_prefer_fallback_on_proxy_418_429() {
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = direct_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                let h = d_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = p_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![format!("http://{direct_addr}")],
+            &format!("http://{proxy_addr}"),
+            true,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+        pool.allow_loopback_fallback_for_test();
+
+        let _ = pool.probe_all("/fapi/v1/time").await;
+        assert!(
+            pool.prefers_fallback_proxy(),
+            "transient proxy 429 when direct is blocked must preserve prefer_fallback_proxy"
+        );
+        let hits_after_first_probe = proxy_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_first_probe, 1);
+
+        // Second probe while 429 gate is active must NOT hit proxy again
+        let _ = pool.probe_all("/fapi/v1/time").await;
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            hits_after_first_probe,
+            "probe_all must respect active 429 rate_limit_until gate"
+        );
     }
 
     #[test]

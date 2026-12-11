@@ -269,4 +269,52 @@ describe('formatZh localization helpers (#145)', () => {
     expect(tnDecode).toContain('响应读取或解析失败');
     expect(tnDecode).not.toContain('error decoding response body');
   });
+
+  it('translates Winsock, proxy, WS, and inner 网络传输异常 errors without leaking English (#459)', () => {
+    const proxyMode = { kind: 'custom_proxy', url: 'http://127.0.0.1:7897' } as const;
+    const directMode = { kind: 'direct_first_auto' } as const;
+
+    expect(
+      formatUserErrorZh('网络传输异常：tls handshake eof', { proxyMode }),
+    ).toContain('TLS');
+    expect(
+      formatUserErrorZh(
+        'An existing connection was forcibly closed by the remote host. (os error 10054)',
+        { proxyMode },
+      ),
+    ).toContain('网络连接意外中断');
+    expect(
+      formatUserErrorZh(
+        'No connection could be made because the target machine actively refused it. (os error 10061)',
+        { proxyMode: directMode },
+      ),
+    ).toContain('无法建立网络连接');
+    expect(
+      formatUserErrorZh(
+        'A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)',
+        { proxyMode: directMode },
+      ),
+    ).toContain('网络请求超时');
+    expect(formatUserErrorZh('error sending request', { proxyMode: directMode })).toContain(
+      '无法建立网络连接',
+    );
+    expect(formatUserErrorZh('ws connect failed', { proxyMode })).toContain('无法建立网络连接');
+    expect(formatUserErrorZh('network is unreachable', { proxyMode: directMode })).toContain(
+      '无法建立网络连接',
+    );
+    expect(formatUserErrorZh('error connecting to proxy', { proxyMode })).toContain(
+      '代理连接或握手失败',
+    );
+    // Mid-string "network transport error" must never trigger unbounded recursion
+    expect(
+      formatUserErrorZh('https://fapi.binance.com -> network transport error: timeout', {
+        proxyMode,
+      }),
+    ).toContain('网络请求超时');
+    expect(
+      formatUserErrorZh('检查更新失败: network transport error', {
+        proxyMode: directMode,
+      }),
+    ).toContain('网络传输异常');
+  });
 });

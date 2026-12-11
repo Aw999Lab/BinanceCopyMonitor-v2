@@ -416,23 +416,39 @@ export function formatUserErrorZh(
   }
 
   if (lower.includes('network transport error') || normalized.startsWith('网络传输异常：')) {
-    const innerLower = lower.replace(/^网络传输异常：/, '').trim();
-    if (innerLower.includes('timed out') || innerLower.includes('timeout')) {
-      return '网络传输超时，请检查本机网络或切换代理节点后重试';
-    }
+    const inner = normalized.startsWith('网络传输异常：')
+      ? normalized.slice('网络传输异常：'.length).trim()
+      : normalized.replace(/^.*?network transport error[:：]?\s*/i, '').trim();
+    const innerLower = inner.toLowerCase();
     if (innerLower.includes('dns error') || innerLower.includes('error trying to connect')) {
-      return '无法解析或连接到币安服务器，请检查本机网络或开启代理后重试';
+      return usingProxy
+        ? '无法解析或连接到币安服务器，请检查本地代理节点或切回直连后重试'
+        : '无法解析或连接到币安服务器，请检查本机网络或开启代理后重试';
     }
-    return '网络传输异常，请检查本机网络或开启代理后重试';
+    if (inner && inner !== normalized && inner.length < normalized.length) {
+      const innerTranslated = formatUserErrorZh(inner, options);
+      if (innerTranslated !== inner) {
+        return innerTranslated;
+      }
+    }
+    return usingProxy
+      ? '网络传输异常，请检查本地代理端口或切回直连后重试'
+      : '网络传输异常，请检查本机网络或开启代理后重试';
   }
 
   if (
     lower.includes('timeout') ||
     lower.includes('timed out') ||
     lower.includes('deadline has elapsed') ||
+    lower.includes('did not properly respond after a period of time') ||
+    /\bos error 10060\b/i.test(normalized) ||
     lower === 'offline' ||
     lower.includes('connection refused') ||
+    lower.includes('target machine actively refused it') ||
+    /\bos error 10061\b/i.test(normalized) ||
     lower.includes('connection reset') ||
+    lower.includes('forcibly closed by the remote host') ||
+    /\bos error 10054\b/i.test(normalized) ||
     lower.includes('broken pipe') ||
     lower.includes('unexpected eof') ||
     lower.includes('dns error') ||
@@ -440,6 +456,8 @@ export function formatUserErrorZh(
     lower.includes('no such host') ||
     lower.includes('socks') ||
     lower.includes('proxy connect') ||
+    lower.includes('proxy error') ||
+    lower.includes('error connecting to proxy') ||
     lower.includes('ws proxy') ||
     lower.includes('tunnel') ||
     /\bhttp\s*407\b/i.test(normalized) ||
@@ -452,7 +470,10 @@ export function formatUserErrorZh(
     lower.includes('service unavailable') ||
     lower.includes('gateway timeout') ||
     lower.includes('error trying to connect') ||
-    lower.includes('error sending request for url') ||
+    lower.includes('error sending request') ||
+    lower.includes('ws connect failed') ||
+    lower.includes('network is unreachable') ||
+    lower.includes('host is unreachable') ||
     lower.includes('direct ws connect failed') ||
     lower.includes('could not fetch a valid release json')
   ) {
@@ -462,6 +483,8 @@ export function formatUserErrorZh(
     if (
       lower.includes('socks') ||
       lower.includes('proxy connect') ||
+      lower.includes('proxy error') ||
+      lower.includes('error connecting to proxy') ||
       lower.includes('ws proxy') ||
       lower.includes('tunnel') ||
       /\bhttp\s*407\b/i.test(normalized) ||
@@ -469,7 +492,13 @@ export function formatUserErrorZh(
     ) {
       return '代理连接或握手失败，请检查「免梯网络」中的代理端口/节点，或切回「免梯直连优先」重试';
     }
-    if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline has elapsed')) {
+    if (
+      lower.includes('timeout') ||
+      lower.includes('timed out') ||
+      lower.includes('deadline has elapsed') ||
+      lower.includes('did not properly respond after a period of time') ||
+      /\bos error 10060\b/i.test(normalized)
+    ) {
       return usingProxy
         ? '网络请求超时，请检查本地代理端口、切换代理节点或切回「免梯直连优先」后重试'
         : '网络请求超时，请检查本机网络或在「免梯网络」开启代理后重试';
@@ -482,7 +511,13 @@ export function formatUserErrorZh(
     if (lower.includes('tls') || lower.includes('certificate') || lower.includes('ssl')) {
       return '安全连接 (TLS) 握手异常，请核对本机时间或更换代理节点后重试';
     }
-    if (lower.includes('connection reset') || lower.includes('broken pipe') || lower.includes('unexpected eof')) {
+    if (
+      lower.includes('connection reset') ||
+      lower.includes('forcibly closed by the remote host') ||
+      /\bos error 10054\b/i.test(normalized) ||
+      lower.includes('broken pipe') ||
+      lower.includes('unexpected eof')
+    ) {
       return usingProxy
         ? '网络连接意外中断，请检查本地代理节点稳定性或切回直连重试'
         : '网络连接意外中断，请检查本机网络或在「免梯网络」开启代理后重试';

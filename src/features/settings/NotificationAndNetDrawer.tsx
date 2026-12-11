@@ -108,6 +108,7 @@ interface DrawerProps {
   dbErrorSummary?: string | null;
   onRetryOpenDb?: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
+  onProxyReapplied?: () => void;
   bridge: BcmBridge;
   initialEndpoints?: EndpointHealth[];
   onEndpointsUpdated?: (next: EndpointHealth[]) => void;
@@ -115,6 +116,7 @@ interface DrawerProps {
   updateInfo?: AppUpdateInfo | null;
   appVersion?: string | null;
   checkingUpdate?: boolean;
+  backgroundCheckingUpdate?: boolean;
   installingUpdate?: boolean;
   updateProgress?: AppUpdateProgress | null;
   updateError?: string | null;
@@ -148,6 +150,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   dbErrorSummary = null,
   onRetryOpenDb,
   onSaveSettings,
+  onProxyReapplied,
   bridge,
   initialEndpoints,
   onEndpointsUpdated,
@@ -155,6 +158,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   updateInfo = null,
   appVersion = null,
   checkingUpdate = false,
+  backgroundCheckingUpdate = false,
   installingUpdate = false,
   updateProgress = null,
   updateError = null,
@@ -311,6 +315,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   }, [settings.proxy_mode]);
 
   useEffect(() => {
+    hasLocalProbeRef.current = false;
+  }, [settings.proxy_mode]);
+
+  useEffect(() => {
     if (
       !hasLocalProbeRef.current &&
       !proxySwitchPendingRef.current &&
@@ -332,6 +340,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   useEffect(() => {
     if (open) return;
+    hasLocalProbeRef.current = false;
     setFeedbackMsg(null);
     setTestingPersonalApi(false);
     setTestingCoinGlass(false);
@@ -1082,10 +1091,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
     setCustomProxyUrl(validation.url);
     const appliedFeedback = `已应用自定义代理：${redactProxyUrlUserinfo(validation.url)}`;
-    await applyProxyModeNonBlocking(
+    const appliedSameCustom =
+      latestSettingsRef.current.proxy_mode.kind === 'custom_proxy' &&
+      latestSettingsRef.current.proxy_mode.url.trim() === validation.url.trim();
+    const ok = await applyProxyModeNonBlocking(
       { kind: 'custom_proxy', url: validation.url },
       { successFeedback: appliedFeedback, autoProbe: true },
     );
+    if (ok && appliedSameCustom) {
+      onProxyReapplied?.();
+    }
   };
 
   const activeVoiceKind: ChannelKind =
@@ -1115,7 +1130,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
   const undecryptableSummary = summarizeUndecryptableKeys(secretStatus?.undecryptable_keys);
   const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
-  const safeReleaseUrl = normalizeTrustedReleaseUrl(updateInfo?.release_url);
+  const safeReleaseUrl = updateInfo
+    ? normalizeTrustedReleaseUrl(updateInfo.release_url)
+    : 'https://github.com/Aw999Lab/bcm-terminal/releases/latest';
   const isLatestVersionIgnored = Boolean(
     updateInfo?.update_available &&
       updateInfo.latest_version &&
@@ -2624,8 +2641,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               ) : (
                 <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12, lineHeight: 1.5 }}>
                   {updateInfo && !updateInfo.supported
-                    ? '当前运行环境（便携版 / Linux / 移动端 / 沙盒 / 浏览器预览）暂不支持端内自动安装，已自动检测新版并支持前往 GitHub Releases 下载覆盖升级，本地配置同样完整保留。'
-                    : checkingUpdate
+                    ? '当前已是最新版本（当前运行环境暂不支持端内自动安装，后续新版可点击下方按钮前往 GitHub Releases 下载覆盖升级，本地配置完整保留）。'
+                    : checkingUpdate || backgroundCheckingUpdate
                       ? '正在获取 GitHub Releases 最新安全版本信息...'
                       : !updateInfo
                         ? '尚未完成在线更新检查（可能处于试用预览模式或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
@@ -2706,7 +2723,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     lineHeight: 1.5,
                   }}
                 >
-                  <div>{formatUserErrorZh(updateError, { proxyMode: settings.proxy_mode })}</div>
+                  <div>{updateError}</div>
                   <div style={{ color: 'var(--color-TertiaryText)', marginTop: 4 }}>
                     兜底方案：若网络无法直连 GitHub，可在“免梯网络”配置自定义代理后重试，或直接前往 GitHub Releases 页面下载安装包覆盖安装。
                   </div>

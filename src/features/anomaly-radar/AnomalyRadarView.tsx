@@ -85,6 +85,7 @@ interface AnomalyRadarProps {
   getCachedDerivatives?: (sym: string) => { overview: DerivativesOverview; updatedAtMs: number } | undefined;
   onCacheDerivatives?: (sym: string, entry: { overview: DerivativesOverview; updatedAtMs: number }) => void;
   proxyMode?: ProxyMode;
+  cacheEpoch?: number;
   onOpenNetworkSettings?: () => void;
 }
 
@@ -929,6 +930,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   getCachedDerivatives,
   onCacheDerivatives,
   proxyMode,
+  cacheEpoch = 0,
   onOpenNetworkSettings,
 }: AnomalyRadarProps) {
   const proxyModeRef = useRef(proxyMode);
@@ -983,35 +985,43 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         : localWsStatus;
 
   useEffect(() => {
-    if (propWsStatus !== undefined || anomalyStore) return;
+    if (propWsStatus !== undefined) return;
+    if (anomalyStore && anomalyStream?.wsStatus != null) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void bridge
       .getAnomalyWsStatus?.()
       .then((status) => {
-        if (active && status) setLocalWsStatus(status);
+        if (!active || !status) return;
+        if (anomalyStore) {
+          anomalyStore.setWsStatus(status);
+        } else {
+          setLocalWsStatus(status);
+        }
       })
       .catch((err) => {
         console.warn('[bcm] getAnomalyWsStatus failed:', err);
       });
-    void bridge
-      .onAnomalyWsStatus?.((status) => {
-        if (active) setLocalWsStatus(status);
-      })
-      ?.then(
-        (fn) => {
-          if (!active) fn();
-          else unlisten = fn;
-        },
-        (err) => {
-          console.warn('[bcm] onAnomalyWsStatus subscribe failed:', err);
-        },
-      );
+    if (!anomalyStore) {
+      void bridge
+        .onAnomalyWsStatus?.((status) => {
+          if (active) setLocalWsStatus(status);
+        })
+        ?.then(
+          (fn) => {
+            if (!active) fn();
+            else unlisten = fn;
+          },
+          (err) => {
+            console.warn('[bcm] onAnomalyWsStatus subscribe failed:', err);
+          },
+        );
+    }
     return () => {
       active = false;
       unlisten?.();
     };
-  }, [bridge, propWsStatus, anomalyStore]);
+  }, [bridge, propWsStatus, anomalyStore, anomalyStream?.wsStatus]);
 
   const overview =
     overviewState && overviewState.symbol === symbol && overviewState.period === period
@@ -1139,7 +1149,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     }
   }, [overviewState, loadError, initialBtcOverview, symbol, period]);
 
+  const prevCacheEpochRef = useRef(cacheEpoch);
   useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    setLoadError(null);
+    void fetchOverview(symbol, period);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheEpoch]);
+
+  useEffect(() => {
+    if (!symbol || !period) return;
     const cached = getCachedDerivatives?.(anomalyDerivCacheKey(symbol, period));
     const fallbackBtc =
       !cached &&
