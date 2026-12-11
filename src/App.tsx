@@ -450,6 +450,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [lazyResetSeq, setLazyResetSeq] = useState(0);
   const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
   const [onlineResyncSeq, setOnlineResyncSeq] = useState(0);
+  const [isOffline, setIsOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+  const [wsSubscribeFailures, setWsSubscribeFailures] = useState<string[]>([]);
   const lastResumeSyncAtRef = useRef(Date.now());
   const isMountedRef = useRef(true);
   const settingsDirtyRef = useRef(false);
@@ -516,6 +520,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const updateCheckSeqRef = useRef(0);
   const manualUpdateCheckSeqRef = useRef(0);
   const checkingUpdateInFlightRef = useRef(false);
+  const initialUpdateCheckFailedRef = useRef(false);
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
     explicitDemo: boolean;
@@ -961,6 +966,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenUpdateProgress: (() => void) | undefined;
     let endpointRefreshTimer: number | undefined;
     let endpointPeriodicTimer: number | undefined;
+    setWsSubscribeFailures([]);
+    const recordListenFailure = (label: string, err: unknown) => {
+      console.warn(`[bcm] ${label} subscribe failed:`, err);
+      if (!mounted) return;
+      setWsSubscribeFailures((prev) => (prev.includes(label) ? prev : [...prev, label]));
+    };
 
     void loadSettingsFromBridge();
 
@@ -1012,7 +1023,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenTicks = fn;
         },
         (err) => {
-          console.warn('[bcm] onTickerBatch subscribe failed:', err);
+          recordListenFailure('实时行情推送', err);
         },
       );
 
@@ -1044,7 +1055,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenAlerts = fn;
         },
         (err) => {
-          console.warn('[bcm] onAlertEvent subscribe failed:', err);
+          recordListenFailure('告警事件推送', err);
         },
       );
 
@@ -1076,7 +1087,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSilentAlerts = fn;
         },
         (err) => {
-          console.warn('[bcm] onAlertToastSilentUpdate subscribe failed:', err);
+          recordListenFailure('静默告警更新', err);
         },
       );
 
@@ -1098,7 +1109,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSnapshots = fn;
         },
         (err) => {
-          console.warn('[bcm] onTraderSnapshotUpdated subscribe failed:', err);
+          recordListenFailure('带单员快照推送', err);
         },
       );
 
@@ -1155,7 +1166,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenPositionDeltas = fn;
         },
         (err) => {
-          console.warn('[bcm] onTraderPositionsDelta subscribe failed:', err);
+          recordListenFailure('带单员持仓增量', err);
         },
       );
 
@@ -1181,7 +1192,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenElf = fn;
         },
         (err) => {
-          console.warn('[bcm] onElfAnomalyEvent subscribe failed:', err);
+          recordListenFailure('短线精灵异动', err);
         },
       );
 
@@ -1205,7 +1216,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenLiq = fn;
         },
         (err) => {
-          console.warn('[bcm] onLiquidationTick subscribe failed:', err);
+          recordListenFailure('全网爆仓流', err);
         },
       );
 
@@ -1220,7 +1231,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenAnomalyWsStatus = fn;
         },
         (err) => {
-          console.warn('[bcm] onAnomalyWsStatus subscribe failed:', err);
+          recordListenFailure('异动通道状态', err);
         },
       );
 
@@ -1247,7 +1258,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenDeriv = fn;
         },
         (err) => {
-          console.warn('[bcm] onDerivativesOverviewUpdated subscribe failed:', err);
+          recordListenFailure('衍生品指标推送', err);
         },
       );
 
@@ -1262,7 +1273,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSquarePost = fn;
         },
         (err) => {
-          console.warn('[bcm] onSquareNewPost subscribe failed:', err);
+          recordListenFailure('币安广场动态', err);
         },
       );
 
@@ -1277,7 +1288,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenUpdateProgress = fn;
         },
         (err) => {
-          console.warn('[bcm] onAppUpdateProgress subscribe failed:', err);
+          recordListenFailure('更新下载进度', err);
         },
       );
 
@@ -1318,10 +1329,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             .checkAppUpdate()
             .then((info) => {
               if (!mounted || seq !== updateCheckSeqRef.current) return;
+              initialUpdateCheckFailedRef.current = false;
               setUpdateInfo(info);
             })
             .catch((err) => {
               console.warn('[bcm] background checkAppUpdate failed:', err);
+              if (mounted) initialUpdateCheckFailedRef.current = true;
             })
             .finally(() => {
               if (mounted && seq === updateCheckSeqRef.current) {
@@ -1341,10 +1354,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .checkAppUpdate()
           .then((info) => {
             if (!mounted || seq !== updateCheckSeqRef.current) return;
+            initialUpdateCheckFailedRef.current = false;
             setUpdateInfo(info);
           })
           .catch((err) => {
             console.warn('[bcm] background checkAppUpdate fallback failed:', err);
+            if (mounted) initialUpdateCheckFailedRef.current = true;
           })
           .finally(() => {
             if (mounted && seq === updateCheckSeqRef.current) {
@@ -1408,6 +1423,59 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       if (forceImmediate) {
         invalidateCoalescedBridge(bridge);
         void loadStartupPersistedLists();
+        const resyncBtcEpoch = btcDerivEpochRef.current;
+        void bridge
+          .getDerivativesOverview('BTCUSDT', '5m', true)
+          .then((btcOv) => {
+            if (isMountedRef.current && btcOv && btcDerivEpochRef.current === resyncBtcEpoch) {
+              const resyncNow = Date.now();
+              setLruMapEntry(
+                futuresDerivCacheRef.current,
+                'BTCUSDT',
+                { overview: btcOv, updatedAtMs: resyncNow },
+                MAX_FUTURES_DERIV_CACHE_ENTRIES,
+              );
+              setBtcDerivatives(btcOv);
+              setBtcDerivativesUpdatedAtMs(resyncNow);
+            }
+          })
+          .catch((err) => {
+            console.warn('[bcm] online resync getDerivativesOverview failed:', err);
+          });
+        void bridge
+          .getAnomalyWsStatus?.()
+          .then((status) => {
+            if (isMountedRef.current && status) {
+              anomalyStore.setWsStatus(status);
+            }
+          })
+          .catch((err) => {
+            console.warn('[bcm] online resync getAnomalyWsStatus failed:', err);
+          });
+        if (
+          initialUpdateCheckFailedRef.current &&
+          !runtimeProfileRef.current.sandbox &&
+          !checkingUpdateInFlightRef.current
+        ) {
+          const seq = ++updateCheckSeqRef.current;
+          setBackgroundCheckingUpdate(true);
+          void bridge
+            .checkAppUpdate()
+            .then((info) => {
+              if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
+              initialUpdateCheckFailedRef.current = false;
+              setUpdateInfo(info);
+              setUpdateError(null);
+            })
+            .catch((err) => {
+              console.warn('[bcm] online resync checkAppUpdate failed:', err);
+            })
+            .finally(() => {
+              if (isMountedRef.current && seq === updateCheckSeqRef.current) {
+                setBackgroundCheckingUpdate(false);
+              }
+            });
+        }
         setOnlineResyncSeq((n) => n + 1);
         return;
       }
@@ -1447,17 +1515,23 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       triggerResumeResync(false);
     };
     const onOnline = () => {
+      setIsOffline(false);
       triggerResumeResync(true);
+    };
+    const onOffline = () => {
+      setIsOffline(true);
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
-  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists]);
+  }, [anomalyStore, bridge, loadSettingsFromBridge, loadStartupPersistedLists]);
 
   useEffect(() => {
     const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
@@ -1516,10 +1590,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     try {
       const info = await bridge.checkAppUpdate();
       if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
+      initialUpdateCheckFailedRef.current = false;
       setUpdateInfo(info);
     } catch (err) {
       if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
-      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
+      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }));
     } finally {
       if (manualSeq === manualUpdateCheckSeqRef.current) {
         checkingUpdateInFlightRef.current = false;
@@ -1597,6 +1672,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               .checkAppUpdate()
               .then((info) => {
                 if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
+                  initialUpdateCheckFailedRef.current = false;
                   setUpdateInfo(info);
                   setUpdateError(null);
                 }
@@ -1604,7 +1680,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               .catch((err) => {
                 console.warn('[bcm] proxy-switch checkAppUpdate failed:', err);
                 if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
-                  setUpdateError(formatUserErrorZh(err, { proxyMode: next.proxy_mode }));
+                  setUpdateError(formatUserErrorZh(err, { proxyMode: next.proxy_mode, source: 'github' }));
                 }
               })
               .finally(() => {
@@ -1784,7 +1860,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         setUpdateNotice('已启动安装程序，请按系统提示完成更新；若已取消安装或被拦截，可随时点击重试');
       }
     } catch (err) {
-      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
+      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode, source: 'github' }));
       setInstallingUpdate(false);
       setUpdateProgress(null);
     }
@@ -2153,7 +2229,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 alignItems: 'center',
                 gap: 5,
                 color:
-                  netSummary.status === 'down'
+                  isOffline || netSummary.status === 'down'
                     ? 'var(--color-Sell)'
                     : netSummary.status === 'switching' || netSummary.status === 'probing'
                       ? 'var(--color-PrimaryYellow)'
@@ -2164,11 +2240,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             >
               <span>●</span>
               <span>
-                {netSummary.status === 'down'
-                  ? '网络异常'
-                  : netSummary.bestHealthy && netSummary.bestHealthy.latency_ms !== null
-                    ? `${netSummary.bestHealthy.via_proxy ? '代理' : '直连'} ${netSummary.bestHealthy.latency_ms}ms`
-                    : netSummary.proxyModeLabel}
+                {isOffline
+                  ? '网络已离线'
+                  : netSummary.status === 'down'
+                    ? '网络异常'
+                    : netSummary.bestHealthy && netSummary.bestHealthy.latency_ms !== null
+                      ? `${netSummary.bestHealthy.via_proxy ? '代理' : '直连'} ${netSummary.bestHealthy.latency_ms}ms`
+                      : netSummary.proxyModeLabel}
               </span>
             </button>
           )}
@@ -2325,6 +2403,64 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         </div>
       )}
 
+      {isOffline && (
+        <div
+          role="status"
+          data-testid="network-offline-banner"
+          style={{
+            padding: '8px 16px',
+            background: 'var(--color-DepthSellBg)',
+            borderBottom: '1px solid var(--color-Line)',
+            color: 'var(--color-Sell)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>当前网络已离线，实时行情与推送已暂停（网络恢复后将自动重连刷新）</span>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => openDrawer('network')}
+          >
+            打开免梯网络
+          </button>
+        </div>
+      )}
+
+      {wsSubscribeFailures.length > 0 && (
+        <div
+          role="status"
+          data-testid="ws-subscribe-warning-banner"
+          style={{
+            padding: '8px 16px',
+            background: 'rgba(240, 185, 11, 0.12)',
+            borderBottom: '1px solid var(--color-Line)',
+            color: 'var(--color-PrimaryYellow)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>
+            部分实时推送通道订阅失败（{wsSubscribeFailures.join('、')}），实时数据可能无法自动更新
+          </span>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => setWsSubscribeFailures([])}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {themePersistWarning && (
         <div
           role="alert"
@@ -2396,6 +2532,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             onlineResyncSeq={onlineResyncSeq}
             cacheEpoch={proxyCacheEpoch}
             personalApiEpoch={personalApiEpoch}
+            isOffline={isOffline}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -2568,7 +2705,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 title="点击打开免梯网络诊断节点健康度"
                 onClick={() => openDrawer('network')}
               >
-                {netSummary.status === 'switching' ? (
+                {isOffline ? (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-Sell)' }}>
+                    ● 网络已离线（等待恢复连接后自动重连）
+                  </span>
+                ) : netSummary.status === 'switching' ? (
                   <span className="bn-footer-status-text" style={{ color: 'var(--color-PrimaryYellow)' }}>
                     ● 网络策略切换重测中...
                   </span>

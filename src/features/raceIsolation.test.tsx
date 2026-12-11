@@ -379,7 +379,8 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
     });
     expect(screen.queryByText('95,010.0')).not.toBeInTheDocument();
     expect(screen.queryByText(/97,960/)).not.toBeInTheDocument();
-    expect(screen.getByText(/等待 BADCOIN 实时盘口深度/)).toBeInTheDocument();
+    expect(screen.queryByText(/等待 BADCOIN 实时盘口深度/)).not.toBeInTheDocument();
+    expect(screen.getByText(/BADCOIN 盘口深度加载失败/)).toBeInTheDocument();
   });
 
   it('prevents CopyTradingView flash-back to lobby and error bleed on rapid A -> Back -> uncached B', async () => {

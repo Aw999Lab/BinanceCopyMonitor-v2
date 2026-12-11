@@ -2875,7 +2875,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('鎏渊')).toBeInTheDocument();
     vi.mocked(bridge.queryCopyLobby).mockRejectedValueOnce(new Error('Lobby offline'));
     await user.click(screen.getByRole('button', { name: '刷新榜单' }));
-    expect(await screen.findByText(/大厅加载异常：.*Lobby offline/)).toBeInTheDocument();
+    expect(await screen.findByText(/大厅加载异常：.*当前网络离线/)).toBeInTheDocument();
     expect(screen.getByText('鎏渊')).toBeInTheDocument();
 
     // Switching to non-default filter (7D) must NOT leak cached 30D-PNL cards when rejected

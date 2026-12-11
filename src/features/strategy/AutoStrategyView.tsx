@@ -1111,6 +1111,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           <LazyMemeRadarTab
             bridge={bridge}
             proxyMode={proxyMode}
+            cacheEpoch={cacheEpoch}
             initialCache={memeCache}
             onCacheUpdate={setMemeCache}
             onOpenNetworkSettings={onOpenNetworkSettings}

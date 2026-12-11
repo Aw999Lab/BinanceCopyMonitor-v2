@@ -58,7 +58,7 @@ describe('formatZh localization helpers (#145)', () => {
     expect(formatUserErrorZh('Testnet 连通失败: Testnet HTTP 401: Invalid API-key')).toContain(
       '请核对测试网 API Key/Secret',
     );
-    expect(formatUserErrorZh('Lobby offline')).toBe('Lobby offline');
+    expect(formatUserErrorZh('Lobby offline')).toContain('离线');
   });
 
   it('adapts HTTP 451 / 403 and AllEndpointsFailed guidance to active proxyMode (#190)', () => {
@@ -316,5 +316,49 @@ describe('formatZh localization helpers (#145)', () => {
         proxyMode: directMode,
       }),
     ).toContain('网络传输异常');
+  });
+
+  it('translates offline substrings, WebView/Node error codes, chunk failures, bare 418/429, mid-string 403, and source-aware 429 (#577)', () => {
+    const directMode = { kind: 'direct_first_auto' } as const;
+
+    expect(formatUserErrorZh('offline')).toContain('离线');
+    expect(formatUserErrorZh('Lobby offline')).toContain('离线');
+    expect(formatUserErrorZh('ERR_INTERNET_DISCONNECTED')).toContain('离线');
+    expect(formatUserErrorZh('net::ERR_NETWORK_CHANGED')).toContain('网络');
+    expect(formatUserErrorZh('ECONNREFUSED 127.0.0.1:7890', { proxyMode: directMode })).toContain('无法建立网络连接');
+    expect(formatUserErrorZh('read ECONNRESET')).toContain('网络连接意外中断');
+    expect(formatUserErrorZh('connect ETIMEDOUT 1.2.3.4:443')).toContain('网络请求超时');
+    expect(formatUserErrorZh('getaddrinfo ENOTFOUND fapi.binance.com')).toContain('域名解析失败');
+    expect(formatUserErrorZh('TypeError: Failed to fetch')).toContain('网络请求失败');
+    expect(
+      formatUserErrorZh('Failed to fetch dynamically imported module: https://example.com/chunk.js'),
+    ).toContain('页面模块加载失败');
+
+    expect(formatUserErrorZh('418')).toContain('418');
+    expect(formatUserErrorZh('418')).toContain('冷却封禁');
+    expect(formatUserErrorZh('Download request failed with status: 403 Forbidden')).toContain('403');
+    expect(formatUserErrorZh('Request failed: 403 Forbidden')).toContain('403');
+
+    // Source-aware 429: avoid misleading "币安接口" on non-Binance/generic 429 errors
+    const generic429 = formatUserErrorZh('429 Too Many Requests');
+    expect(generic429).toContain('请求过于频繁');
+    expect(generic429).not.toContain('币安接口');
+
+    const github429 = formatUserErrorZh('429 Too Many Requests', { source: 'github' });
+    expect(github429).toContain('GitHub');
+    expect(github429).not.toContain('币安接口');
+
+    const onchain429 = formatUserErrorZh('429 Too Many Requests', { source: 'onchain' });
+    expect(onchain429).toContain('链上');
+    expect(onchain429).not.toContain('币安接口');
+
+    const notify429 = formatUserErrorZh('429 Too Many Requests', { source: 'notify' });
+    expect(notify429).toContain('通知服务');
+    expect(notify429).not.toContain('币安接口');
+
+    const binance429 = formatUserErrorZh('429 Too Many Requests', { symbol: 'BTCUSDT' });
+    expect(binance429).toContain('币安接口请求过于频繁');
+
+    expect(formatUserErrorZh('DexScreener 限流 429')).toBe('DexScreener 限流 429');
   });
 });

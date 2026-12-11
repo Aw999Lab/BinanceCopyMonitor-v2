@@ -73,6 +73,8 @@ export function sanitizeUiErrorText(raw: string): string {
   return out;
 }
 
+export type ErrorSourceKind = 'binance' | 'github' | 'onchain' | 'notify' | 'generic';
+
 /**
  * Translates raw English transport/endpoint/notification/updater errors into actionable
  * Simplified Chinese guidance while preserving already-localized Chinese messages.
@@ -84,6 +86,7 @@ export function formatUserErrorZh(
     symbol?: string;
     inNetworkDrawer?: boolean;
     viaProxyFallback?: boolean;
+    source?: ErrorSourceKind;
   },
 ): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ''))
@@ -104,6 +107,23 @@ export function formatUserErrorZh(
     normalized.startsWith('Testnet 连通失败：') ||
     normalized.startsWith('Testnet 请求失败:') ||
     normalized.startsWith('Testnet 请求失败：');
+  const isCoinGlassError = normalized.startsWith('CoinGlass ');
+
+  const inferredSource: ErrorSourceKind =
+    options?.source ??
+    (options?.symbol ||
+    normalized.includes('90801003') ||
+    /(?:binance|币安|fapi|bapi)/i.test(normalized)
+      ? 'binance'
+      : /(?:github|download request failed|release json|updater)/i.test(normalized)
+        ? 'github'
+        : /(?:dexscreener|geckoterminal|onchain|jupiter|birdeye|链上|金狗)/i.test(normalized)
+          ? 'onchain'
+          : /(?:feishu|飞书|pushplus|wxpusher|ntfy|miaotixing|喵提醒|通知服务|webhook)/i.test(
+                normalized,
+              )
+            ? 'notify'
+            : 'generic');
 
   if (
     !isTestnetError &&
@@ -142,10 +162,33 @@ export function formatUserErrorZh(
       : '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试';
   }
 
+  const has403 =
+    /\bHTTP(?:\/[\d.]+)?\s*403\b/i.test(normalized) ||
+    /\b403\s+Forbidden\b/i.test(normalized) ||
+    /\b(?:status|code)\s*[:=]?\s*403\b/i.test(normalized) ||
+    /^403$/i.test(normalized);
+  if (!isTestnetError && !isCoinGlassError && has403) {
+    if (inferredSource === 'github') {
+      return 'GitHub 更新服务访问受限（HTTP 403），可在「免梯网络」开启代理或稍后重试';
+    }
+    if (inferredSource === 'onchain') {
+      return '链上数据接口访问受限（HTTP 403），请切换代理节点或稍后重试';
+    }
+    if (inferredSource === 'notify') {
+      return '通知服务鉴权或权限受限（HTTP 403），请核对 Webhook 或令牌配置';
+    }
+  }
+
   const regionMatch =
-    normalized.match(/region or firewall blocked:\s*HTTP\s*(\d+)/i) ??
-    normalized.match(/当前节点受地区或防火墙限制（HTTP\s*(\d+)）/) ??
-    normalized.match(/^HTTP\s*(451|403)\b/i);
+    !isTestnetError && !isCoinGlassError
+      ? (normalized.match(/region or firewall blocked:\s*HTTP\s*(\d+)/i) ??
+        normalized.match(/当前节点受地区或防火墙限制（HTTP\s*(\d+)）/) ??
+        normalized.match(/\bHTTP(?:\/[\d.]+)?\s*(451|403)\b/i) ??
+        normalized.match(/\b(?:status|code)\s*[:=]?\s*(451|403)\b/i) ??
+        normalized.match(/\b(403)\s+Forbidden\b/i) ??
+        normalized.match(/\b(451)\s+Unavailable/i) ??
+        normalized.match(/^(451|403)$/i))
+      : null;
   if (regionMatch) {
     const code = regionMatch[1];
     if (usingProxy) {
@@ -160,7 +203,15 @@ export function formatUserErrorZh(
     return `当前节点受地区或防火墙限制（HTTP ${code}）：出口所在地区受限，系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理（建议新加坡/日本/香港等非受限节点）`;
   }
 
-  if (lower.includes('ip banned') || /http\s*418\b/i.test(normalized)) {
+  if (
+    !isTestnetError &&
+    !isCoinGlassError &&
+    (lower.includes('ip banned') ||
+      /\bhttp(?:\/[\d.]+)?\s*418\b/i.test(normalized) ||
+      /\b(?:status|code|error)\s*[:=]?\s*418\b/i.test(normalized) ||
+      /^418(?:\s|$|[:：,，.。])/i.test(normalized) ||
+      /\b418\s*(?:i'?m a teapot|teapot|ip\s*ban|banned)/i.test(normalized))
+  ) {
     if (
       normalized.includes('冷却封禁') ||
       normalized.includes('临时冷却') ||
@@ -171,11 +222,37 @@ export function formatUserErrorZh(
     return '当前出口 IP 触发币安冷却封禁（HTTP 418），请等待冷却结束或切换代理节点';
   }
 
-  if (lower.includes('rate limited') || /\bhttp\s*429\b/i.test(normalized) || normalized.includes('90801003')) {
-    if (normalized.includes('请求过于频繁') || normalized.includes('触发限流')) {
+  if (
+    !isTestnetError &&
+    !isCoinGlassError &&
+    (lower.includes('rate limited') ||
+      lower.includes('too many requests') ||
+      /\bhttp(?:\/[\d.]+)?\s*429\b/i.test(normalized) ||
+      /\b(?:status|code|error)\s*[:=]?\s*429\b/i.test(normalized) ||
+      /^429(?:\s|$|[:：,，.。])/i.test(normalized) ||
+      /\b429\s*(?:too many|rate\s*limit)/i.test(normalized) ||
+      normalized.includes('90801003'))
+  ) {
+    if (
+      normalized.includes('请求过于频繁') ||
+      normalized.includes('触发限流') ||
+      normalized.includes('限流')
+    ) {
       return normalized;
     }
-    return '币安接口请求过于频繁，系统将自动退避重试';
+    if (inferredSource === 'github') {
+      return 'GitHub 接口请求过于频繁（HTTP 429），请稍后再试';
+    }
+    if (inferredSource === 'onchain') {
+      return '链上行情接口请求过于频繁（HTTP 429），请稍后重试';
+    }
+    if (inferredSource === 'notify') {
+      return '通知服务请求过于频繁（HTTP 429），请稍后重试';
+    }
+    if (inferredSource === 'binance') {
+      return '币安接口请求过于频繁，系统将自动退避重试';
+    }
+    return '接口请求过于频繁（HTTP 429），系统将自动退避重试';
   }
 
   if (lower.includes('binance business busy') || normalized.includes('11012005')) {
@@ -437,27 +514,52 @@ export function formatUserErrorZh(
   }
 
   if (
+    lower.includes('failed to fetch dynamically imported module') ||
+    lower.includes('importing a module script failed') ||
+    lower.includes('chunkloaderror') ||
+    /loading (?:css )?chunk\b.*\bfailed/i.test(normalized) ||
+    lower.includes('unable to preload css')
+  ) {
+    return '页面模块加载失败（弱网或版本资源更新中），请点击「重试恢复」或刷新页面';
+  }
+
+  if (
     lower.includes('timeout') ||
     lower.includes('timed out') ||
+    lower.includes('etimedout') ||
+    lower.includes('err_connection_timed_out') ||
     lower.includes('deadline has elapsed') ||
     lower.includes('did not properly respond after a period of time') ||
     /\bos error 10060\b/i.test(normalized) ||
-    lower === 'offline' ||
+    /\boffline\b/i.test(normalized) ||
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('err_network_changed') ||
     lower.includes('connection refused') ||
+    lower.includes('econnrefused') ||
+    lower.includes('err_connection_refused') ||
     lower.includes('target machine actively refused it') ||
     /\bos error 10061\b/i.test(normalized) ||
     lower.includes('connection reset') ||
+    lower.includes('econnreset') ||
+    lower.includes('err_connection_reset') ||
+    lower.includes('err_connection_aborted') ||
+    lower.includes('err_connection_closed') ||
     lower.includes('forcibly closed by the remote host') ||
     /\bos error 10054\b/i.test(normalized) ||
     lower.includes('broken pipe') ||
+    lower.includes('epipe') ||
     lower.includes('unexpected eof') ||
     lower.includes('dns error') ||
+    lower.includes('enotfound') ||
+    lower.includes('eai_again') ||
+    lower.includes('err_name_not_resolved') ||
     lower.includes('failed to lookup address') ||
     lower.includes('no such host') ||
     lower.includes('socks') ||
     lower.includes('proxy connect') ||
     lower.includes('proxy error') ||
     lower.includes('error connecting to proxy') ||
+    lower.includes('err_proxy_connection_failed') ||
     lower.includes('ws proxy') ||
     lower.includes('tunnel') ||
     /\bhttp\s*407\b/i.test(normalized) ||
@@ -474,17 +576,32 @@ export function formatUserErrorZh(
     lower.includes('ws connect failed') ||
     lower.includes('network is unreachable') ||
     lower.includes('host is unreachable') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('enetunreach') ||
+    lower.includes('err_address_unreachable') ||
+    lower.includes('err_failed') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror when attempting to fetch resource') ||
+    lower.includes('load failed') ||
+    lower.includes('fetch failed') ||
     lower.includes('direct ws connect failed') ||
     lower.includes('could not fetch a valid release json')
   ) {
     if (lower.includes('release json')) {
       return '无法获取有效的版本更新清单，可在「免梯网络」配置代理后重试';
     }
+    if (/\boffline\b/i.test(normalized) || lower.includes('err_internet_disconnected')) {
+      return '当前网络离线，请检查网络连接或开启代理后重试';
+    }
+    if (lower.includes('err_network_changed')) {
+      return '网络连接发生切换或波动，请稍后重试';
+    }
     if (
       lower.includes('socks') ||
       lower.includes('proxy connect') ||
       lower.includes('proxy error') ||
       lower.includes('error connecting to proxy') ||
+      lower.includes('err_proxy_connection_failed') ||
       lower.includes('ws proxy') ||
       lower.includes('tunnel') ||
       /\bhttp\s*407\b/i.test(normalized) ||
@@ -495,6 +612,8 @@ export function formatUserErrorZh(
     if (
       lower.includes('timeout') ||
       lower.includes('timed out') ||
+      lower.includes('etimedout') ||
+      lower.includes('err_connection_timed_out') ||
       lower.includes('deadline has elapsed') ||
       lower.includes('did not properly respond after a period of time') ||
       /\bos error 10060\b/i.test(normalized)
@@ -503,7 +622,14 @@ export function formatUserErrorZh(
         ? '网络请求超时，请检查本地代理端口、切换代理节点或切回「免梯直连优先」后重试'
         : '网络请求超时，请检查本机网络或在「免梯网络」开启代理后重试';
     }
-    if (lower.includes('dns error') || lower.includes('failed to lookup address') || lower.includes('no such host')) {
+    if (
+      lower.includes('dns error') ||
+      lower.includes('enotfound') ||
+      lower.includes('eai_again') ||
+      lower.includes('err_name_not_resolved') ||
+      lower.includes('failed to lookup address') ||
+      lower.includes('no such host')
+    ) {
       return usingProxy
         ? '域名解析失败，请检查代理节点状态或切回「免梯直连优先」后重试'
         : '域名解析失败，请检查本机网络 DNS 或在「免梯网络」开启代理后重试';
@@ -513,9 +639,14 @@ export function formatUserErrorZh(
     }
     if (
       lower.includes('connection reset') ||
+      lower.includes('econnreset') ||
+      lower.includes('err_connection_reset') ||
+      lower.includes('err_connection_aborted') ||
+      lower.includes('err_connection_closed') ||
       lower.includes('forcibly closed by the remote host') ||
       /\bos error 10054\b/i.test(normalized) ||
       lower.includes('broken pipe') ||
+      lower.includes('epipe') ||
       lower.includes('unexpected eof')
     ) {
       return usingProxy
@@ -530,8 +661,15 @@ export function formatUserErrorZh(
     ) {
       return '服务端暂时异常（HTTP 5xx），请稍后重试或切换代理节点';
     }
-    if (lower === 'offline') {
-      return '当前网络离线，请检查网络连接或开启代理后重试';
+    if (
+      lower.includes('failed to fetch') ||
+      lower.includes('networkerror when attempting to fetch resource') ||
+      lower.includes('load failed') ||
+      lower.includes('fetch failed')
+    ) {
+      return usingProxy
+        ? '网络请求失败，请检查本地代理连接或切回「免梯直连优先」后重试'
+        : '网络请求失败，请检查本机网络连接或在「免梯网络」开启代理后重试';
     }
     return usingProxy
       ? '无法建立网络连接，请检查「免梯网络」代理端口或切回直连后重试'

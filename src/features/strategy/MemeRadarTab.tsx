@@ -34,6 +34,7 @@ const MEME_STATE_CACHE_TTL_MS = 30_000;
 interface MemeRadarTabProps {
   bridge: BcmBridge;
   proxyMode?: ProxyMode;
+  cacheEpoch?: number;
   initialCache?: MemeRadarViewCache;
   onCacheUpdate?: (cache: MemeRadarViewCache) => void;
   onOpenNetworkSettings?: () => void;
@@ -139,6 +140,7 @@ function formatChainDisplay(chain: string): string {
 export function MemeRadarTab({
   bridge,
   proxyMode,
+  cacheEpoch = 0,
   initialCache,
   onCacheUpdate,
   onOpenNetworkSettings,
@@ -240,7 +242,7 @@ export function MemeRadarTab({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      const msg = `加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
+      const msg = `加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current, source: 'onchain' })}`;
       setLoadError(msg);
       setErrorMsg(msg);
     }
@@ -278,6 +280,13 @@ export function MemeRadarTab({
         },
         (err) => {
           console.warn('[bcm] onMemeRadarUpdated subscribe failed:', err);
+          if (mounted) {
+            setErrorMsg(
+              (prev) =>
+                prev ??
+                `金狗雷达实时推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current, source: 'onchain' })}`,
+            );
+          }
         },
       );
 
@@ -292,6 +301,15 @@ export function MemeRadarTab({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
+
+  const prevCacheEpochRef = useRef(cacheEpoch);
+  useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    updatedAtMsRef.current = 0;
+    void loadRadarState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheEpoch]);
 
   const handleScanNow = async () => {
     if (scanning) return;
@@ -328,7 +346,7 @@ export function MemeRadarTab({
       setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
     } catch (err) {
       if (!mountedRef.current || seq !== scanSeqRef.current) return;
-      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode })}`);
+      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -440,7 +458,7 @@ export function MemeRadarTab({
       setStatusMsg('链上 P 小将扫链与风控配置已保存');
     } catch (err) {
       if (!mountedRef.current || seq !== configSeqRef.current) return;
-      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err, { proxyMode })}`);
+      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -476,7 +494,7 @@ export function MemeRadarTab({
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode })}`);
+      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -523,7 +541,7 @@ export function MemeRadarTab({
       setStatusMsg(`已模拟卖出 ${symbol}`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode })}`);
+      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -569,7 +587,7 @@ export function MemeRadarTab({
       setStatusMsg(`链上金狗模拟盘已重置为 ${parsedCap} USDT`);
     } catch (err) {
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
-      setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode })}`);
+      setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode, source: 'onchain' })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -653,7 +671,7 @@ export function MemeRadarTab({
           copyErrorMsg ??
           errorMsg ??
           (radarState?.last_error
-            ? formatUserErrorZh(radarState.last_error, { proxyMode })
+            ? formatUserErrorZh(radarState.last_error, { proxyMode, source: 'onchain' })
             : null);
         if (!displayError) return null;
         return (

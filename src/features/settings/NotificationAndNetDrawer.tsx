@@ -268,6 +268,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const savingProxyRef = useRef(false);
   const proxySwitchPendingRef = useRef(false);
   const probeSeqRef = useRef(0);
+  const autoProbeInFlightSeqRef = useRef(0);
   const settingsSaveSeqRef = useRef(0);
   const proxySaveSeqRef = useRef(0);
   const secretActionSeqRef = useRef(0);
@@ -367,6 +368,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     testingCoinGlassRef.current = false;
     personalApiTestSeqRef.current += 1;
     cgTestSeqRef.current += 1;
+    if (
+      !savingProxyRef.current &&
+      !proxySwitchPendingRef.current &&
+      autoProbeInFlightSeqRef.current === 0
+    ) {
+      probeSeqRef.current += 1;
+    }
+    probingRef.current = false;
+    setProbing(false);
     mobileActionPendingRef.current = false;
     setCustomProxyDraftSelected(false);
     if (latestSettingsRef.current.proxy_mode.kind === 'custom_proxy') {
@@ -916,7 +926,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               : kind === 'NtfyPush'
                 ? s.ntfy_enabled
                 : s.voice_phone_enabled;
-      const msg = formatUserErrorZh(res.message, { proxyMode: s.proxy_mode });
+      const msg = formatUserErrorZh(res.message, { proxyMode: s.proxy_mode, source: 'notify' });
       setFeedbackMsg(
         channelEnabled
           ? msg
@@ -925,7 +935,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== testChannelSeqRef.current) return;
       setFeedbackMsg(
-        `通道测试失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+        `通道测试失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode, source: 'notify' })}`,
       );
     }
   };
@@ -979,14 +989,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     onProxySwitchingChange?.(switching);
   };
 
-  const handleProbe = async (options?: { successFeedback?: string | null }) => {
+  const handleProbe = async (options?: { successFeedback?: string | null; autoProbe?: boolean }) => {
     if (probingRef.current) return;
+    const isAutoProbe = Boolean(options?.autoProbe);
+    const epoch = openEpochRef.current;
     const seq = ++probeSeqRef.current;
+    if (isAutoProbe) {
+      autoProbeInFlightSeqRef.current = seq;
+    }
     probingRef.current = true;
     setProbing(true);
     try {
       const report = await bridge.probeEndpoints();
-      if (seq !== probeSeqRef.current) return;
+      const canApply = isAutoProbe
+        ? isMountedRef.current && seq === probeSeqRef.current
+        : isDrawerEpochActive(epoch) && seq === probeSeqRef.current;
+      if (!canApply) return;
       const sorted = sortEndpointsStable(report);
       hasLocalProbeRef.current = true;
       setEndpoints(sorted);
@@ -994,28 +1012,41 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (!savingProxyRef.current) {
         setProxySwitchState(false);
       }
-      if (options && 'successFeedback' in options) {
-        setFeedbackMsg(options.successFeedback ?? null);
-      } else if (hasUnappliedCustomProxy) {
-        setFeedbackMsg(
-          `自定义代理尚未点击「应用」，本次测速仍沿用当前已生效策略（${activeProxyLabel}）；如需测速新代理地址，请先点击「应用」`,
-        );
-      } else {
-        setFeedbackMsg(null);
+      if (isDrawerEpochActive(epoch)) {
+        if (options && 'successFeedback' in options) {
+          setFeedbackMsg(options.successFeedback ?? null);
+        } else if (hasUnappliedCustomProxy) {
+          setFeedbackMsg(
+            `自定义代理尚未点击「应用」，本次测速仍沿用当前已生效策略（${activeProxyLabel}）；如需测速新代理地址，请先点击「应用」`,
+          );
+        } else {
+          setFeedbackMsg(null);
+        }
       }
     } catch (err) {
-      if (seq !== probeSeqRef.current) return;
+      const canApply = isAutoProbe
+        ? isMountedRef.current && seq === probeSeqRef.current
+        : isDrawerEpochActive(epoch) && seq === probeSeqRef.current;
+      if (!canApply) return;
       if (!savingProxyRef.current) {
         setProxySwitchState(false);
       }
-      const errPrefix = options?.successFeedback
-        ? `${options.successFeedback}，但节点测速失败`
-        : '节点测速失败';
-      setFeedbackMsg(
-        `${errPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
-      );
+      if (isDrawerEpochActive(epoch)) {
+        const errPrefix = options?.successFeedback
+          ? `${options.successFeedback}，但节点测速失败`
+          : '节点测速失败';
+        setFeedbackMsg(
+          `${errPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+        );
+      }
     } finally {
-      if (seq === probeSeqRef.current) {
+      if (autoProbeInFlightSeqRef.current === seq) {
+        autoProbeInFlightSeqRef.current = 0;
+      }
+      const canFinish = isAutoProbe
+        ? isMountedRef.current && seq === probeSeqRef.current
+        : isDrawerEpochActive(epoch) && seq === probeSeqRef.current;
+      if (canFinish) {
         probingRef.current = false;
         setProbing(false);
       }
@@ -1102,7 +1133,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setSavingProxy(false);
       if (options?.autoProbe) {
         setProxySwitchState(true);
-        void handleProbe({ successFeedback: options.successFeedback ?? null });
+        void handleProbe({ successFeedback: options.successFeedback ?? null, autoProbe: true });
       } else {
         setProxySwitchState(false);
       }

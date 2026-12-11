@@ -411,6 +411,7 @@ interface FuturesWorkspaceProps {
   onlineResyncSeq?: number;
   cacheEpoch?: number;
   personalApiEpoch?: number;
+  isOffline?: boolean;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string, targetTab?: 'dashboard' | 'rules') => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -964,7 +965,11 @@ interface OrderBookColumnProps {
   onChangeSymbol: (symbol: string) => void;
   streamStale?: boolean;
   wsReconnecting?: boolean;
+  wsLastError?: string | null;
+  chartError?: string | null;
+  isOffline?: boolean;
   onRefreshMarket?: () => void;
+  onOpenNetworkSettings?: () => void;
 }
 
 const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
@@ -984,7 +989,11 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
   onChangeSymbol,
   streamStale = false,
   wsReconnecting = false,
+  wsLastError = null,
+  chartError = null,
+  isOffline = false,
   onRefreshMarket,
+  onOpenNetworkSettings,
 }: OrderBookColumnProps) {
   const bookState = useSyncExternalStore(
     bookStore.subscribe,
@@ -1055,6 +1064,10 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
     [recentTrades],
   );
 
+  const hasOrderBookRows = askRows.length > 0 || bidRows.length > 0;
+  const showOrderBookError = Boolean(chartError) && !hasOrderBookRows;
+  const showWsStatusBanner = isOffline || streamStale || wsReconnecting || Boolean(wsLastError);
+
   return (
     <div className="mid-ob-col">
       <div className="f-panel" style={{ paddingBottom: 6 }}>
@@ -1073,6 +1086,57 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
             {activeSymbolNorm}
           </span>
         </div>
+        {showWsStatusBanner && (
+          <div
+            role="status"
+            data-testid="orderbook-ws-status-banner"
+            style={{
+              margin: '6px 8px 2px',
+              padding: '4px 8px',
+              borderRadius: 4,
+              background: isOffline || wsLastError ? 'var(--color-DepthSellBg)' : 'rgba(252, 213, 53, 0.08)',
+              border: `1px solid ${
+                isOffline || wsLastError ? 'rgba(246, 70, 93, 0.35)' : 'rgba(252, 213, 53, 0.35)'
+              }`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: isOffline || wsLastError ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)',
+                }}
+              >
+                {isOffline
+                  ? '本机已离线 · 盘口暂停'
+                  : wsReconnecting
+                    ? 'WS 重连中 · 盘口可能陈旧'
+                    : '盘口实时流停流'}
+              </span>
+              {onRefreshMarket && (
+                <button type="button" className="bn-tiny-btn" onClick={() => onRefreshMarket()}>
+                  重拉
+                </button>
+              )}
+            </div>
+            {wsLastError && (
+              <div
+                style={{
+                  fontSize: 10,
+                  color: 'var(--color-SecondaryText)',
+                  lineHeight: '14px',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {wsLastError}
+              </div>
+            )}
+          </div>
+        )}
         <div
           style={{
             height: 30,
@@ -1159,7 +1223,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           <span style={{ textAlign: 'right' }}>合计</span>
         </div>
 
-        {depthMode !== 'bid' && (
+        {depthMode !== 'bid' && !showOrderBookError && (
           <div className="num" aria-busy={askRows.length === 0 || undefined}>
             {askRows.length > 0
               ? askRows.map((row) => (
@@ -1213,14 +1277,50 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           }}
         >
           {refPrice > 0 ? formatByPrecision(refPrice, symbolSpec.price_precision) : '--'}
-          {askRows.length === 0 && bidRows.length === 0 && (
+          {askRows.length === 0 && bidRows.length === 0 && !showOrderBookError && (
             <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--color-TertiaryText)', marginLeft: 'auto' }}>
               等待 {activeSymbolNorm} 实时盘口深度...
             </span>
           )}
         </div>
 
-        {depthMode !== 'ask' && (
+        {showOrderBookError && (
+          <div
+            role="status"
+            data-testid="orderbook-error-state"
+            style={{
+              margin: '6px 10px',
+              padding: '10px',
+              borderRadius: 6,
+              background: 'var(--color-DepthSellBg)',
+              border: '1px solid rgba(246, 70, 93, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-Sell)' }}>
+              {activeSymbolNorm} 盘口深度加载失败
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', lineHeight: '16px', wordBreak: 'break-word' }}>
+              {chartError}
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {onRefreshMarket && (
+                <button type="button" className="bn-tiny-btn" onClick={() => onRefreshMarket()}>
+                  重试盘口
+                </button>
+              )}
+              {onOpenNetworkSettings && (
+                <button type="button" className="bn-tiny-btn" onClick={() => onOpenNetworkSettings()}>
+                  网络设置
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {depthMode !== 'ask' && !showOrderBookError && (
           <div className="num" aria-busy={bidRows.length === 0 || undefined}>
             {bidRows.length > 0
               ? bidRows.map((row) => (
@@ -1292,7 +1392,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           </button>
         </div>
 
-        {(streamStale || wsReconnecting) && (
+        {(isOffline || streamStale || wsReconnecting) && (
           <div
             role="status"
             style={{
@@ -1358,7 +1458,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
                 </div>
               </button>
             ))}
-            {topAnomalies.length === 0 && !(streamStale || wsReconnecting) && (
+            {topAnomalies.length === 0 && !(isOffline || streamStale || wsReconnecting) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '4px 0' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span>
@@ -2428,6 +2528,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   onlineResyncSeq = 0,
   cacheEpoch = 0,
   personalApiEpoch = 0,
+  isOffline = false,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -2625,6 +2726,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   } | null>(null);
   const [wsReconnecting, setWsReconnecting] = useState(false);
   const [streamStale, setStreamStale] = useState(false);
+  const [wsLastError, setWsLastError] = useState<string | null>(null);
   const streamStaleRef = useRef(false);
   streamStaleRef.current = streamStale;
   const lastWsReportedFrameAtMsRef = useRef(0);
@@ -2955,6 +3057,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             await bridge.subscribeFuturesMarket(target.symbol, target.interval);
           } catch (err) {
             console.warn('[bcm] subscribeFuturesMarket failed:', err);
+            const curTarget = desiredSubRef.current;
+            if (
+              mountedRef.current &&
+              curTarget &&
+              curTarget.symbol === target.symbol &&
+              curTarget.interval === target.interval
+            ) {
+              setWsReconnecting(true);
+              setStreamStale(true);
+              setWsLastError(
+                formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: target.symbol }),
+              );
+            }
           }
           const latest = desiredSubRef.current;
           if (!latest || (latest.symbol === target.symbol && latest.interval === target.interval)) {
@@ -2975,16 +3090,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     })();
   };
 
-  const loadMarketData = async (sym: string, tf: FuturesInterval, force = false) => {
+  const loadMarketData = async (
+    sym: string,
+    tf: FuturesInterval,
+    force = false,
+    assumeCleared = false,
+  ) => {
     const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
     const reqEpoch = cacheEpochRef.current;
     const reqStartedAtMs = Date.now();
     const cacheKey = `${symNorm}:${tf}`;
     const cached = !force ? getCachedMarket?.(cacheKey) : undefined;
-    const hasExistingMarket = Boolean(
-      cached || (marketSnapState?.symbol === symNorm && marketSnapState?.interval === tf),
-    );
+    const hasExistingMarket = assumeCleared
+      ? false
+      : Boolean(
+          cached || (marketSnapState?.symbol === symNorm && marketSnapState?.interval === tf),
+        );
     requestFuturesSubscription(symNorm, tf);
 
     if (cached) {
@@ -3019,6 +3141,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     } else if (force || !hasExistingMarket) {
       setLoadingChart(true);
       setChartErrorState(null);
+      if (assumeCleared) {
+        setStaleMarketWarning(null);
+      }
     }
 
     try {
@@ -3271,7 +3396,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setKlineState({ symbol: activeSymbolNorm, interval, closedBars: [], tailBar: null });
     bookStore.clear(activeSymbolNorm);
     setSpecState({ symbol: activeSymbolNorm, spec: defaultSymbolTradeSpec(activeSymbolNorm), isLiveSpec: false });
-    void loadMarketData(activeSymbolNorm, interval, true);
+    setDerivErrorState(null);
+    void loadMarketData(activeSymbolNorm, interval, true, true);
+    retryDerivativesRef.current?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCacheEpoch]);
 
@@ -3318,6 +3445,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     if (onlineResyncSeq <= 0 || onlineResyncSeq === lastHandledOnlineSeqRef.current) return;
     lastHandledOnlineSeqRef.current = onlineResyncSeq;
     void loadMarketData(activeSymbolNorm, interval, true);
+    retryDerivativesRef.current?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onlineResyncSeq]);
 
@@ -3402,6 +3530,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let lastSeenConnectedAtMs: number | null = null;
     setStreamStale(false);
     setWsReconnecting(false);
+    setWsLastError(null);
     const staleTimerId = window.setInterval(() => {
       if (!mounted) return;
       const now = Date.now();
@@ -3523,7 +3652,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesKlineUpdate subscribe failed:', err);
-        if (mounted) setStreamStale(true);
+        if (mounted) {
+          setStreamStale(true);
+          setWsLastError(
+            (prev) => prev ?? formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: activeSymbolNorm }),
+          );
+        }
       });
 
     void bridge
@@ -3542,7 +3676,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesDepthUpdate subscribe failed:', err);
-        if (mounted) setStreamStale(true);
+        if (mounted) {
+          setStreamStale(true);
+          setWsLastError(
+            (prev) => prev ?? formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: activeSymbolNorm }),
+          );
+        }
       });
 
     void bridge
@@ -3574,7 +3713,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesTradeTick subscribe failed:', err);
-        if (mounted) setStreamStale(true);
+        if (mounted) {
+          setStreamStale(true);
+          setWsLastError(
+            (prev) => prev ?? formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: activeSymbolNorm }),
+          );
+        }
       });
 
     void bridge
@@ -3583,6 +3727,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (mounted && st && st.symbol.toUpperCase() === activeSymbolNorm) {
           const nextReconnecting = Boolean(st.reconnecting || !st.connected);
           setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
+          if (st.last_error && st.last_error.trim() && (nextReconnecting || !st.connected)) {
+            setWsLastError(
+              formatUserErrorZh(st.last_error, {
+                proxyMode: proxyModeRef.current,
+                symbol: activeSymbolNorm,
+              }),
+            );
+          } else if (st.connected && !st.reconnecting && !st.last_error) {
+            setWsLastError(null);
+          }
           if (st.connected && typeof st.connected_at_ms === 'number' && st.connected_at_ms > 0) {
             lastSeenConnectedAtMs = st.connected_at_ms;
             backfillBaselineAtMs = Math.min(backfillBaselineAtMs, st.connected_at_ms);
@@ -3607,6 +3761,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (!mounted || st.symbol.toUpperCase() !== activeSymbolNorm) return;
         const nextReconnecting = Boolean(st.reconnecting || !st.connected);
         setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
+        if (st.last_error && st.last_error.trim() && (nextReconnecting || !st.connected)) {
+          setWsLastError(
+            formatUserErrorZh(st.last_error, {
+              proxyMode: proxyModeRef.current,
+              symbol: activeSymbolNorm,
+            }),
+          );
+        } else if (st.connected && !st.reconnecting) {
+          setWsLastError(null);
+        }
         if (
           st.connected &&
           typeof st.connected_at_ms === 'number' &&
@@ -3636,7 +3800,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       ?.catch((err) => {
         console.warn('[bcm] onFuturesWsStatus subscribe failed:', err);
-        if (mounted) setStreamStale(true);
+        if (mounted) {
+          setStreamStale(true);
+          setWsLastError(
+            (prev) => prev ?? formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: activeSymbolNorm }),
+          );
+        }
       });
 
     void bridge
@@ -3699,7 +3868,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       ?.catch((err) => {
         console.warn('[bcm] onFuturesMarketBackfill subscribe failed:', err);
-        if (mounted) setStreamStale(true);
+        if (mounted) {
+          setStreamStale(true);
+          setWsLastError(
+            (prev) => prev ?? formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: activeSymbolNorm }),
+          );
+        }
       });
 
     return () => {
@@ -5866,6 +6040,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const stableRefreshMarket = useCallback(() => {
     refreshMarketRef.current();
   }, []);
+  const stableOpenNetworkSettings = useCallback(() => {
+    onOpenDrawer('network');
+  }, [onOpenDrawer]);
 
   useEffect(() => {
     if (!scrollToBottomSeq) return;
@@ -6345,6 +6522,46 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     : '--'
                   : '等待实时行情'}
               </div>
+              {(isOffline || wsReconnecting || streamStale) && (
+                <div
+                  data-testid="futures-price-stale-badge"
+                  title={
+                    isOffline
+                      ? '本机网络已离线，当前报价可能已陈旧'
+                      : wsLastError
+                        ? `实时行情中断：${wsLastError}`
+                        : '实时行情 WS 重连或数据停流，当前报价可能已陈旧'
+                  }
+                  style={{
+                    marginTop: 2,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 10,
+                    lineHeight: '14px',
+                    padding: '1px 5px',
+                    borderRadius: 4,
+                    background:
+                      isOffline || wsLastError
+                        ? 'var(--color-DepthSellBg)'
+                        : 'rgba(252, 213, 53, 0.12)',
+                    color:
+                      isOffline || wsLastError
+                        ? 'var(--color-Sell)'
+                        : 'var(--color-PrimaryYellow)',
+                    border: `1px solid ${
+                      isOffline || wsLastError
+                        ? 'rgba(246, 70, 93, 0.35)'
+                        : 'rgba(252, 213, 53, 0.35)'
+                    }`,
+                  }}
+                >
+                  <span>●</span>
+                  <span>
+                    {isOffline ? '离线·陈旧' : wsReconnecting ? 'WS重连中' : '行情停流'}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="sym-header-stats">
@@ -7325,7 +7542,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         onChangeSymbol={onChangeSymbol}
         streamStale={streamStale}
         wsReconnecting={wsReconnecting}
+        wsLastError={wsLastError}
+        chartError={chartError}
+        isOffline={isOffline}
         onRefreshMarket={stableRefreshMarket}
+        onOpenNetworkSettings={stableOpenNetworkSettings}
       />
 
       {/* Right 300px Column: Symbol-Aware Proportional Copy Sizer (Calc Only) */}

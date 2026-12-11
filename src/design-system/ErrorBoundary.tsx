@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { sanitizeUiErrorText } from '../bridge/formatZh';
+import { formatUserErrorZh } from '../bridge/formatZh';
 import {
   getActiveRuntimeStorageProfile,
   getProfileScopedStorageKey,
@@ -28,13 +28,16 @@ const KNOWN_UI_CACHE_KEYS = [
 ];
 
 function sanitizeErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message.trim()) {
-    return sanitizeUiErrorText(err.message.trim()).slice(0, 180);
+  const raw =
+    err instanceof Error
+      ? err.message.trim()
+      : typeof err === 'string'
+        ? err.trim()
+        : '';
+  if (!raw) {
+    return '未知渲染异常';
   }
-  if (typeof err === 'string' && err.trim()) {
-    return sanitizeUiErrorText(err.trim()).slice(0, 180);
-  }
-  return '未知渲染异常';
+  return formatUserErrorZh(raw).slice(0, 180);
 }
 
 /**

@@ -100,4 +100,19 @@ describe('ErrorBoundary (#266)', () => {
     expect(alert.textContent).toContain('https://***@proxy.example.com:8443');
     expect(alert.textContent).toContain('[本地路径已脱敏]');
   });
+
+  it('localizes weak-network dynamic import chunk failures into Chinese guidance (#577)', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    function ChunkBomb(): null {
+      throw new Error('Failed to fetch dynamically imported module: https://example.com/assets/Strategy.js');
+    }
+    render(
+      <ErrorBoundary scope="page" pageLabel="AI 策略与回测">
+        <ChunkBomb />
+      </ErrorBoundary>,
+    );
+    const alert = screen.getByTestId('page-error-boundary');
+    expect(alert.textContent).toContain('页面模块加载失败');
+    expect(alert.textContent).not.toContain('Failed to fetch dynamically imported module');
+  });
 });
