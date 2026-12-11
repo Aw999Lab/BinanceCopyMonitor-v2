@@ -251,6 +251,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       'bcm-notify',
       'bcm-strategy',
       'bcm-app',
+      'tauri-plugin-bcm-android',
     ]) {
       const lockMatch = cargoLock.match(
         new RegExp(`\\[\\[package\\]\\]\\s+name = "${crateName}"\\s+version = "([^"]+)"`),
@@ -929,6 +930,112 @@ describe('Tauri CSP & NSIS installer-hooks security hardening (#543)', () => {
       execFileSync('bash', ['-n', path.join(REPO_ROOT, 'scripts', 'configure-android-env.sh')], {
         stdio: 'pipe',
       });
+    }
+  });
+
+  it('configures Chinese NSIS wizard, cross-platform bundle metadata, macOS Info.plist, Linux deb deps, Android round adaptive icon, and full workspace crate checks (#587)', async () => {
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const workspaceToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'), 'utf8');
+    const appToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'Cargo.toml'), 'utf8');
+
+    // 1. Windows NSIS Chinese + English installer languages
+    expect(tauriConf.bundle?.windows?.nsis?.languages).toEqual(['SimpChinese', 'English']);
+
+    // 2. Cross-platform bundle metadata in tauri.conf.json & Cargo.toml
+    expect(tauriConf.bundle?.category).toBe('Finance');
+    expect((tauriConf.bundle?.shortDescription || '').trim().length).toBeGreaterThan(0);
+    expect((tauriConf.bundle?.longDescription || '').trim().length).toBeGreaterThan(0);
+    expect((tauriConf.bundle?.copyright || '').trim().length).toBeGreaterThan(0);
+    expect(tauriConf.bundle?.publisher).toBe('Aw999Lab');
+    expect(tauriConf.bundle?.homepage).toBe('https://github.com/Aw999Lab/bcm-terminal');
+
+    expect(workspaceToml).toMatch(/^\[workspace\.package\](?:(?!^\[)[\s\S])*?^\s*authors\s*=\s*\[/m);
+    expect(workspaceToml).toMatch(/^\[workspace\.package\](?:(?!^\[)[\s\S])*?^\s*description\s*=\s*"/m);
+    expect(workspaceToml).toMatch(/^\[workspace\.package\](?:(?!^\[)[\s\S])*?^\s*homepage\s*=\s*"https:\/\/github\.com\/Aw999Lab\/bcm-terminal"/m);
+
+    expect(appToml).toMatch(/^authors\.workspace\s*=\s*true\b/m);
+    expect(appToml).toMatch(/^description\.workspace\s*=\s*true\b/m);
+    expect(appToml).toMatch(/^homepage\.workspace\s*=\s*true\b/m);
+
+    // 3. macOS Info.plist localization & category
+    expect(tauriConf.bundle?.macOS?.infoPlist).toBe('Info.plist');
+    const infoPlistPath = path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'Info.plist');
+    expect(fs.existsSync(infoPlistPath)).toBe(true);
+    const infoPlist = fs.readFileSync(infoPlistPath, 'utf8');
+    expect(infoPlist).toMatch(/<key>CFBundleDevelopmentRegion<\/key>\s*<string>zh_CN<\/string>/);
+    expect(infoPlist).toMatch(/<key>CFBundleLocalizations<\/key>\s*<array>[\s\S]*?<string>zh_CN<\/string>[\s\S]*?<string>en<\/string>[\s\S]*?<\/array>/);
+    expect(infoPlist).toMatch(/<key>LSApplicationCategoryType<\/key>\s*<string>public\.app-category\.finance<\/string>/);
+
+    // 4. Linux .deb runtime dependencies (including tray library)
+    const debDepends = tauriConf.bundle?.linux?.deb?.depends || [];
+    expect(debDepends).toContain('libwebkit2gtk-4.1-0');
+    expect(debDepends).toContain('libgtk-3-0');
+    expect(debDepends).toContain('libayatana-appindicator3-1');
+
+    // 5. Android adaptive round icon XML
+    const roundIconXmlPath = path.join(
+      REPO_ROOT,
+      'src-tauri',
+      'crates',
+      'bcm-app',
+      'icons',
+      'android',
+      'mipmap-anydpi-v26',
+      'ic_launcher_round.xml',
+    );
+    expect(fs.existsSync(roundIconXmlPath)).toBe(true);
+    const roundIconXml = fs.readFileSync(roundIconXmlPath, 'utf8');
+    expect(roundIconXml).toContain('<adaptive-icon');
+    expect(roundIconXml).toContain('@mipmap/ic_launcher_foreground');
+    expect(roundIconXml).toContain('@color/ic_launcher_background');
+
+    // 6. All workspace crates (including tauri-plugin-bcm-android) checked by verify-release-version.mjs & release.ps1
+    const crateDirs = fs
+      .readdirSync(path.join(REPO_ROOT, 'src-tauri', 'crates'), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort();
+    const { WORKSPACE_CRATES, verifyReleaseManifestVersions } = await import('./verify-release-version.mjs');
+    expect([...WORKSPACE_CRATES].sort()).toEqual(crateDirs);
+
+    const releasePs1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'release.ps1'), 'utf8');
+    for (const crateName of crateDirs) {
+      expect(releasePs1, `release.ps1 missing Cargo.lock version check for ${crateName}`).toContain(
+        `"${crateName}"`,
+      );
+    }
+
+    // Behavioral check: verifyReleaseManifestVersions rejects Cargo.lock missing tauri-plugin-bcm-android
+    const os = await import('node:os');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ver-android-'));
+    try {
+      const appDir = path.join(tmpRoot, 'src-tauri', 'crates', 'bcm-app');
+      fs.mkdirSync(appDir, { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ version: '1.0.0' }), 'utf8');
+      fs.writeFileSync(
+        path.join(tmpRoot, 'package-lock.json'),
+        JSON.stringify({ version: '1.0.0', packages: { '': { version: '1.0.0' } } }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src-tauri', 'Cargo.toml'),
+        '[workspace.package]\nversion = "1.0.0"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src-tauri', 'Cargo.lock'),
+        crateDirs
+          .filter((c) => c !== 'tauri-plugin-bcm-android')
+          .map((c) => `[[package]]\nname = "${c}"\nversion = "1.0.0"\n`)
+          .join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(path.join(appDir, 'tauri.conf.json'), JSON.stringify({ version: '1.0.0' }), 'utf8');
+      expect(() => verifyReleaseManifestVersions(tmpRoot, '1.0.0')).toThrow(/tauri-plugin-bcm-android/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

@@ -392,14 +392,15 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       $anom = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-anomaly')) -join ',';
       $strat = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-strategy')) -join ',';
       $app = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-app')) -join ',';
-      "$anom|$strat|$app"
+      $android = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('tauri-plugin-bcm-android')) -join ',';
+      "$anom|$strat|$app|$android"
     `;
     const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
       encoding: 'utf8',
       timeout: 15000,
     });
     expect(res.status, res.stderr || res.stdout).toBe(0);
-    const [anom, strat, app] = (res.stdout || '').trim().split('|');
+    const [anom, strat, app, android] = (res.stdout || '').trim().split('|');
     expect(anom.split(',')).toEqual([
       'bcm-anomaly',
       'bcm-app',
@@ -410,6 +411,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     ]);
     expect(strat.split(',')).toEqual(['bcm-app', 'bcm-strategy']);
     expect(app.split(',')).toEqual(['bcm-app']);
+    expect(android.split(',')).toEqual(['bcm-app', 'tauri-plugin-bcm-android']);
   });
 });
 
@@ -636,4 +638,32 @@ describe.skipIf(!PWSH_BIN)('scripts/check.ps1 sccache normalization, CARGO_INCRE
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 90000);
+});
+
+describe.skipIf(!PWSH_BIN)('Resolve-RustAffectedCrates cross-platform workspace coverage (#587)', () => {
+  it('propagates reverse dependencies from tauri-plugin-bcm-android to bcm-app', () => {
+    const psCmd = `
+      $ErrorActionPreference = 'Stop';
+      . '${escapePsSingleQuote(CHECK_ENV_PS1)}';
+      $repo = '${escapePsSingleQuote(REPO_ROOT)}';
+      $android = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('tauri-plugin-bcm-android')) -join ',';
+      $anom = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-anomaly')) -join ',';
+      "$android|$anom"
+    `;
+    const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    const [android, anom] = (res.stdout || '').trim().split('|');
+    expect(android.split(',')).toEqual(['bcm-app', 'tauri-plugin-bcm-android']);
+    expect(anom.split(',')).toEqual([
+      'bcm-anomaly',
+      'bcm-app',
+      'bcm-binance',
+      'bcm-notify',
+      'bcm-storage',
+      'bcm-strategy',
+    ]);
+  }, 20000);
 });

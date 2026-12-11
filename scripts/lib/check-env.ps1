@@ -162,16 +162,19 @@ function Resolve-RustAffectedCrates {
     $allCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
     if (Test-Path -LiteralPath $cratesRoot -PathType Container) {
-        foreach ($dir in @(Get-ChildItem -LiteralPath $cratesRoot -Directory -ErrorAction SilentlyContinue)) {
+        $crateDirs = @(Get-ChildItem -LiteralPath $cratesRoot -Directory -ErrorAction SilentlyContinue)
+        foreach ($dir in $crateDirs) {
+            [void]$allCrates.Add($dir.Name)
+        }
+        foreach ($dir in $crateDirs) {
             $crateName = $dir.Name
-            [void]$allCrates.Add($crateName)
             $tomlPath = Join-Path $dir.FullName "Cargo.toml"
             if (-not (Test-Path -LiteralPath $tomlPath -PathType Leaf)) { continue }
             $raw = Get-Content -LiteralPath $tomlPath -Raw -ErrorAction SilentlyContinue
             if (-not $raw) { continue }
-            foreach ($m in [regex]::Matches($raw, '(?m)^\s*(bcm-[a-z0-9-]+)\b')) {
+            foreach ($m in [regex]::Matches($raw, '(?m)^\s*([a-z0-9][a-z0-9-]*)\s*(?:\.[a-z0-9_-]+\s*)?=')) {
                 $depName = $m.Groups[1].Value
-                if ($depName -eq $crateName) { continue }
+                if ($depName -eq $crateName -or -not $allCrates.Contains($depName)) { continue }
                 if (-not $reverseDeps.ContainsKey($depName)) {
                     $reverseDeps[$depName] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 }
