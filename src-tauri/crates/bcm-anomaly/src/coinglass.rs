@@ -137,6 +137,9 @@ pub struct DerivativesOverview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub coinglass_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub funding_info_warning: Option<String>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
 }
@@ -457,11 +460,13 @@ mod tests {
             recent_liquidations: vec![],
             coinglass_api_enhanced: false,
             coinglass_error: None,
+            funding_info_warning: None,
             fetched_at_ms: 0,
         };
         let v = serde_json::to_value(&ov).expect("serialize DerivativesOverview");
         let obj = v.as_object().expect("json object");
         assert!(!obj.contains_key("coinglass_error"));
+        assert!(!obj.contains_key("funding_info_warning"));
     }
 
     #[test]

@@ -2008,4 +2008,162 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_issue_575_429_total_inline_budget_caps_repeated_long_retry_after() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(5),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("repeated Retry-After: 8 must fail within total inline wait budget");
+        let elapsed = started.elapsed();
+        assert!(err.is_rate_limited(), "got {err}");
+        assert!(
+            elapsed < Duration::from_secs(14),
+            "429 inline retries must cap total wait instead of sleeping 24-37s (elapsed={elapsed:?})"
+        );
+        assert!(
+            hits.load(Ordering::SeqCst) <= 2,
+            "must stop after 1 inline retry when second 8s wait would blow budget, hits={}",
+            hits.load(Ordering::SeqCst)
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_minus_1003_parses_unban_timestamp_and_arms_cooldown() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let until_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                        + 45_000;
+                    let body = format!(
+                        r#"{{"code":-1003,"msg":"Way too many requests; IP(1.2.3.4) banned until {until_ms}. Please use the websocket."}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("-1003 banned until +45s must fail fast");
+        assert!(err.is_ip_banned(), "expected IpBanned semantics for -1003 ban, got {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "long -1003 ban must skip inline retries"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second call must hit local cooldown without touching server
+        let _ = pool.get_json("/fapi/v1/time").await.expect_err("cooldown active");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_5xx_applies_short_backoff_before_mirror_failover() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let addr_a = listener_a.local_addr().expect("addr a");
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let addr_b = listener_b.local_addr().expect("addr b");
+
+        let srv_a = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener_a.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let srv_b = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener_b.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_a}"), format!("http://{addr_b}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let res = pool.get_json("/fapi/v1/time").await.expect("mirror B succeeds");
+        assert_eq!(res["ok"], true);
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "5xx mirror failover must wait short backoff before hitting next mirror (elapsed={:?})",
+            started.elapsed()
+        );
+        srv_a.abort();
+        srv_b.abort();
+    }
 }

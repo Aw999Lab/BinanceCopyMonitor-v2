@@ -478,6 +478,8 @@ describe('Issues #447 & #478 regression guards', () => {
     expect(screen.getByRole('textbox', { name: '同币种防骚扰冷却时间 (秒)' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '解释：1m 急涨急跌幅度 (%)' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '恢复默认阈值' }));
+    expect(saveAnomalyRuleConfig).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认恢复默认' }));
     await waitFor(() => {
       expect(saveAnomalyRuleConfig).toHaveBeenCalledWith(
         expect.objectContaining({ rapid_move_1m_pct: 2.2, rapid_move_5m_pct: 4.0 }),

@@ -2655,6 +2655,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       );
     });
     await user.click(screen.getByRole('button', { name: '紧急一键全平' }));
+    expect(bridge.triggerStrategyKillSwitch).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认一键全平' }));
     expect(bridge.triggerStrategyKillSwitch).toHaveBeenCalledTimes(1);
     expect(await screen.findByText('已熔断 (Kill Switch)')).toBeInTheDocument();
 
@@ -3124,9 +3126,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.resetPaperPortfolio).not.toHaveBeenCalled();
     expect(capInput.value).toBe('1000');
 
-    // Valid reset capital succeeds and syncs input
+    // Valid reset capital enters confirmation step then succeeds and syncs input
     fireEvent.change(capInput, { target: { value: '2500' } });
     await user.click(resetBtn);
+    expect(bridge.resetPaperPortfolio).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认重置' }));
     await waitFor(() => {
       expect(bridge.resetPaperPortfolio).toHaveBeenCalledWith(2500);
     });
@@ -4024,10 +4028,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(testReadOnlyBtn).toHaveAttribute('title');
     expect(screen.getByText(/前置提示：请先在上方保存 Binance 只读 API/)).toBeInTheDocument();
 
-    // 5) Explicit clear button clears WxPusher when configured
+    // 5) Explicit clear button requires 2-step confirmation and clears WxPusher when configured
     await user.click(screen.getByRole('tab', { name: '通知与电话' }));
     const clearWxBtn = screen.getByRole('button', { name: '清除 WxPusher 配置' });
     await user.click(clearWxBtn);
+    await user.click(screen.getByRole('button', { name: '确认清除 WxPusher 配置' }));
     await waitFor(() => {
       expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_app_token', '');
       expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_uid', '');
@@ -7475,6 +7480,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
     const killBtn = await screen.findByRole('button', { name: '紧急一键全平' });
     await user.click(killBtn);
+    expect(bridge.triggerStrategyKillSwitch).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: '确认一键全平' }));
 
     expect(await screen.findByText(/SOLUSDT 平仓失败/)).toBeInTheDocument();
     await waitFor(() => {

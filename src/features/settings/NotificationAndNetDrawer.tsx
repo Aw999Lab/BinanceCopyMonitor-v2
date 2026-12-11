@@ -214,6 +214,74 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [customProxyDraftSelected, setCustomProxyDraftSelected] = useState(false);
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
   const [confirmingInstall, setConfirmingInstall] = useState(false);
+  type ClearSecretTarget =
+    | 'pushplus'
+    | 'miaotixing'
+    | 'feishu'
+    | 'wxpusher'
+    | 'ntfy'
+    | 'coinglass'
+    | 'personal_api';
+  const [confirmClearTarget, setConfirmClearTarget] = useState<ClearSecretTarget | null>(null);
+
+  const renderClearSecretButton = (
+    target: ClearSecretTarget,
+    options: {
+      ariaLabel: string;
+      confirmAriaLabel?: string;
+      initialLabel?: string;
+      confirmLabel?: string;
+      disabled?: boolean;
+      onConfirm: () => void;
+    },
+  ) => {
+    const {
+      ariaLabel,
+      confirmAriaLabel = `确认${ariaLabel}`,
+      initialLabel = '清除',
+      confirmLabel = '确认清除',
+      disabled = false,
+      onConfirm,
+    } = options;
+    if (confirmClearTarget === target) {
+      return (
+        <>
+          <button
+            type="button"
+            className="bn-btn-gray"
+            aria-label={confirmAriaLabel}
+            disabled={disabled}
+            style={{ color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
+            onClick={() => {
+              setConfirmClearTarget(null);
+              onConfirm();
+            }}
+          >
+            {confirmLabel}
+          </button>
+          <button
+            type="button"
+            className="bn-btn-gray"
+            disabled={disabled}
+            onClick={() => setConfirmClearTarget(null)}
+          >
+            取消
+          </button>
+        </>
+      );
+    }
+    return (
+      <button
+        type="button"
+        className="bn-btn-gray"
+        aria-label={ariaLabel}
+        disabled={disabled}
+        onClick={() => setConfirmClearTarget(target)}
+      >
+        {initialLabel}
+      </button>
+    );
+  };
   const [openReleaseError, setOpenReleaseError] = useState<string | null>(null);
   const openReleaseSeqRef = useRef(0);
   const confirmInstallDialogRef = useRef<HTMLDivElement | null>(null);
@@ -243,6 +311,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
     if (!confirmingInstall && !installingUpdate) {
       confirmInstallClickLockRef.current = false;
+    }
+    if (!open) {
+      setConfirmClearTarget(null);
     }
   }, [open, activeTab, updateInfo?.supported, updateInfo?.update_available, installingUpdate, confirmingInstall]);
 
@@ -827,6 +898,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const handleClearPersonalReadOnlyApi = async () => {
     if (secretActionPendingRef.current) return;
+    setConfirmClearTarget(null);
     if (!settingsReady) {
       setFeedbackMsg('本地配置尚在加载中，请稍候再试');
       return;
@@ -865,8 +937,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     try {
       const snap = await bridge.getPersonalAccountSnapshot();
       if (!isDrawerEpochActive(epoch) || seq !== personalApiTestSeqRef.current) return;
+      const warnSuffix = snap.data_warning ? `（提示：${snap.data_warning}）` : '';
       setFeedbackMsg(
-        `只读连接成功：账户保证金余额 $${formatLocaleNumber(snap.margin_balance_usdt, { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
+        `只读连接成功：账户保证金余额 $${formatLocaleNumber(snap.margin_balance_usdt, { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个${warnSuffix}`,
       );
     } catch (err) {
       if (!isDrawerEpochActive(epoch) || seq !== personalApiTestSeqRef.current) return;
@@ -1946,12 +2019,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSavePushPlus()}>
                     保存 PushPlus 密钥
                   </button>
-                  {pushplusConfigured && (
-                    <button
-                      type="button"
-                      className="bn-btn-gray"
-                      aria-label="清除 PushPlus 密钥"
-                      onClick={() =>
+                  {pushplusConfigured &&
+                    renderClearSecretButton('pushplus', {
+                      ariaLabel: '清除 PushPlus 密钥',
+                      onConfirm: () => {
                         void clearSecrets(['pushplus_token'], '已清除 PushPlus 密钥', () => {
                           const patch: Partial<AppSettings> = {};
                           if (latestSettingsRef.current.wechat_pushplus_enabled) {
@@ -1964,12 +2035,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                             patch.voice_phone_enabled = false;
                           }
                           return Object.keys(patch).length > 0 ? patch : null;
-                        })
-                      }
-                    >
-                      清除
-                    </button>
-                  )}
+                        });
+                      },
+                    })}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', marginTop: 4 }}>
                   获取方式：微信关注“PushPlus 推送加”或官网复制个人发送密钥（微信推送与语音电话共用）。
@@ -2000,23 +2068,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSaveMiaotixing()}>
                     保存喵提醒密钥
                   </button>
-                  {miaotixingConfigured && (
-                    <button
-                      type="button"
-                      className="bn-btn-gray"
-                      aria-label="清除喵提醒密钥"
-                      onClick={() =>
+                  {miaotixingConfigured &&
+                    renderClearSecretButton('miaotixing', {
+                      ariaLabel: '清除喵提醒密钥',
+                      onConfirm: () => {
                         void clearSecrets(['miaotixing_id'], '已清除喵提醒 ID', () =>
                           latestSettingsRef.current.voice_phone_enabled &&
                           latestSettingsRef.current.voice_phone_provider === 'Miaotixing'
                             ? { voice_phone_enabled: false }
                             : null,
-                        )
-                      }
-                    >
-                      清除
-                    </button>
-                  )}
+                        );
+                      },
+                    })}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', marginTop: 4 }}>
                   获取方式：微信“喵提醒”公众号新建提醒后获取提醒码（非手机号，仅作语音直呼凭据）。
@@ -2189,20 +2252,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveFeishu()}>
                   保存飞书配置
                 </button>
-                {feishuConfigured && (
-                  <button
-                    type="button"
-                    className="bn-btn-gray"
-                    aria-label="清除飞书 Webhook"
-                    onClick={() =>
+                {feishuConfigured &&
+                  renderClearSecretButton('feishu', {
+                    ariaLabel: '清除飞书 Webhook',
+                    onConfirm: () => {
                       void clearSecrets(['feishu_webhook'], '已清除飞书 Webhook', () =>
                         latestSettingsRef.current.feishu_enabled ? { feishu_enabled: false } : null,
-                      )
-                    }
-                  >
-                    清除
-                  </button>
-                )}
+                      );
+                    },
+                  })}
                 <button
                   type="button"
                   className="bn-btn-gray"
@@ -2282,20 +2340,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
                     保存 WxPusher 配置
                   </button>
-                  {wxpusherAnyConfigured && (
-                    <button
-                      type="button"
-                      className="bn-btn-gray"
-                      aria-label="清除 WxPusher 配置"
-                      onClick={() =>
+                  {wxpusherAnyConfigured &&
+                    renderClearSecretButton('wxpusher', {
+                      ariaLabel: '清除 WxPusher 配置',
+                      onConfirm: () => {
                         void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置', () =>
                           latestSettingsRef.current.wxpusher_enabled ? { wxpusher_enabled: false } : null,
-                        )
-                      }
-                    >
-                      清除
-                    </button>
-                  )}
+                        );
+                      },
+                    })}
                   <button
                     type="button"
                     className="bn-btn-gray"
@@ -2370,20 +2423,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveNtfy()}>
                   保存 ntfy 配置
                 </button>
-                {ntfyConfigured && (
-                  <button
-                    type="button"
-                    className="bn-btn-gray"
-                    aria-label="清除 ntfy 配置"
-                    onClick={() =>
+                {ntfyConfigured &&
+                  renderClearSecretButton('ntfy', {
+                    ariaLabel: '清除 ntfy 配置',
+                    onConfirm: () => {
                       void clearSecrets(['ntfy_topic_url'], '已清除 ntfy 频道配置', () =>
                         latestSettingsRef.current.ntfy_enabled ? { ntfy_enabled: false } : null,
-                      )
-                    }
-                  >
-                    清除
-                  </button>
-                )}
+                      );
+                    },
+                  })}
                 <button
                   type="button"
                   className={ntfyConfigured && settings.ntfy_enabled ? 'bn-btn-yellow' : 'bn-btn-gray'}
@@ -2460,18 +2508,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 >
                   {testingCoinGlass ? '验证中...' : '测试 CoinGlass 连通'}
                 </button>
-                {coinglassConfigured && (
-                  <button
-                    type="button"
-                    className="bn-btn-gray"
-                    aria-label="清除 CoinGlass Key"
-                    onClick={() =>
-                      void clearSecrets(['coinglass_api_key'], '已清除 CoinGlass API Key')
-                    }
-                  >
-                    清除
-                  </button>
-                )}
+                {coinglassConfigured &&
+                  renderClearSecretButton('coinglass', {
+                    ariaLabel: '清除 CoinGlass Key',
+                    onConfirm: () => {
+                      void clearSecrets(['coinglass_api_key'], '已清除 CoinGlass API Key');
+                    },
+                  })}
               </div>
               {!coinglassConfigured && (
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
@@ -2899,14 +2942,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 >
                   {testingPersonalApi ? '连接中...' : '测试只读连接'}
                 </button>
-                <button
-                  type="button"
-                  disabled={!settingsReady}
-                  className="bn-btn-gray"
-                  onClick={() => void handleClearPersonalReadOnlyApi()}
-                >
-                  清除个人 API 密钥
-                </button>
+                {renderClearSecretButton('personal_api', {
+                  ariaLabel: '清除个人 API 密钥',
+                  initialLabel: '清除个人 API 密钥',
+                  confirmLabel: '确认清除个人 API 密钥',
+                  disabled: !settingsReady,
+                  onConfirm: () => {
+                    void handleClearPersonalReadOnlyApi();
+                  },
+                })}
               </div>
               {!readOnlyTestReady && (
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>

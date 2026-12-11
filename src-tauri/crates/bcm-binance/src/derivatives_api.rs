@@ -306,10 +306,17 @@ impl DerivativesClient {
             }
         };
 
-        let Ok(root) = self.pool.get_json("/fapi/v1/fundingInfo").await else {
-            return stale_fallback;
+        let root = match self.pool.get_json("/fapi/v1/fundingInfo").await {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "[bcm-binance] /fapi/v1/fundingInfo failed, falling back to cached/default 8h: {err}"
+                );
+                return stale_fallback;
+            }
         };
         let Some(arr) = root.as_array() else {
+            eprintln!("[bcm-binance] /fapi/v1/fundingInfo returned non-array payload");
             return stale_fallback;
         };
 
@@ -335,6 +342,7 @@ impl DerivativesClient {
             *w = Some((now_ms, fresh.clone()));
             Some(fresh)
         } else {
+            eprintln!("[bcm-binance] /fapi/v1/fundingInfo returned empty list, falling back");
             stale_fallback
         }
     }
@@ -360,19 +368,25 @@ impl DerivativesClient {
         sym: &str,
         funding_snapshot: &[FundingRateRankItem],
         now_ms: i64,
-    ) -> u32 {
+    ) -> (u32, Option<String>) {
         if let Some(map) = self.try_get_or_fetch_funding_intervals(now_ms).await {
-            return map
-                .get(sym)
-                .copied()
-                .map(sanitize_funding_interval_hours)
-                .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
+            return (
+                map.get(sym)
+                    .copied()
+                    .map(sanitize_funding_interval_hours)
+                    .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS),
+                None,
+            );
         }
-        funding_snapshot
+        let fallback_hours = funding_snapshot
             .iter()
             .find(|r| r.symbol.eq_ignore_ascii_case(sym))
             .map(|r| sanitize_funding_interval_hours(r.funding_interval_hours))
-            .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS)
+            .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
+        (
+            fallback_hours,
+            Some("资金费率结算周期接口 (/fapi/v1/fundingInfo) 暂不可用，当前按缓存或默认 8h 折算年化".into()),
+        )
     }
 
     pub async fn fetch_perpetual_funding_rates(
@@ -458,14 +472,53 @@ impl DerivativesClient {
 
         let url = format!("{}/api/futures/liquidation/v2/coin-list", base_url.trim_end_matches('/'));
         let clients = self.cg_clients.as_ref().map_err(Clone::clone)?;
-        let resp = clients
-            .send_request_with_fallback(&url, |c| c.get(&url).header("CG-API-KEY", trimmed_key))
-            .await
-            .map_err(|e| {
-                let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
-                eprintln!("[bcm-binance] CoinGlass request failed: {clean}");
-                format!("CoinGlass 请求失败: {clean}")
-            })?;
+        let max_attempts = 3usize;
+        let mut total_inline_wait = Duration::ZERO;
+        let max_inline_wait = Duration::from_secs(10);
+        let mut resp_opt = None;
+        for attempt in 0..max_attempts {
+            let resp = clients
+                .send_request_with_fallback(&url, |c| c.get(&url).header("CG-API-KEY", trimmed_key))
+                .await
+                .map_err(|e| {
+                    let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
+                    eprintln!("[bcm-binance] CoinGlass request failed: {clean}");
+                    format!("CoinGlass 请求失败: {clean}")
+                })?;
+            let status = resp.status();
+            if status.as_u16() == 429 {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let retry_after = crate::endpoints::parse_retry_after_header_secs(resp.headers(), now_unix)
+                    .map(|s| s.clamp(1, 60))
+                    .unwrap_or(2);
+                let wait = crate::endpoints::apply_backoff_jitter(Duration::from_secs(retry_after));
+                if attempt + 1 < max_attempts
+                    && retry_after <= 8
+                    && total_inline_wait.saturating_add(wait) <= max_inline_wait
+                {
+                    tokio::time::sleep(wait).await;
+                    total_inline_wait = total_inline_wait.saturating_add(wait);
+                    continue;
+                }
+                eprintln!("[bcm-binance] CoinGlass HTTP 429 rate limited (retry_after={retry_after}s)");
+                return Err(format!("CoinGlass 接口触发限流 (HTTP 429)，请约 {retry_after} 秒后再试"));
+            }
+            if status.is_server_error() && attempt + 1 < max_attempts {
+                let backoff = Duration::from_millis(350_u64.saturating_mul((attempt as u64) + 1))
+                    .saturating_add(crate::endpoints::jitter_duration_ms(40, 200));
+                if total_inline_wait.saturating_add(backoff) <= max_inline_wait {
+                    tokio::time::sleep(backoff).await;
+                    total_inline_wait = total_inline_wait.saturating_add(backoff);
+                    continue;
+                }
+            }
+            resp_opt = Some(resp);
+            break;
+        }
+        let resp = resp_opt.ok_or_else(|| "CoinGlass 请求重试已耗尽，请稍后重试".to_string())?;
         if !resp.status().is_success() {
             let status = resp.status();
             eprintln!("[bcm-binance] CoinGlass HTTP status error: {status}");
@@ -630,7 +683,16 @@ impl DerivativesClient {
             }
         };
 
-        let (prem_res, rt_oi_res, oi_res, oi_5m_res, ls_res, tk_res, cg_res, funding_interval_hours) = tokio::join!(
+        let (
+            prem_res,
+            rt_oi_res,
+            oi_res,
+            oi_5m_res,
+            ls_res,
+            tk_res,
+            cg_res,
+            (funding_interval_hours, funding_info_warning),
+        ) = tokio::join!(
             prem_raw_fut,
             self.pool.get_json(&rt_oi_path),
             self.pool.get_json(&oi_path),
@@ -861,6 +923,7 @@ impl DerivativesClient {
             recent_liquidations: sym_recent,
             coinglass_api_enhanced,
             coinglass_error,
+            funding_info_warning,
             fetched_at_ms: now_ms,
         })
     }
@@ -1926,6 +1989,120 @@ mod tests {
         ] {
             assert!(val[key].is_number(), "field {key} serialized non-number: {val}");
         }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_coinglass_retries_5xx_and_429_then_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    let resp = if n == 0 {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else if n == 1 {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else {
+                        let body = r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":12.5,"shortVolUsd1h":25.0}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let map = client
+            .fetch_coinglass_1h_liq_map_with_base(&format!("http://{addr}"), "cg_key", 1000, true)
+            .await
+            .expect("CoinGlass 503 -> 429 -> 200 should recover");
+        assert_eq!(map.get("BTC"), Some(&(12.5, 25.0)));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_funding_info_failure_surfaces_degraded_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let fut_next = now_ms + 3_600_000;
+                    if first.contains("/fapi/v1/fundingInfo") {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"{{"symbol":"BTCUSDT","markPrice":"90000.0","indexPrice":"90000.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"1000.0","time":1796453400000}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"1000.0","sumOpenInterestValue":"90000000.0","timestamp":1796453100000}]"#.to_string()
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"symbol":"BTCUSDT","longAccount":"0.55","shortAccount":"0.45","longShortRatio":"1.22","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.1","buyVol":"100.0","sellVol":"90.0","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+        let ov = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
+            .await
+            .expect("overview succeeds with degraded funding_info_warning");
+        assert_eq!(ov.funding_interval_hours, 8);
+        assert!(
+            ov.funding_info_warning.as_deref().is_some_and(|w| w.contains("fundingInfo")),
+            "expected funding_info_warning, got {:?}",
+            ov.funding_info_warning
+        );
         srv.abort();
     }
 }

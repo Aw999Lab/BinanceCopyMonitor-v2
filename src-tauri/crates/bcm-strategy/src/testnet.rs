@@ -1,3 +1,8 @@
+use bcm_binance::endpoints::{
+    apply_backoff_jitter, jitter_duration_ms, parse_binance_ban_until_secs,
+    parse_retry_after_header_secs,
+};
+use bcm_binance::futures_api::FuturesServerClock;
 use bcm_binance::personal_api::sign_hmac_sha256_hex;
 use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
 use bcm_core::{
@@ -8,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
@@ -18,10 +23,56 @@ pub const BINANCE_FUTURES_TESTNET_URL: &str = "https://testnet.binancefuture.com
 
 static TESTNET_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 
+const TESTNET_CLOCK_REFRESH_MS: i64 = 300_000;
+const TESTNET_CLOCK_RETRY_COOLDOWN_MS: i64 = 15_000;
+const MAX_TESTNET_INLINE_RETRY_SECS: u64 = 10;
+const MAX_TESTNET_TOTAL_INLINE_WAIT_SECS: u64 = 10;
+
 #[derive(Default)]
 struct SharedTestnetTimeState {
-    offset_ms: AtomicI64,
-    synced: AtomicBool,
+    clock: FuturesServerClock,
+    ban_until: StdRwLock<Option<Instant>>,
+    rate_limit_until: StdRwLock<Option<Instant>>,
+}
+
+impl SharedTestnetTimeState {
+    fn active_ban_until(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.ban_until
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .filter(|until| *until > now)
+    }
+
+    fn set_ban_cooldown(&self, secs: u64) {
+        let clamped = secs.clamp(5, 300);
+        let candidate = Instant::now() + Duration::from_secs(clamped);
+        let mut guard = self.ban_until.write().unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            Some(existing) if existing >= candidate => {}
+            _ => *guard = Some(candidate),
+        }
+    }
+
+    fn active_rate_limit_until(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.rate_limit_until
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .filter(|until| *until > now)
+    }
+
+    fn set_rate_limit_gate(&self, duration: Duration) {
+        let candidate = Instant::now() + duration;
+        let mut guard = self
+            .rate_limit_until
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            Some(existing) if existing >= candidate => {}
+            _ => *guard = Some(candidate),
+        }
+    }
 }
 
 type PositionModeCache = StdRwLock<HashMap<(String, u64), Arc<AtomicU8>>>;
@@ -365,39 +416,98 @@ impl TestnetExecutor {
 
     async fn sync_server_time(&self) -> Result<(), String> {
         let url = format!("{}/fapi/v1/time", self.base_url);
-        let resp = self
+        let t0 = FuturesServerClock::local_now_ms();
+        let resp = match self
             .clients
             .send_request_with_fallback(&url, |c| c.get(&url).timeout(Duration::from_secs(3)))
             .await
-            .map_err(|e| {
-                format!(
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.shared_time.clock.record_failure();
+                return Err(format!(
                     "Testnet 校时请求失败: {}",
                     bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
-                )
-            })?;
+                ));
+            }
+        };
         if !resp.status().is_success() {
+            self.shared_time.clock.record_failure();
             return Err(format!("Testnet 校时 HTTP {}", resp.status()));
         }
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| {
-                format!(
+        let json: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                self.shared_time.clock.record_failure();
+                return Err(format!(
                     "Testnet 校时响应解析失败: {}",
                     bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
-                )
-            })?;
+                ));
+            }
+        };
+        let t1 = FuturesServerClock::local_now_ms();
         if let Some(srv_ms) = json.get("serverTime").and_then(|v| v.as_i64()) {
-            let local_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let mid = t0.saturating_add(t1.saturating_sub(t0) / 2);
             self.shared_time
-                .offset_ms
-                .store(srv_ms - local_ms, Ordering::Relaxed);
-            self.shared_time.synced.store(true, Ordering::Relaxed);
+                .clock
+                .record_success(srv_ms.saturating_sub(mid));
+        } else {
+            self.shared_time.clock.record_failure();
         }
         Ok(())
+    }
+
+    async fn wait_rate_limit_gates(
+        &self,
+        total_inline_wait: &mut Duration,
+    ) -> Result<(), SignedRequestError> {
+        if let Some(until) = self.shared_time.active_ban_until() {
+            let rem_secs = until
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            return Err(SignedRequestError::RateLimited(format!(
+                "Testnet HTTP 418: 测试网出口冷却中（剩余 {rem_secs} 秒），请稍后再试"
+            )));
+        }
+        let max_total = Duration::from_secs(MAX_TESTNET_TOTAL_INLINE_WAIT_SECS);
+        loop {
+            if let Some(until) = self.shared_time.active_ban_until() {
+                let rem_secs = until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
+                return Err(SignedRequestError::RateLimited(format!(
+                    "Testnet HTTP 418: 测试网出口冷却中（剩余 {rem_secs} 秒），请稍后再试"
+                )));
+            }
+            let Some(until) = self.shared_time.active_rate_limit_until() else {
+                return Ok(());
+            };
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let remaining_budget = max_total.saturating_sub(*total_inline_wait);
+            if remaining > Duration::from_secs(MAX_TESTNET_INLINE_RETRY_SECS)
+                || remaining.saturating_add(Duration::from_millis(120)) > remaining_budget
+            {
+                let rem_secs = remaining.as_secs().max(1);
+                return Err(SignedRequestError::RateLimited(format!(
+                    "Testnet HTTP 429: 限流冷却剩余 {rem_secs} 秒，请稍后再试"
+                )));
+            }
+            let max_jitter = remaining_budget
+                .saturating_sub(remaining)
+                .as_millis()
+                .min(900) as u64;
+            let wait = remaining.saturating_add(jitter_duration_ms(
+                120.min(max_jitter),
+                max_jitter.max(120),
+            ));
+            tokio::time::sleep(wait).await;
+            *total_inline_wait = total_inline_wait.saturating_add(wait);
+        }
     }
 
     async fn signed_request(
@@ -428,22 +538,30 @@ impl TestnetExecutor {
                 "请先配置 Binance Futures Testnet API Key 与 Secret".into(),
             ));
         }
-        if !self.is_loopback && !self.shared_time.synced.load(Ordering::Relaxed) {
+        let is_idempotent = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+        let max_429_retries = if is_idempotent { 2usize } else { 1usize };
+        let max_total_wait = Duration::from_secs(MAX_TESTNET_TOTAL_INLINE_WAIT_SECS);
+        let mut total_inline_wait = Duration::ZERO;
+        let mut retry_429_count = 0usize;
+        let mut resynced_1021 = false;
+
+        self.wait_rate_limit_gates(&mut total_inline_wait).await?;
+        if !self.is_loopback
+            && self
+                .shared_time
+                .clock
+                .needs_refresh(TESTNET_CLOCK_REFRESH_MS, TESTNET_CLOCK_RETRY_COOLDOWN_MS)
+        {
             if let Err(sync_err) = self.sync_server_time().await {
-                eprintln!("[bcm-strategy] testnet initial sync_server_time failed: {sync_err}");
+                eprintln!("[bcm-strategy] testnet sync_server_time failed: {sync_err}");
             }
         }
 
-        let is_idempotent = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+        loop {
+            self.wait_rate_limit_gates(&mut total_inline_wait).await?;
 
-        for attempt in 0..2 {
             let build_signed_url = || {
-                let local_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let now_ms = local_ms + self.shared_time.offset_ms.load(Ordering::Relaxed);
-
+                let now_ms = self.shared_time.clock.server_now_ms();
                 let mut query_parts: Vec<String> = params
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
@@ -481,11 +599,11 @@ impl TestnetExecutor {
             })?;
 
             let status = resp.status();
-            let retry_after_secs = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
+            let now_unix_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let parsed_retry_after = parse_retry_after_header_secs(resp.headers(), now_unix_secs);
             let body_text = resp.text().await.map_err(|e| {
                 let _ = e.without_url();
                 SignedRequestError::TransportUncertain(format!(
@@ -494,26 +612,38 @@ impl TestnetExecutor {
             })?;
 
             if status.as_u16() == 418 {
-                return Err(SignedRequestError::RateLimited(
-                    "Testnet HTTP 418: 测试网接口临时限流封禁，请稍后再试".into(),
-                ));
+                let cooldown_secs = parsed_retry_after.unwrap_or(60).clamp(5, 300);
+                self.shared_time.set_ban_cooldown(cooldown_secs);
+                return Err(SignedRequestError::RateLimited(format!(
+                    "Testnet HTTP 418: 测试网接口临时限流封禁（冷却 {cooldown_secs} 秒），请稍后再试"
+                )));
             }
             if status.as_u16() == 429 {
-                if attempt == 0 {
-                    let wait_s = retry_after_secs.unwrap_or(1).clamp(1, 5);
-                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                let wait_secs = parsed_retry_after.unwrap_or(2).clamp(1, 60);
+                self.shared_time
+                    .set_rate_limit_gate(Duration::from_secs(wait_secs));
+                let jittered_delay = apply_backoff_jitter(Duration::from_secs(wait_secs));
+                let remaining_budget = max_total_wait.saturating_sub(total_inline_wait);
+                if retry_429_count < max_429_retries
+                    && wait_secs <= MAX_TESTNET_INLINE_RETRY_SECS
+                    && jittered_delay <= remaining_budget
+                {
+                    retry_429_count += 1;
+                    tokio::time::sleep(jittered_delay).await;
+                    total_inline_wait = total_inline_wait.saturating_add(jittered_delay);
                     continue;
                 }
-                return Err(SignedRequestError::RateLimited(
-                    "Testnet HTTP 429: 请求过于频繁，已触发限流退避".into(),
-                ));
+                return Err(SignedRequestError::RateLimited(format!(
+                    "Testnet HTTP 429: 请求过于频繁（建议等待 {wait_secs} 秒），已触发限流退避"
+                )));
             }
 
             let parsed_json = serde_json::from_str::<Value>(&body_text);
             if !status.is_success() {
                 if let Ok(ref body) = parsed_json {
                     let code = body.get("code").and_then(|v| v.as_i64());
-                    if code == Some(-1021) && attempt == 0 {
+                    if code == Some(-1021) && !resynced_1021 {
+                        resynced_1021 = true;
                         if let Err(sync_err) = self.sync_server_time().await {
                             return Err(SignedRequestError::Rejected(format!(
                                 "Testnet 时间戳偏移 (-1021) 且校时失败: {}",
@@ -521,6 +651,29 @@ impl TestnetExecutor {
                             )));
                         }
                         continue;
+                    }
+                    if code == Some(-1003) {
+                        let raw_msg = body
+                            .get("msg")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("too many requests");
+                        let msg = bcm_core::sanitize_error_for_ui(raw_msg);
+                        let now_ms = now_unix_secs.saturating_mul(1000);
+                        let parsed_ban = parse_binance_ban_until_secs(raw_msg, now_ms)
+                            .or(parsed_retry_after);
+                        if raw_msg.to_ascii_lowercase().contains("banned") {
+                            let cooldown_secs = parsed_ban.unwrap_or(60).clamp(5, 300);
+                            self.shared_time.set_ban_cooldown(cooldown_secs);
+                            return Err(SignedRequestError::RateLimited(format!(
+                                "Testnet HTTP {status} (code=-1003，冷却 {cooldown_secs} 秒): {msg}"
+                            )));
+                        }
+                        let wait_secs = parsed_ban.unwrap_or(2).clamp(1, 60);
+                        self.shared_time
+                            .set_rate_limit_gate(Duration::from_secs(wait_secs));
+                        return Err(SignedRequestError::RateLimited(format!(
+                            "Testnet HTTP {status} (code=-1003): {msg}"
+                        )));
                     }
                     if matches!(code, Some(-4061) | Some(-1106)) {
                         shared_position_mode(&self.base_url, key).store(0, Ordering::Release);
@@ -557,9 +710,6 @@ impl TestnetExecutor {
                 ))
             });
         }
-        Err(SignedRequestError::RateLimited(
-            "Testnet 请求重试耗尽".into(),
-        ))
     }
 
     async fn reconcile_order_by_client_id(
@@ -4069,5 +4219,92 @@ mod tests {
             "SHARED_TESTNET_TIME_MAP must stay bounded at <= 64 entries, got {}",
             map.len()
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_testnet_418_arms_shared_cooldown_and_429_respects_long_retry_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let mode = Arc::new(AtomicU8::new(0)); // 0 => 418, 1 => 429 long
+        let mode_bg = mode.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_bg.clone();
+                let m = mode_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = if m.load(Ordering::Relaxed) == 0 {
+                        "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 20\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 25\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let exec_a = TestnetExecutor::new(Some(&base)).expect("exec_a");
+        let exec_b = TestnetExecutor::new(Some(&base)).expect("exec_b");
+
+        let err1 = exec_a
+            .fetch_usdt_balance("k", "s")
+            .await
+            .expect_err("first 418 must fail");
+        assert!(err1.contains("418"), "got {err1}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second executor targeting same Testnet base URL must share 418 cooldown and skip network
+        let err2 = exec_b
+            .fetch_usdt_balance("k", "s")
+            .await
+            .expect_err("second call during 418 cooldown must be blocked locally");
+        assert!(err2.contains("418"), "got {err2}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "shared 418 cooldown must block subsequent calls without hitting Testnet"
+        );
+
+        // Now test 429 with Retry-After: 25 on a separate mock port (must fail fast instead of clamping to 5s sleep)
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_bg = hits2.clone();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener2.accept().await {
+                let h = hits2_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 25\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let exec2 = TestnetExecutor::new(Some(&format!("http://{addr2}"))).expect("exec2");
+        let started = std::time::Instant::now();
+        let err_429 = exec2
+            .fetch_usdt_balance("k", "s")
+            .await
+            .expect_err("429 Retry-After: 25 must return RateLimited immediately");
+        assert!(err_429.contains("429"), "got {err_429}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "429 Retry-After: 25 must NOT sleep 5s+ and retry blindly (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+        srv2.abort();
     }
 }

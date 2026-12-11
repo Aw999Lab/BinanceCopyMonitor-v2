@@ -3069,7 +3069,7 @@ impl AppCoreState {
 
     pub async fn personal_client(&self) -> PersonalAccountClient {
         let pool = self.endpoint_pool.read().await.clone();
-        PersonalAccountClient::new(pool)
+        PersonalAccountClient::with_shared_clock(pool, self.futures_server_clock.clone())
     }
 
     pub fn load_personal_api_credentials_sync(
@@ -5899,7 +5899,18 @@ pub async fn dismiss_alert_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
     alert_id: Option<String>,
+    jump_symbol: Option<String>,
 ) -> Result<(), String> {
+    if let Some(clean_sym) = jump_symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 24 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(|s| s.to_ascii_uppercase())
+    {
+        #[cfg(desktop)]
+        crate::restore_desktop_main_window(&app);
+        let _ = app.emit_to("main", "overlay-jump-symbol", clean_sym);
+    }
     if let Some(id) = alert_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let (gen_id, snapshot) = state.remove_overlay_alert_and_bump(id);
         let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
@@ -13961,6 +13972,7 @@ mod tests {
                     recent_liquidations: vec![],
                     coinglass_api_enhanced: false,
                     coinglass_error: None,
+                    funding_info_warning: None,
                     fetched_at_ms: now_ms,
                 },
             );

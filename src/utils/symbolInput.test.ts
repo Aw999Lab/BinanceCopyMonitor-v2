@@ -49,4 +49,31 @@ describe('symbolInput', () => {
     expect(resolveFuturesSymbolInput('USDT')).toBeNull();
     expect(resolveFuturesSymbolInput('中文!@#')).toBeNull();
   });
+
+  it('resolves common Chinese cryptocurrency aliases to USD-M perpetual symbols (#602)', () => {
+    expect(resolveFuturesSymbolInput('比特币')).toEqual({
+      symbol: 'BTCUSDT',
+      autoCompletedFrom: '比特币',
+    });
+    expect(resolveFuturesSymbolInput('以太坊')).toEqual({
+      symbol: 'ETHUSDT',
+      autoCompletedFrom: '以太坊',
+    });
+    expect(resolveFuturesSymbolInput('索拉纳')).toEqual({
+      symbol: 'SOLUSDT',
+      autoCompletedFrom: '索拉纳',
+    });
+    expect(resolveFuturesSymbolInput('狗狗币')).toEqual({
+      symbol: 'DOGEUSDT',
+      autoCompletedFrom: '狗狗币',
+    });
+    expect(resolveFuturesSymbolInput('比特币永续')).toEqual({
+      symbol: 'BTCUSDT',
+      autoCompletedFrom: '比特币永续',
+    });
+    expect(resolveFuturesSymbolInput('以太坊USDC')).toEqual({
+      symbol: 'ETHUSDC',
+      autoCompletedFrom: '以太坊USDC',
+    });
+  });
 });

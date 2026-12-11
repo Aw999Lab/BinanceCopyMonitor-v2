@@ -204,3 +204,26 @@ select {
   white-space: nowrap;
   flex-shrink: 0;
 }
+
+.bn-tiny-btn {
+  position: relative;
+  background: var(--color-Input);
+  color: var(--color-PrimaryText);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bn-tiny-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

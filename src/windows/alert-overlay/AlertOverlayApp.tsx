@@ -214,6 +214,21 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       event={fallbackAlert}
       standalone
       pendingQueueCount={queue.length > 1 ? queue.length - 1 : 0}
+      onJumpToSymbol={
+        fallbackAlert.symbol
+          ? (sym) => {
+              const targetId = activeToast?.id;
+              if (queue.length > 1 && targetId) {
+                setQueue((prev) => prev.filter((item) => item.id !== targetId));
+              } else {
+                setQueue([]);
+              }
+              void bridge.dismissOverlay(targetId, sym).catch((err) => {
+                console.warn('[bcm] alert-overlay jumpToSymbol dismissOverlay failed:', err);
+              });
+            }
+          : undefined
+      }
       onDismiss={() => {
         if (queue.length > 1 && activeToast) {
           const dismissedId = activeToast.id;

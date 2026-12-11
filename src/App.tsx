@@ -583,6 +583,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     'watched_positions',
   );
   const [futuresTraderOverlayJumpSeq, setFuturesTraderOverlayJumpSeq] = useState(0);
+  const [futuresTraderOverlayClearSeq, setFuturesTraderOverlayClearSeq] = useState(0);
   const [futuresBottomJumpSeq, setFuturesBottomJumpSeq] = useState(0);
   const skipNextSectionScrollResetRef = useRef(false);
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
@@ -2463,9 +2464,37 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     setCachedSquarePosts((prev) => mergeSquarePosts(posts, prev, 60));
   }, []);
   const handleJumpToFuturesChart = useCallback((sym: string) => {
-    setActiveSymbol(mapSymbolToUsdmChart(sym) ?? 'BTCUSDT');
+    futuresViewPrefsRef.current = {
+      ...futuresViewPrefsRef.current,
+      showTraderOverlay: false,
+    };
+    setFuturesTraderOverlayClearSeq((n) => n + 1);
+    setActiveSymbol(mapSymbolToUsdmChart(sym) ?? resolveFuturesSymbolInput(sym)?.symbol ?? 'BTCUSDT');
     setSection('futures');
   }, []);
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onOverlayJumpSymbol?.((sym) => {
+        if (active) {
+          handleJumpToFuturesChart(sym);
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!active) fn();
+          else unlisten = fn;
+        },
+        (err) => {
+          console.warn('[bcm] onOverlayJumpSymbol subscribe failed:', err);
+        },
+      );
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge, handleJumpToFuturesChart]);
   const handleNavigateFromAcademy = useCallback((target: AcademyJumpTarget) => {
     if (target === 'futures_personal_compare') {
       setBottomTab('personal_compare');
@@ -3149,6 +3178,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             onChangeBottomTab={setBottomTab}
             scrollToBottomSeq={futuresBottomJumpSeq}
             traderOverlayJumpSeq={futuresTraderOverlayJumpSeq}
+            traderOverlayClearSeq={futuresTraderOverlayClearSeq}
             resumeResyncSeq={resumeResyncSeq}
             storageProfile={runtimeProfile.profile}
             storageProfileReady={runtimeProfileLoaded}

@@ -63,6 +63,7 @@ import {
 } from '../../utils/symbolInput';
 
 import type { ProxyMode } from '../../bridge/types';
+import { FundingCountdown } from '../../design-system/FundingCountdown';
 
 interface AnomalyRadarProps {
   bridge: BcmBridge;
@@ -1675,6 +1676,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [ruleOneShot, setRuleOneShot] = useState(true);
   const [ruleStatusMsg, setRuleStatusMsg] = useState<string | null>(null);
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [confirmResetConfig, setConfirmResetConfig] = useState(false);
   const addingRuleRef = useRef(false);
   const priceRulesSeqRef = useRef(0);
   const viewMountedRef = useRef(true);
@@ -2053,6 +2056,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   const handleDeletePriceRule = async (rule: PriceAlertRule) => {
     if (busyRuleId || addingRuleRef.current) return;
+    setConfirmDeleteRuleId(null);
     setBusyRuleId(rule.id);
     const seq = ++priceRulesSeqRef.current;
     try {
@@ -2097,6 +2101,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   };
 
   const handleResetDefaultConfig = async () => {
+    setConfirmResetConfig(false);
     const defaults = { ...DEFAULT_ANOMALY_THRESHOLDS };
     try {
       const saved = await bridge.saveAnomalyRuleConfig(defaults);
@@ -2408,8 +2413,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     </span>
                   </span>
                   {overview && (
-                    <span className="bn-badge-tag">
+                    <span
+                      className="bn-badge-tag"
+                      title={overview.funding_info_warning || undefined}
+                      style={
+                        overview.funding_info_warning
+                          ? { color: 'var(--color-PrimaryYellow)', borderColor: 'rgba(252, 213, 53, 0.35)' }
+                          : undefined
+                      }
+                    >
                       {sanitizeFundingIntervalHours(overview.funding_interval_hours)}h结算
+                      {overview.funding_info_warning ? ' (降级)' : ''}
                     </span>
                   )}
                 </div>
@@ -2435,6 +2449,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       )
                     : '--'}
                   {overview && fundingMeta.label ? ` · ${fundingMeta.label}` : ''}
+                  {overview && isFiniteNumber(overview.next_funding_time_ms) && overview.next_funding_time_ms > 0 && (
+                    <>
+                      {' · 结算 '}
+                      <FundingCountdown nextFundingTimeMs={overview.next_funding_time_ms} />
+                    </>
+                  )}
                 </span>
               </div>
 
@@ -3062,16 +3082,41 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             >
                               {status.toggleLabel}
                             </button>
-                            <button
-                              type="button"
-                              className="bn-tiny-btn"
-                              aria-label={`删除 ${r.symbol} 点位预警`}
-                              style={{ whiteSpace: 'nowrap' }}
-                              disabled={isBusy}
-                              onClick={() => void handleDeletePriceRule(r)}
-                            >
-                              删除
-                            </button>
+                            {confirmDeleteRuleId === r.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="bn-tiny-btn"
+                                  aria-label={`确认删除 ${r.symbol} 点位预警`}
+                                  style={{ whiteSpace: 'nowrap', color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
+                                  disabled={isBusy}
+                                  onClick={() => void handleDeletePriceRule(r)}
+                                >
+                                  确认删除
+                                </button>
+                                <button
+                                  type="button"
+                                  className="bn-tiny-btn"
+                                  aria-label={`取消删除 ${r.symbol} 点位预警`}
+                                  style={{ whiteSpace: 'nowrap' }}
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteRuleId(null)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="bn-tiny-btn"
+                                aria-label={`删除 ${r.symbol} 点位预警`}
+                                style={{ whiteSpace: 'nowrap' }}
+                                disabled={isBusy}
+                                onClick={() => setConfirmDeleteRuleId(r.id)}
+                              >
+                                删除
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -3177,14 +3222,35 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               >
                 保存短线精灵阈值配置
               </button>
-              <button
-                type="button"
-                className="bn-btn-gray"
-                style={{ height: 38 }}
-                onClick={() => void handleResetDefaultConfig()}
-              >
-                恢复默认阈值
-              </button>
+              {confirmResetConfig ? (
+                <>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    style={{ height: 38, color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)', fontWeight: 700 }}
+                    onClick={() => void handleResetDefaultConfig()}
+                  >
+                    确认恢复默认
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    style={{ height: 38 }}
+                    onClick={() => setConfirmResetConfig(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  style={{ height: 38 }}
+                  onClick={() => setConfirmResetConfig(true)}
+                >
+                  恢复默认阈值
+                </button>
+              )}
             </div>
           </div>
         </div>

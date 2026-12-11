@@ -149,6 +149,8 @@ import {
   mapSymbolToUsdmChart,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
+import { FundingCountdown } from '../../design-system/FundingCountdown';
+import { formatLocalUtcOffsetLabel } from '../../utils/timeFormat';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
@@ -416,6 +418,7 @@ interface FuturesWorkspaceProps {
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
   scrollToBottomSeq?: number;
   traderOverlayJumpSeq?: number;
+  traderOverlayClearSeq?: number;
   resumeResyncSeq?: number;
   storageProfile?: string | null;
   storageProfileReady?: boolean;
@@ -756,8 +759,10 @@ function drawFittedAxisText(
   ctx.fillText(text, x, y, maxWidth);
 }
 
-function formatAxisTimestamp(ms: number, interval: string): string {
+export function formatAxisTimestamp(ms: number, interval: string): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '--';
   const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '--';
   if (interval === '1d') {
     return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
   }
@@ -2797,6 +2802,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   onChangeBottomTab,
   scrollToBottomSeq = 0,
   traderOverlayJumpSeq = 0,
+  traderOverlayClearSeq = 0,
   resumeResyncSeq = 0,
   storageProfile = null,
   storageProfileReady = true,
@@ -2928,6 +2934,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setShowTraderOverlay(true);
     }
   }, [traderOverlayJumpSeq]);
+  const prevTraderOverlayClearSeqRef = useRef(traderOverlayClearSeq);
+  useEffect(() => {
+    if (traderOverlayClearSeq > 0 && traderOverlayClearSeq !== prevTraderOverlayClearSeqRef.current) {
+      prevTraderOverlayClearSeqRef.current = traderOverlayClearSeq;
+      setShowTraderOverlay(false);
+    }
+  }, [traderOverlayClearSeq]);
   const [fitTraderOverlay, setFitTraderOverlay] = useState(
     initialViewPrefs?.fitTraderOverlay ?? false,
   );
@@ -5286,6 +5299,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const tx = Math.min(Math.max(4, cx - w / 2), Math.max(4, candlePlotW - w - 4));
         ctx.fillText(label, tx, timeAxisY);
       }
+      ctx.fillStyle = isLight ? '#707A8A' : '#848E9C';
+      drawFittedAxisText(
+        ctx,
+        formatLocalUtcOffsetLabel(),
+        plotW + 6,
+        timeAxisY,
+        axisW - 9,
+        canvasFont(9),
+        canvasFont(8),
+      );
       ctx.restore();
 
       // Candlesticks & obstacle bounding boxes for overlay label avoidance
@@ -7187,10 +7210,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   title={
                     activeDerivError && !isFiniteNumber(activeFundingRatePct)
                       ? `资金费率拉取异常：${activeDerivError}`
-                      : getFundingRateVisualMeta(
-                          activeFundingRatePct,
-                          derivatives?.funding_interval_hours,
-                        ).label || undefined
+                      : derivatives?.funding_info_warning
+                        ? derivatives.funding_info_warning
+                        : getFundingRateVisualMeta(
+                            activeFundingRatePct,
+                            derivatives?.funding_interval_hours,
+                          ).label || undefined
                   }
                   style={{
                     color:
@@ -7202,11 +7227,26 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           ).color,
                   }}
                 >
-                  {isFiniteNumber(activeFundingRatePct)
-                    ? `${isDisplayNonNegative(activeFundingRatePct, 4) ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
-                    : activeDerivError
-                      ? '拉取异常'
-                      : '--'}
+                  <span>
+                    {isFiniteNumber(activeFundingRatePct)
+                      ? `${isDisplayNonNegative(activeFundingRatePct, 4) ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
+                      : activeDerivError
+                        ? '拉取异常'
+                        : '--'}
+                  </span>
+                  {derivatives &&
+                    isFiniteNumber(derivatives.next_funding_time_ms) &&
+                    derivatives.next_funding_time_ms > 0 && (
+                      <FundingCountdown
+                        nextFundingTimeMs={derivatives.next_funding_time_ms}
+                        prefix=" "
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 500,
+                          color: 'var(--color-SecondaryText)',
+                        }}
+                      />
+                    )}
                 </span>
               </div>
 

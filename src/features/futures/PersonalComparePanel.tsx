@@ -183,6 +183,23 @@ export function PersonalComparePanel({
             </div>
           )}
 
+          {comparisonReport?.data_warning && (
+            <div
+              role="status"
+              style={{
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: 'rgba(252, 213, 53, 0.1)',
+                border: '1px solid rgba(252, 213, 53, 0.35)',
+                color: 'var(--color-PrimaryYellow)',
+                fontSize: 12,
+                lineHeight: '18px',
+              }}
+            >
+              降级提示：{comparisonReport.data_warning}
+            </div>
+          )}
+
           <div className="bn-table-scroll">
             <table className="bn-tbl num">
               <thead>

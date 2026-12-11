@@ -344,7 +344,7 @@ pub(crate) fn try_acquire_instance_lock(
 }
 
 #[cfg(desktop)]
-fn restore_desktop_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub(crate) fn restore_desktop_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();

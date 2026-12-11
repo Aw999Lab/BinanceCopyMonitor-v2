@@ -1,10 +1,13 @@
-use crate::futures_api::{parse_f64_val, parse_i64_val};
+use crate::futures_api::{
+    parse_f64_val, parse_i64_val, sync_futures_server_clock, FuturesServerClock,
+};
 use crate::{BinanceNetError, EndpointPool};
 use bcm_core::{PersonalAccountSnapshot, PersonalPosition, PositionSideLabel};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex as AsyncMutex;
 
 /// Computes lowercase hex HMAC-SHA256 signature for Binance signed REST queries.
 pub fn sign_hmac_sha256_hex(secret: &str, payload: &str) -> String {
@@ -23,11 +26,30 @@ pub fn sign_hmac_sha256_hex(secret: &str, payload: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PersonalAccountClient {
     pool: Arc<EndpointPool>,
+    clock: Arc<FuturesServerClock>,
+    sync_lock: Arc<AsyncMutex<()>>,
 }
 
 impl PersonalAccountClient {
     pub fn new(pool: Arc<EndpointPool>) -> Self {
-        Self { pool }
+        Self::with_shared_clock(pool, Arc::new(FuturesServerClock::new()))
+    }
+
+    pub fn with_shared_clock(pool: Arc<EndpointPool>, clock: Arc<FuturesServerClock>) -> Self {
+        Self {
+            pool,
+            clock,
+            sync_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    async fn resync_clock_coalesced(&self) -> Result<i64, BinanceNetError> {
+        let _guard = self.sync_lock.lock().await;
+        // If another concurrent call just succeeded syncing the clock within 2s, reuse it.
+        if self.clock.synced_within(2_000) {
+            return Ok(self.clock.offset_ms());
+        }
+        sync_futures_server_clock(&self.pool, &self.clock).await
     }
 
     async fn get_signed(&self, path: &str, api_key: &str, api_secret: &str) -> Result<Value, BinanceNetError> {
@@ -40,17 +62,24 @@ impl PersonalAccountClient {
         }
 
         let headers = [("X-MBX-APIKEY", key)];
-        self.pool
-            .get_json_with_signer(&headers, || {
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let query = format!("recvWindow=10000&timestamp={now_ms}");
-                let sig = sign_hmac_sha256_hex(secret, &query);
-                format!("{path}?{query}&signature={sig}")
-            })
-            .await
+        let sign_path = || {
+            let now_ms = self.clock.server_now_ms();
+            let query = format!("recvWindow=10000&timestamp={now_ms}");
+            let sig = sign_hmac_sha256_hex(secret, &query);
+            format!("{path}?{query}&signature={sig}")
+        };
+        match self.pool.get_json_with_signer(&headers, sign_path).await {
+            Err(BinanceNetError::TimestampSkew(skew_msg)) => {
+                if let Err(sync_err) = self.resync_clock_coalesced().await {
+                    eprintln!(
+                        "[bcm-binance] personal API -1021 clock resync failed: {sync_err}"
+                    );
+                    return Err(BinanceNetError::TimestampSkew(skew_msg));
+                }
+                self.pool.get_json_with_signer(&headers, sign_path).await
+            }
+            other => other,
+        }
     }
 
     pub async fn fetch_personal_account(
@@ -66,42 +95,57 @@ impl PersonalAccountClient {
 
         let mut risk_map: HashMap<(String, PositionSideLabel), (Option<f64>, Option<f64>)> =
             HashMap::new();
-        if let Ok(risk_json) = risk_res {
-            if let Some(items) = risk_json.as_array() {
-                for row in items {
-                    let Some(sym) = row
-                        .get("symbol")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_ascii_uppercase())
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let amt = parse_f64_val(row.get("positionAmt")).unwrap_or(0.0);
-                    if amt.abs() <= 1e-12 {
-                        continue;
-                    }
-                    let pside = row
-                        .get("positionSide")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("BOTH")
-                        .trim()
-                        .to_ascii_uppercase();
-                    let side = match pside.as_str() {
-                        "LONG" => PositionSideLabel::Long,
-                        "SHORT" => PositionSideLabel::Short,
-                        _ => {
-                            if amt >= 0.0 {
-                                PositionSideLabel::Long
-                            } else {
-                                PositionSideLabel::Short
-                            }
+        let mut data_warning: Option<String> = None;
+        match risk_res {
+            Ok(risk_json) => {
+                if let Some(items) = risk_json.as_array() {
+                    for row in items {
+                        let Some(sym) = row
+                            .get("symbol")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let amt = parse_f64_val(row.get("positionAmt")).unwrap_or(0.0);
+                        if amt.abs() <= 1e-12 {
+                            continue;
                         }
-                    };
-                    let mark = parse_f64_val(row.get("markPrice")).filter(|&v| v > 0.0);
-                    let liq = parse_f64_val(row.get("liquidationPrice")).filter(|&v| v > 0.0);
-                    risk_map.insert((sym, side), (mark, liq));
+                        let pside = row
+                            .get("positionSide")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("BOTH")
+                            .trim()
+                            .to_ascii_uppercase();
+                        let side = match pside.as_str() {
+                            "LONG" => PositionSideLabel::Long,
+                            "SHORT" => PositionSideLabel::Short,
+                            _ => {
+                                if amt >= 0.0 {
+                                    PositionSideLabel::Long
+                                } else {
+                                    PositionSideLabel::Short
+                                }
+                            }
+                        };
+                        let mark = parse_f64_val(row.get("markPrice")).filter(|&v| v > 0.0);
+                        let liq = parse_f64_val(row.get("liquidationPrice")).filter(|&v| v > 0.0);
+                        risk_map.insert((sym, side), (mark, liq));
+                    }
+                } else {
+                    eprintln!("[bcm-binance] personal /fapi/v2/positionRisk returned non-array payload");
+                    data_warning = Some(
+                        "持仓风险明细 (/fapi/v2/positionRisk) 返回格式异常，强平价暂不可用，标记价已降级按未实现盈亏推算".into(),
+                    );
                 }
+            }
+            Err(err) => {
+                let clean = bcm_core::sanitize_error_for_ui(&err.to_string());
+                eprintln!("[bcm-binance] personal /fapi/v2/positionRisk degraded: {clean}");
+                data_warning = Some(format!(
+                    "持仓风险明细 (/fapi/v2/positionRisk) 拉取失败（{clean}），强平价暂不可用，标记价已降级按未实现盈亏推算"
+                ));
             }
         }
 
@@ -226,6 +270,7 @@ impl PersonalAccountClient {
             effective_leverage,
             positions,
             fetched_at_ms,
+            data_warning,
         })
     }
 }
@@ -670,5 +715,146 @@ mod tests {
         let val = serde_json::to_value(&snap).expect("serialize PersonalAccountSnapshot");
         assert!(val["total_notional_usdt"].is_number(), "got {val}");
         assert!(val["positions"][0]["notional_usdt"].is_number(), "got {val}");
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_personal_api_resyncs_clock_on_1021_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let acc_hits = Arc::new(AtomicUsize::new(0));
+        let acc_hits_bg = acc_hits.clone();
+        // Pretend exchange server clock is 30_000ms ahead of local clock.
+        let server_offset_ms = 30_000_i64;
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let acc_hits_c = acc_hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let server_now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                        + server_offset_ms;
+
+                    let (status, body) = if req.contains("GET /fapi/v1/time") {
+                        ("200 OK", format!(r#"{{"serverTime":{server_now_ms}}}"#))
+                    } else if req.contains("GET /fapi/v2/account?") {
+                        let hit = acc_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let req_ts = req
+                            .split("timestamp=")
+                            .nth(1)
+                            .and_then(|s| {
+                                let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                                d.parse::<i64>().ok()
+                            })
+                            .unwrap_or(0);
+                        if hit == 0 || (server_now_ms - req_ts).abs() > 10_000 {
+                            (
+                                "400 Bad Request",
+                                r#"{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"totalWalletBalance":"500.0","totalMarginBalance":"500.0","availableBalance":"500.0","totalUnrealizedProfit":"0.0","positions":[]}"#.to_string(),
+                            )
+                        }
+                    } else if req.contains("GET /fapi/v2/positionRisk?") {
+                        ("200 OK", "[]".to_string())
+                    } else {
+                        ("404 Not Found", r#"{"code":-1,"msg":"not found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client
+            .fetch_personal_account("k", "s")
+            .await
+            .expect("must recover from -1021 via /fapi/v1/time resync");
+        assert!((snap.margin_balance_usdt - 500.0).abs() < 1e-6);
+        assert!(acc_hits.load(Ordering::SeqCst) >= 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_575_personal_api_surfaces_position_risk_failure_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status, body) = if req.contains("GET /fapi/v2/account?") {
+                        (
+                            "200 OK",
+                            r#"{
+                                "totalWalletBalance": "1000.00",
+                                "totalMarginBalance": "1050.00",
+                                "availableBalance": "800.00",
+                                "totalUnrealizedProfit": "50.00",
+                                "positions": [
+                                    {"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.1","entryPrice":"95000.0","unrealizedProfit":"50.0","leverage":"10","isolated":false}
+                                ]
+                            }"#,
+                        )
+                    } else if req.contains("GET /fapi/v2/positionRisk?") {
+                        ("503 Service Unavailable", r#"{"code":-1,"msg":"busy"}"#)
+                    } else {
+                        ("404 Not Found", r#"{"code":-1,"msg":"unexpected"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client
+            .fetch_personal_account("k", "s")
+            .await
+            .expect("account succeeds even if positionRisk degrades");
+        assert_eq!(snap.positions.len(), 1);
+        assert!(snap.positions[0].liquidation_price.is_none());
+        let warn = snap
+            .data_warning
+            .as_deref()
+            .expect("positionRisk failure must populate data_warning");
+        assert!(warn.contains("positionRisk") && warn.contains("强平价"), "got {warn}");
+        srv.abort();
     }
 }

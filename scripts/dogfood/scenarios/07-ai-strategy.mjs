@@ -97,10 +97,18 @@ export async function run(page, ctx) {
   const killBtn = page.getByRole('button', { name: /紧急一键全平/ });
   await killBtn.waitFor({ state: 'visible', timeout: 5000 });
   await killBtn.click();
+  const confirmKillBtn = page.getByRole('button', { name: '确认一键全平' }).first();
+  if (await confirmKillBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await confirmKillBtn.click();
+  }
   await page.getByText('已熔断 (Kill Switch)').waitFor({ state: 'visible', timeout: 8000 });
-  const resetStrategyBtn = page.getByRole('button', { name: /重置模拟盘 \/ 解除熔断/ });
+  const resetStrategyBtn = page.getByRole('button', { name: /重置模拟盘 \/ 解除熔断|解除熔断 \/ 重置基准/ });
   await resetStrategyBtn.waitFor({ state: 'visible', timeout: 8000 });
   await resetStrategyBtn.click();
+  const confirmResetBtn = page.getByRole('button', { name: '确认重置' }).first();
+  if (await confirmResetBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await confirmResetBtn.click();
+  }
   await page.getByText(/熔断锁已解除/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   const rowCount = await page.locator('.as-container table tbody tr').count();
@@ -170,6 +178,10 @@ export async function run(page, ctx) {
   const resetMemeBtn = page.getByRole('button', { name: '重置模拟盘' });
   await resetMemeBtn.waitFor({ state: 'visible', timeout: 5000 });
   await resetMemeBtn.click();
+  const confirmMemeResetBtn = page.getByRole('button', { name: '确认重置模拟盘' }).first();
+  if (await confirmMemeResetBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await confirmMemeResetBtn.click();
+  }
   await page.getByText(/链上金狗模拟盘已重置/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   // Switch back to Quant tab before screenshot
