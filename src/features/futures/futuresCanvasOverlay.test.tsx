@@ -1343,12 +1343,57 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       ).toBe(false);
 
       // 3) Live trade tick triggers incremental patch clearing back past prevCx (so MA segment [prevCx, cx] is never split by clip)
-      const clearBefore = baseEntry.rec.clearRectCalls.length;
       const lastBar = baseSnap.klines[baseSnap.klines.length - 1];
-      const baseFillCountBefore = baseEntry.rec.fillRectCalls.length;
       fireEvent.mouseMove(canvases[0], { clientX: 100, clientY: 100 });
+      // Wait for fonts + pending tailEnvelope / fontReadySeq / chartScale full-redraw rAFs to settle before sampling baseline (#514)
       await act(async () => {
-        tradeCb?.({
+        if (typeof document !== 'undefined' && document.fonts?.ready) {
+          await Promise.race([
+            document.fonts.ready.catch(() => {}),
+            new Promise((r) => setTimeout(r, 150)),
+          ]);
+        }
+        await new Promise<void>((resolve, reject) => {
+          let prevFills = baseEntry.rec.fillRectCalls.length;
+          let prevClears = baseEntry.rec.clearRectCalls.length;
+          let stableRounds = 0;
+          let attempts = 0;
+          const pollIdle = () => {
+            attempts += 1;
+            const curFills = baseEntry.rec.fillRectCalls.length;
+            const curClears = baseEntry.rec.clearRectCalls.length;
+            if (curFills === prevFills && curClears === prevClears) {
+              stableRounds += 1;
+            } else {
+              prevFills = curFills;
+              prevClears = curClears;
+              stableRounds = 0;
+            }
+            if (stableRounds >= 3) {
+              resolve();
+              return;
+            }
+            if (attempts >= 25) {
+              reject(new Error('Base canvas did not settle before sampling incremental baseline'));
+              return;
+            }
+            window.requestAnimationFrame(() => {
+              setTimeout(pollIdle, 20);
+            });
+          };
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              setTimeout(pollIdle, 20);
+            });
+          });
+        });
+      });
+
+      expect(typeof tradeCb).toBe('function');
+      const clearBefore = baseEntry.rec.clearRectCalls.length;
+      const baseFillCountBefore = baseEntry.rec.fillRectCalls.length;
+      await act(async () => {
+        tradeCb!({
           symbol: 'BTCUSDT',
           id: 999999,
           price: lastBar.close + 25,
@@ -1356,7 +1401,14 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           timestamp_ms: lastBar.open_time_ms + 1000,
           is_buyer_maker: false,
         });
-        await new Promise((r) => setTimeout(r, 80));
+      });
+      // Wait for coalescing timer + incremental patch rAF (especially on slower CI runners), then confirm only 2 candle rects were drawn
+      await waitFor(() => {
+        const addedClears = baseEntry.rec.clearRectCalls.slice(clearBefore);
+        expect(addedClears.some((c) => c.w >= 10)).toBe(true);
+      });
+      await act(async () => {
+        await new Promise((r) => window.requestAnimationFrame(() => setTimeout(r, 20)));
       });
       // Base canvas did incremental patch (drew 2 bars [prevIdx, idx]) and cleared a region spanning both slots
       const addedCandleRects = baseEntry.rec.fillRectCalls
