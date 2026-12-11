@@ -577,33 +577,55 @@ pub fn estimate_position_liquidation_price(
     pos: &TraderPosition,
     effective_leverage: Option<f64>,
 ) -> Option<f64> {
-    if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
-        return None;
-    }
     // Binance Copy-Trade lead portfolios are cross-margin accounts: prefer the account's
     // real effective leverage when available so a high panel slider (e.g. 50x) on a lightly
-    // utilized wallet does not fabricate a phantom near-entry liquidation line. Fall back
-    // to `pos.leverage` for isolated positions or when effective leverage is unavailable.
-    let lev = effective_leverage
-        .filter(|l| l.is_finite() && *l > 0.0)
-        .or_else(|| {
-            pos.leverage
-                .map(|l| l as f64)
-                .filter(|&l| l.is_finite() && l > 0.0)
-        })?;
+    // utilized wallet does not fabricate a phantom near-entry liquidation line.
+    // Because `effective_leverage = total_notional / dynamic_equity` is evaluated at `mark_price`,
+    // the cross-margin balance equation anchors on `mark_price` and is not clamped to `entry_price`.
+    // Fall back to `pos.leverage` anchored on `entry_price` only when `effective_leverage` is `None`.
+    let eff_lev = effective_leverage.filter(|l| l.is_finite() && *l > 0.0);
+    let (lev, base_price, clamp_to_entry) = if let Some(l) = eff_lev {
+        let mark_anchor = if pos.mark_price.is_finite() && pos.mark_price > 0.0 {
+            pos.mark_price
+        } else if pos.entry_price.is_finite() && pos.entry_price > 0.0 {
+            pos.entry_price
+        } else {
+            return None;
+        };
+        (l, mark_anchor, false)
+    } else {
+        if !pos.entry_price.is_finite() || pos.entry_price <= 0.0 {
+            return None;
+        }
+        let iso_lev = pos
+            .leverage
+            .map(|l| l as f64)
+            .filter(|&l| l.is_finite() && l > 0.0)?;
+        (iso_lev, pos.entry_price, true)
+    };
     let mmr = 0.004_f64;
     if 1.0 / lev <= mmr {
-        // High leverage (>= 250x) or near-depleted cross equity: initial margin <= mmr,
-        // clamp to entry_price so liquidation never inverts onto the profitable side.
-        return Some(pos.entry_price);
+        // High leverage (>= 250x) or near-depleted equity: initial margin <= mmr,
+        // clamp to `base_price` so liquidation never inverts onto the profitable side.
+        return Some(base_price);
     }
     match pos.side {
         PositionSideLabel::Long => {
-            Some((pos.entry_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).clamp(0.0, pos.entry_price))
+            let raw = (base_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).max(0.0);
+            Some(if clamp_to_entry {
+                raw.min(pos.entry_price)
+            } else {
+                raw
+            })
         }
         PositionSideLabel::Short => {
-            let raw = pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr));
-            Some(crate::finite_or(raw, pos.entry_price).max(pos.entry_price))
+            let raw = base_price * ((1.0 + 1.0 / lev) / (1.0 + mmr));
+            let guarded = crate::finite_or(raw, base_price).max(base_price);
+            Some(if clamp_to_entry {
+                guarded.max(pos.entry_price)
+            } else {
+                guarded
+            })
         }
     }
 }
@@ -710,8 +732,8 @@ mod tests {
         };
         let liq_long =
             estimate_position_liquidation_price(&long_pos, Some(4.74)).expect("long liq");
-        // Cross-margin prioritizes account effective_leverage (4.74x) over 50x panel slider
-        assert!((liq_long - 93_800.0 * (1.0 - 1.0 / 4.74) / (1.0 - 0.004)).abs() < 1e-4);
+        // Cross-margin prioritizes account effective_leverage (4.74x) anchored on mark_price (96,420.5)
+        assert!((liq_long - 96_420.5 * (1.0 - 1.0 / 4.74) / (1.0 - 0.004)).abs() < 1e-4);
         let liq_long_iso =
             estimate_position_liquidation_price(&long_pos, None).expect("long iso liq");
         assert!((liq_long_iso - 93_800.0 * (1.0 - 1.0 / 50.0) / (1.0 - 0.004)).abs() < 1e-4);
@@ -728,10 +750,10 @@ mod tests {
             leverage_inferred: false,
             is_hidden_penetrated: false,
         };
-        // Falls back to effective_leverage = 10x -> 3500 * (1 + 1/10) / (1 + 0.004) = 3834.66
+        // Cross-margin effective_leverage = 10x anchored on mark_price (3,450) -> 3450 * 1.1 / 1.004 = 3779.88
         let liq_short =
             estimate_position_liquidation_price(&short_pos, Some(10.0)).expect("short liq");
-        assert!((liq_short - 3_500.0 * (1.0 + 1.0 / 10.0) / (1.0 + 0.004)).abs() < 1e-4);
+        assert!((liq_short - 3_450.0 * (1.0 + 1.0 / 10.0) / (1.0 + 0.004)).abs() < 1e-4);
     }
 
     #[test]
@@ -858,6 +880,7 @@ mod tests {
         let mut short_10x = long_1x.clone();
         short_10x.side = PositionSideLabel::Short;
         short_10x.entry_price = 3_500.0;
+        short_10x.mark_price = 3_500.0;
         short_10x.leverage = None;
         let liq_short_10x =
             estimate_position_liquidation_price(&short_10x, Some(10.0)).expect("short 10x");
@@ -865,6 +888,7 @@ mod tests {
 
         let mut long_200x = long_1x;
         long_200x.entry_price = 100_000.0;
+        long_200x.mark_price = 100_000.0;
         long_200x.leverage = None;
         let liq_long_200x =
             estimate_position_liquidation_price(&long_200x, Some(200.0)).expect("long 200x");
@@ -1006,6 +1030,7 @@ mod tests {
         // 2) Cross-margin account effective_leverage (2.0x) must take precedence over 50x panel leverage
         let mut cross_pos = long_500;
         cross_pos.entry_price = 93_800.0;
+        cross_pos.mark_price = 93_800.0;
         cross_pos.leverage = Some(50);
         let liq_cross = estimate_position_liquidation_price(&cross_pos, Some(2.0)).expect("cross 2x");
         assert!(
@@ -1050,5 +1075,67 @@ mod tests {
         };
         let liq_short = estimate_position_liquidation_price(&extreme_short, Some(2.0)).expect("liq");
         assert!(liq_short.is_finite(), "short liq must stay finite, got {liq_short}");
+    }
+
+    #[test]
+    fn test_issue_554_cross_margin_liquidation_anchors_on_mark_price_unclamped() {
+        // 1) Long opened at 50,000, mark rallies to 100,000, wallet=10,000 -> equity=60,000 -> eff_lev = 100k/60k = 5/3
+        // Exact cross liq = 100,000 * (1 - 3/5) / (1 - 0.004) = 40,160.64257
+        let long_rally = TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 50_000.0,
+            mark_price: 100_000.0,
+            unrealized_pnl: 50_000.0,
+            roe_pct: 500.0,
+            leverage: Some(20),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let liq_long_rally =
+            estimate_position_liquidation_price(&long_rally, Some(100_000.0 / 60_000.0))
+                .expect("long rally liq");
+        assert!(
+            (liq_long_rally - 100_000.0 * (1.0 - 0.6) / (1.0 - 0.004)).abs() < 1e-2,
+            "cross liq must anchor on mark_price (40160.64), got {liq_long_rally}"
+        );
+
+        // 2) Long entry 93,800, mark 150,000, after withdrawal/other loss eff_lev = 10x:
+        // Real cross liq = 150,000 * 0.9 / 0.996 = 135,542.17 (> entry_price 93,800, must NOT clamp to entry!)
+        let mut long_above_entry_liq = long_rally.clone();
+        long_above_entry_liq.entry_price = 93_800.0;
+        long_above_entry_liq.mark_price = 150_000.0;
+        let liq_above = estimate_position_liquidation_price(&long_above_entry_liq, Some(10.0))
+            .expect("long above entry liq");
+        assert!(
+            (liq_above - 150_000.0 * 0.9 / 0.996).abs() < 1e-2 && liq_above > 93_800.0,
+            "cross long liq must not clamp to entry_price when mark moved far up, got {liq_above}"
+        );
+
+        // 3) Short entry 100,000, mark drops to 50,000, eff_lev = 10x:
+        // Real cross liq = 50,000 * 1.1 / 1.004 = 54,780.88 (< entry_price 100,000, must NOT clamp to entry!)
+        let mut short_below_entry_liq = long_rally;
+        short_below_entry_liq.side = PositionSideLabel::Short;
+        short_below_entry_liq.entry_price = 100_000.0;
+        short_below_entry_liq.mark_price = 50_000.0;
+        let liq_short_below = estimate_position_liquidation_price(&short_below_entry_liq, Some(10.0))
+            .expect("short below entry liq");
+        assert!(
+            (liq_short_below - 50_000.0 * 1.1 / 1.004).abs() < 1e-2 && liq_short_below < 100_000.0,
+            "cross short liq must not clamp to entry_price when mark moved far down, got {liq_short_below}"
+        );
+
+        // 4) >= 250x cross effective leverage clamps to mark_price (100,000), not entry_price (50,000)
+        let mut long_500_cross = short_below_entry_liq;
+        long_500_cross.side = PositionSideLabel::Long;
+        long_500_cross.entry_price = 50_000.0;
+        long_500_cross.mark_price = 100_000.0;
+        let liq_500_cross =
+            estimate_position_liquidation_price(&long_500_cross, Some(500.0)).expect("500x cross");
+        assert!(
+            (liq_500_cross - 100_000.0).abs() < 1e-6,
+            "500x cross liq must clamp to mark_price (100,000), got {liq_500_cross}"
+        );
     }
 }

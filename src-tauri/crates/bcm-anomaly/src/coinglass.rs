@@ -173,17 +173,30 @@ pub fn estimate_liquidation_bands(
     let mut raw_bands: Vec<LiquidationClusterBand> = Vec::with_capacity(8);
 
     for (lev, weight) in tiers {
-        let dist_pct = (1.0 / (lev as f64) - mmr).max(0.005);
-        let half_w = mark_price * (dist_pct * 0.12).max(0.0012);
+        let lev_f = lev as f64;
+        let short_factor = if 1.0 / lev_f > mmr {
+            ((1.0 + 1.0 / lev_f) / (1.0 + mmr)).max(1.005)
+        } else {
+            1.005
+        };
+        let long_factor = if 1.0 / lev_f > mmr {
+            ((1.0 - 1.0 / lev_f) / (1.0 - mmr)).clamp(0.05, 0.995)
+        } else {
+            0.995
+        };
+        let short_dist_pct = (short_factor - 1.0).max(0.005);
+        let long_dist_pct = (1.0 - long_factor).max(0.005);
+        let short_half_w = mark_price * (short_dist_pct * 0.12).max(0.0012);
+        let long_half_w = mark_price * (long_dist_pct * 0.12).max(0.0012);
 
         // Short liquidation band above mark price
-        let short_center = bcm_core::finite_or_zero(mark_price * (1.0 + dist_pct));
+        let short_center = bcm_core::finite_or_zero(mark_price * short_factor);
         let short_intensity = bcm_core::finite_or_zero(oi * short_frac * weight * 0.26 * (1.0 / tilt.sqrt()));
         raw_bands.push(LiquidationClusterBand {
             leverage_tier: lev,
             is_short_liquidation: true,
-            band_low: bcm_core::finite_or_zero(short_center - half_w),
-            band_high: bcm_core::finite_or_zero(short_center + half_w),
+            band_low: bcm_core::finite_or_zero(short_center - short_half_w),
+            band_high: bcm_core::finite_or_zero(short_center + short_half_w),
             center_price: short_center,
             intensity_usdt: short_intensity,
             intensity_pct: 0.0,
@@ -191,13 +204,13 @@ pub fn estimate_liquidation_bands(
         });
 
         // Long liquidation band below mark price
-        let long_center = bcm_core::finite_or_zero((mark_price * (1.0 - dist_pct)).max(mark_price * 0.05));
+        let long_center = bcm_core::finite_or_zero(mark_price * long_factor);
         let long_intensity = bcm_core::finite_or_zero(oi * long_frac * weight * 0.26 * tilt.sqrt());
         raw_bands.push(LiquidationClusterBand {
             leverage_tier: lev,
             is_short_liquidation: false,
-            band_low: bcm_core::finite_or_zero((long_center - half_w).max(0.0)),
-            band_high: bcm_core::finite_or_zero(long_center + half_w),
+            band_low: bcm_core::finite_or_zero((long_center - long_half_w).max(0.0)),
+            band_high: bcm_core::finite_or_zero(long_center + long_half_w),
             center_price: long_center,
             intensity_usdt: long_intensity,
             intensity_pct: 0.0,
@@ -449,5 +462,33 @@ mod tests {
         let v = serde_json::to_value(&ov).expect("serialize DerivativesOverview");
         let obj = v.as_object().expect("json object");
         assert!(!obj.contains_key("coinglass_error"));
+    }
+
+    #[test]
+    fn test_issue_554_liquidation_bands_exact_mmr_denominator() {
+        let mark = 100_000.0;
+        let mmr = 0.004;
+        let bands = estimate_liquidation_bands(mark, 100_000_000.0, 50.0, 1.0);
+        let short_10x = bands
+            .iter()
+            .find(|b| b.is_short_liquidation && b.leverage_tier == 10)
+            .expect("10x short band");
+        let long_10x = bands
+            .iter()
+            .find(|b| !b.is_short_liquidation && b.leverage_tier == 10)
+            .expect("10x long band");
+
+        let expected_short_10x = mark * ((1.0 + 1.0 / 10.0) / (1.0 + mmr));
+        let expected_long_10x = mark * ((1.0 - 1.0 / 10.0) / (1.0 - mmr));
+        assert!(
+            (short_10x.center_price - expected_short_10x).abs() < 1e-4,
+            "10x short band center must use exact (1 + 1/lev)/(1 + mmr) = {expected_short_10x}, got {}",
+            short_10x.center_price
+        );
+        assert!(
+            (long_10x.center_price - expected_long_10x).abs() < 1e-4,
+            "10x long band center must use exact (1 - 1/lev)/(1 - mmr) = {expected_long_10x}, got {}",
+            long_10x.center_price
+        );
     }
 }
