@@ -99,6 +99,7 @@ describe('ci-path-filter', () => {
       'scripts/check-invariants.test.mjs',
       'scripts/dogfood/lib/concurrency.test.mjs',
       'scripts/dogfood/install-latest.test.mjs',
+      'scripts/dogfood/run.test.mjs',
     ]) {
       const winTestRes = classifyChangedFiles([winTestFile]);
       expect(winTestRes, winTestFile).toEqual({

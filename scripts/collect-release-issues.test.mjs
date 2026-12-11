@@ -73,7 +73,7 @@ describe('collect-release-issues', () => {
     expect(Array.isArray(fallbackCommits)).toBe(true);
   });
 
-  it('distinguishes explicit Closes/Fixes #N from partial 关联/refs #N and filters squash PR suffixes (#471)', () => {
+  it('distinguishes explicit Closes/Fixes/关联 #N and parenthesized issue lists from refs/See/negated clauses and filters squash PR suffixes (#471, #538)', () => {
     const commits = [
       {
         sha: 'aaa1111',
@@ -88,14 +88,51 @@ describe('collect-release-issues', () => {
       {
         sha: 'ccc3333',
         subject: 'fix(ci): 误引用 PR 号 (#473)',
-        body: 'See #473\n暂不关闭 #495\n未修复 #496\ndo not close #497',
+        body: 'See #473\n暂不关闭 #495\n未修复 #496\ndo not close #497\n暂不关联 #498',
       },
     ];
 
     const targets = extractShippedCloseTargets(commits);
-    expect(targets.closeNumbers).toEqual([367, 481, 482, 490]);
-    expect(targets.partialRefNumbers).toEqual([356, 374, 429, 495, 496, 497]);
+    expect(targets.closeNumbers).toEqual([356, 367, 429, 481, 482, 490]);
+    expect(targets.partialRefNumbers).toEqual([374, 495, 496, 497, 498]);
     expect(targets.ignoredPrNumbers).toEqual([473, 474]);
+  });
+
+  it('matches 关联 #N, space-separated multi-issue clauses, and multi-issue parenthesized suffixes before (#PR) (#538)', () => {
+    const commits = [
+      {
+        sha: '111aaaa',
+        subject: 'fix(ci,release,ipc): 加固发版自动关单（关联 #471, #481） (#526)',
+        body: '',
+      },
+      {
+        sha: '222bbbb',
+        subject: 'fix(输入校验): 修复千分位超限钳位（关联 #535）',
+        body: '',
+      },
+      {
+        sha: '333cccc',
+        subject: 'fix(网络与设置): 修复跨代理限流回退（关联 #454 #456 #459 #462） (#521)',
+        body: '',
+      },
+      {
+        sha: '444dddd',
+        subject: 'fix: 打包解决算仓精度与分页同步问题 (#427 #439 #448 #516) (#525)',
+        body: '',
+      },
+      {
+        sha: '555eeee',
+        subject: 'fix: 打包修复弹窗队列同步 (#469, #490, #492) (#512)',
+        body: '暂不关闭 #515\n未修复 #517',
+      },
+    ];
+
+    const targets = extractShippedCloseTargets(commits);
+    expect(targets.closeNumbers).toEqual([
+      427, 439, 448, 454, 456, 459, 462, 469, 471, 481, 490, 492, 516, 535,
+    ]);
+    expect(targets.partialRefNumbers).toEqual([515, 517]);
+    expect(targets.ignoredPrNumbers).toEqual([512, 521, 525, 526]);
   });
 
   it('closes only open non-proposal/non-wontfix/non-wish issues, removes in-progress, and posts Chinese release URL (#471)', () => {

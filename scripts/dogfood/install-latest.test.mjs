@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -38,7 +38,10 @@ function resolvePlatformAssetName() {
   return `BinanceCopyMonitor-v2-linux-${arch}`;
 }
 
-function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMismatch = false, omitChecksums = false } = {}) {
+function createFakeRepoWithMockGh(
+  tmpBase,
+  { payload = 'fake-exe-binary', shaMismatch = false, omitChecksums = false, delayMs = 0, checkMarker = false } = {},
+) {
   const repoDir = path.join(tmpBase, 'repo');
   const dogfoodDir = path.join(repoDir, 'scripts', 'dogfood');
   const libDir = path.join(dogfoodDir, 'lib');
@@ -85,11 +88,17 @@ function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMis
       '  const dir = args[dirIdx + 1];',
       '  const pattern = args[patIdx + 1];',
       '  fs.mkdirSync(dir, { recursive: true });',
-      "  if (pattern === 'SHA256SUMS') {",
+      '  if (pattern === \'SHA256SUMS\') {',
       omitChecksums
         ? '    process.exit(1);'
         : `    fs.writeFileSync(path.join(dir, 'SHA256SUMS'), '${expectedHash}  ${assetName}\\n', 'utf8');`,
       '  } else {',
+      `    const marker = path.join(dir, '.in-flight-marker');`,
+      checkMarker ? `    fs.writeFileSync(marker, String(process.pid), 'utf8');` : '',
+      delayMs > 0 ? `    await new Promise((r) => setTimeout(r, ${delayMs}));` : '',
+      checkMarker
+        ? `    if (!fs.existsSync(marker)) { console.error('IN_FLIGHT_DIR_WIPED'); process.exit(99); }`
+        : '',
       `    fs.copyFileSync(${JSON.stringify(prebuiltAssetPath)}, path.join(dir, ${JSON.stringify(assetName)}));`,
       '  }',
       '  process.exit(0);',
@@ -222,7 +231,9 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       const freshAiDay = path.join(runsDir, 'ai-user', '20261211');
       const oldLog = path.join(tmpDir, 'ensure-20261208-060830.stdout.log');
       const oldInstallerTmp = path.join(tmpDir, 'installer-v0.5.20');
+      const oldLock = path.join(tmpDir, 'install-portable-v0.5.20.lock');
       const freshLog = path.join(tmpDir, 'ensure-fresh.stdout.log');
+      const freshLock = path.join(tmpDir, 'install-portable-v0.5.28.lock');
 
       fs.mkdirSync(tmpDir, { recursive: true });
       fs.mkdirSync(oldInstallerTmp, { recursive: true });
@@ -236,13 +247,16 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       fs.writeFileSync(path.join(runsDir, 'ai-user', 'state.json'), '{}', 'utf8');
       fs.writeFileSync(path.join(oldInstallerTmp, 'setup.exe'), 'setup', 'utf8');
       fs.writeFileSync(oldLog, 'old', 'utf8');
+      fs.writeFileSync(oldLock, '', 'utf8');
       fs.writeFileSync(freshLog, 'fresh', 'utf8');
+      fs.writeFileSync(freshLock, '', 'utf8');
 
       const oldDate = new Date(Date.now() - 72 * 3600 * 1000);
       fs.utimesSync(emptyRun, oldDate, oldDate);
       fs.utimesSync(oldAiDay, oldDate, oldDate);
       fs.utimesSync(oldInstallerTmp, oldDate, oldDate);
       fs.utimesSync(oldLog, oldDate, oldDate);
+      fs.utimesSync(oldLock, oldDate, oldDate);
 
       const psCmd = `
         $ErrorActionPreference = 'Stop';
@@ -262,9 +276,56 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       expect(fs.existsSync(path.join(runsDir, 'ai-user', 'state.json'))).toBe(true);
       expect(fs.existsSync(oldInstallerTmp)).toBe(false);
       expect(fs.existsSync(oldLog)).toBe(false);
+      expect(fs.existsSync(oldLock)).toBe(false);
       expect(fs.existsSync(freshLog)).toBe(true);
+      expect(fs.existsSync(freshLock)).toBe(true);
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('isolates per-process download directories and serializes concurrent installs without wiping in-flight downloads (#501)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-concurrent-'));
+    try {
+      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase, {
+        delayMs: 2000,
+        checkMarker: true,
+      });
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      const env = { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` };
+      const runOne = () =>
+        new Promise((resolve) => {
+          const child = spawn(
+            PWSH_BIN,
+            ['-NoProfile', '-File', scriptPath, '-Tag', 'v0.5.28', '-Portable', '-Force', '-Json'],
+            { env },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (d) => {
+            stdout += d.toString();
+          });
+          child.stderr.on('data', (d) => {
+            stderr += d.toString();
+          });
+          child.on('close', (code) => resolve({ code, stdout, stderr }));
+        });
+
+      const first = runOne();
+      await new Promise((r) => setTimeout(r, 400));
+      const second = runOne();
+      const [res1, res2] = await Promise.all([first, second]);
+
+      expect(res1.code, `proc1 failed: ${res1.stdout}\n${res1.stderr}`).toBe(0);
+      expect(res2.code, `proc2 failed: ${res2.stdout}\n${res2.stderr}`).toBe(0);
+      expect(res1.stderr).not.toContain('IN_FLIGHT_DIR_WIPED');
+      expect(res2.stderr).not.toContain('IN_FLIGHT_DIR_WIPED');
+
+      const tmpDir = path.join(repoDir, 'dogfood-runs', 'tmp');
+      const leftover = fs.readdirSync(tmpDir).filter((n) => n.startsWith('portable-v0.5.28'));
+      expect(leftover).toEqual([]);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 30000);
 });

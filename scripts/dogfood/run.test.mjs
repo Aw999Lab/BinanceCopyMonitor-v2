@@ -1,0 +1,189 @@
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const DOGFOOD_DIR = path.dirname(fileURLToPath(import.meta.url));
+const RUN_SCRIPT = path.join(DOGFOOD_DIR, 'run.ps1');
+const CONCURRENCY_SCRIPT = path.join(DOGFOOD_DIR, 'lib', 'concurrency.ps1');
+const CLEANUP_SCRIPT = path.join(DOGFOOD_DIR, 'lib', 'cleanup.ps1');
+const isWindows = process.platform === 'win32';
+
+function resolvePwsh() {
+  const candidates = isWindows
+    ? ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', 'pwsh']
+    : [process.env.PWSH_BIN, '/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', 'pwsh'].filter(Boolean);
+  for (const cand of candidates) {
+    const res = spawnSync(cand, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (res.status === 0) return cand;
+  }
+  return null;
+}
+
+const PWSH_BIN = resolvePwsh();
+
+function runPwshAsync(args, { env = process.env, timeoutMs = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(PWSH_BIN, args, { env });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`pwsh timed out after ${timeoutMs}ms\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, timeoutMs);
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+function createMockRunRepo(tmpBase) {
+  const repoDir = path.join(tmpBase, 'repo');
+  const dogfoodDir = path.join(repoDir, 'scripts', 'dogfood');
+  const libDir = path.join(dogfoodDir, 'lib');
+  fs.mkdirSync(libDir, { recursive: true });
+  fs.copyFileSync(RUN_SCRIPT, path.join(dogfoodDir, 'run.ps1'));
+  fs.copyFileSync(CONCURRENCY_SCRIPT, path.join(libDir, 'concurrency.ps1'));
+  if (fs.existsSync(CLEANUP_SCRIPT)) {
+    fs.copyFileSync(CLEANUP_SCRIPT, path.join(libDir, 'cleanup.ps1'));
+  }
+
+  // Minimal playwright-core sentinel so Ensure-DogfoodNodeDeps succeeds offline
+  const pwPkg = path.join(repoDir, 'node_modules', 'playwright-core', 'package.json');
+  fs.mkdirSync(path.dirname(pwPkg), { recursive: true });
+  fs.writeFileSync(pwPkg, '{"name":"playwright-core"}', 'utf8');
+
+  // Mock launch-smoke.ps1: succeed immediately without spawning a real GUI app
+  fs.writeFileSync(
+    path.join(dogfoodDir, 'launch-smoke.ps1'),
+    'param([string]$Exe,[int]$Seconds=30,[int]$Port=9333,[switch]$ForceRestart,[switch]$Sandbox)\nWrite-Output "MOCK LAUNCH SMOKE PASSED (port=$Port, sandbox=$Sandbox)"\nexit 0\n',
+    'utf8',
+  );
+
+  // Mock lib/check-cdp.mjs: succeed immediately
+  fs.writeFileSync(path.join(libDir, 'check-cdp.mjs'), 'process.exit(0);\n', 'utf8');
+
+  // Mock run-scenarios.mjs: write a passing report.json and summary.md into --out dir
+  fs.writeFileSync(
+    path.join(dogfoodDir, 'run-scenarios.mjs'),
+    [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const args = process.argv.slice(2);',
+      "const outDir = args[args.indexOf('--out') + 1];",
+      "const version = args[args.indexOf('--version') + 1] || 'unknown';",
+      'fs.mkdirSync(outDir, { recursive: true });',
+      "fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify({ runId: path.basename(outDir), version, status: 'passed', scenarios: [{ name: '01-futures-kline', status: 'passed', durationMs: 10 }] }, null, 2));",
+      "fs.writeFileSync(path.join(outDir, 'summary.md'), '| Scenario | Status |\\n| --- | --- |\\n| 01-futures-kline | passed |\\n');",
+      'process.exit(0);',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const dummyExe = path.join(repoDir, isWindows ? 'binance-copy-monitor.exe' : 'binance-copy-monitor');
+  fs.writeFileSync(dummyExe, 'mock-exe', 'utf8');
+  return { repoDir, dogfoodDir, dummyExe };
+}
+
+describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
+  it.skipIf(!isWindows)(
+    'does not false-fail -Installer runs with app-alive-after-scenarios when sandbox-instance.json is absent (#501)',
+    () => {
+      const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-installer-'));
+      try {
+        const { repoDir, dogfoodDir, dummyExe } = createMockRunRepo(tmpBase);
+        const res = spawnSync(
+          PWSH_BIN,
+          [
+            '-NoProfile',
+            '-File',
+            path.join(dogfoodDir, 'run.ps1'),
+            '-Installer',
+            '-SkipInstall',
+            '-SkipFileIssues',
+            '-Exe',
+            dummyExe,
+            '-Port',
+            '19444',
+          ],
+          {
+            encoding: 'utf8',
+            env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_INST_${process.pid}` },
+            timeout: 30000,
+          },
+        );
+
+        expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+        const runsDir = path.join(repoDir, 'dogfood-runs');
+        const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+        expect(runFolders).toHaveLength(1);
+        const report = JSON.parse(
+          fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+        );
+        expect(report.status).toBe('passed');
+        expect(report.scenarios.map((s) => s.name)).not.toContain('app-alive-after-scenarios');
+      } finally {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('still flags app-alive-after-scenarios in sandbox mode when sandbox process is dead (#501)', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-sandbox-dead-'));
+    const cdpServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[{"id":"page-1","type":"page","url":"http://localhost/"}]');
+    });
+    await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+    const port = cdpServer.address().port;
+    try {
+      const { repoDir, dogfoodDir, dummyExe } = createMockRunRepo(tmpBase);
+      const res = await runPwshAsync(
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          dummyExe,
+          '-Port',
+          String(port),
+        ],
+        {
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_DEAD_${process.pid}` },
+        },
+      );
+
+      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(1);
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      expect(runFolders).toHaveLength(1);
+      const report = JSON.parse(
+        fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+      );
+      expect(report.status).toBe('failed');
+      expect(report.scenarios.map((s) => s.name)).toContain('app-alive-after-scenarios');
+    } finally {
+      cdpServer.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});

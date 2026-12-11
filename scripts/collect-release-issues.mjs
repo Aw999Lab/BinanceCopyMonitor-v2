@@ -10,8 +10,10 @@ import { parseCliArgs } from './lib/cli-args.mjs';
 
 const ISSUE_REF_RE = /(?:^|[^\w&])#([1-9]\d*)(?![0-9a-fA-F])/g;
 const TRAILING_PR_SUFFIX_RE = /\s*\(\s*#([1-9]\d*)\s*\)\s*$/;
+const TRAILING_PAREN_ISSUE_LIST_RE =
+  /[（(]\s*(#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b)\s*#[1-9]\d*|\s+#[1-9]\d*)*)\s*[)）]\s*$/;
 const EXPLICIT_CLOSE_CLAUSE_RE =
-  /(?:^|[^\w\u4e00-\u9fff]|[\u4e00-\u9fff])(close[sd]?|fix(?:e[sd])?|resolve[sd]?|关闭|修复|解决)\s*:?\s*(#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b)\s*#[1-9]\d*)*)/gi;
+  /(?:^|[^\w\u4e00-\u9fff]|[\u4e00-\u9fff])(close[sd]?|fix(?:e[sd])?|resolve[sd]?|关闭|修复|解决|关联)\s*:?\s*(#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b)\s*#[1-9]\d*|\s+#[1-9]\d*)*)/gi;
 const NEGATED_CLOSE_PREFIX_RE = /(?:暂不|尚未|还未|并未|不要|勿|未|不|not\s+|don't\s+|do\s+not\s+)$/i;
 const EXCLUDED_AUTO_CLOSE_LABELS = new Set([
   'proposal',
@@ -60,6 +62,7 @@ export function extractShippedCloseTargets(commits) {
 
     let cleanedSubject = rawSubject;
     const prMatch = TRAILING_PR_SUFFIX_RE.exec(rawSubject);
+    const hasTrailingPrSuffix = Boolean(prMatch);
     if (prMatch) {
       const prNum = Number(prMatch[1]);
       if (Number.isInteger(prNum) && prNum > 0 && prNum < 100000) {
@@ -73,6 +76,23 @@ export function extractShippedCloseTargets(commits) {
     }
     for (const num of extractIssueNumbersFromText(rawBody)) {
       allCandidateNumbers.add(num);
+    }
+
+    const parenMatch = TRAILING_PAREN_ISSUE_LIST_RE.exec(cleanedSubject);
+    if (parenMatch) {
+      const parenNums = extractIssueNumbersFromText(parenMatch[1]);
+      const prefixBeforeParen = cleanedSubject.slice(
+        Math.max(0, parenMatch.index - 16),
+        parenMatch.index,
+      );
+      if (
+        !NEGATED_CLOSE_PREFIX_RE.test(prefixBeforeParen) &&
+        (parenNums.length >= 2 || (hasTrailingPrSuffix && parenNums.length >= 1))
+      ) {
+        for (const num of parenNums) {
+          closeNumbers.add(num);
+        }
+      }
     }
 
     for (const text of [cleanedSubject, rawBody]) {
@@ -219,7 +239,7 @@ export function formatCloseShippedSummaryMarkdown({
   if (closeResult.closed.length > 0) {
     lines.push(`- ✅ 已自动关闭（${closeResult.closed.length} 个）：${closeResult.closed.map((i) => `#${i.number}`).join('、')}`);
   } else {
-    lines.push('- 本次无可自动关闭的明确 `Closes/Fixes #N` 开放 Issue。');
+    lines.push('- 本次无可自动关闭的明确 `Closes/Fixes/关联 #N` 开放 Issue。');
   }
   if (closeResult.skippedExcludedLabel.length > 0) {
     lines.push(
@@ -228,7 +248,7 @@ export function formatCloseShippedSummaryMarkdown({
   }
   if (partialRefNumbers.length > 0) {
     lines.push(
-      `- 📝 仅部分推进关联（\`关联/refs #N\` 未自动关闭，需人工确认）：${partialRefNumbers.map((n) => `#${n}`).join('、')}`,
+      `- 📝 仅引用未关单（\`refs/See #N\` 或 \`暂不/未修复 #N\`，需人工确认）：${partialRefNumbers.map((n) => `#${n}`).join('、')}`,
     );
   }
   if (ignoredPrNumbers.length > 0) {
