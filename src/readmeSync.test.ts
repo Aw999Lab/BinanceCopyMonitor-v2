@@ -83,9 +83,14 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toMatch(/STRAT\["bcm-strategy<br\/>[^"]*「链上 P 小将 · 枯坐抓金狗」"\]/);
   });
 
-  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467)', () => {
+  it('keeps contributors, code-standards, LESSONS, and dogfood docs aligned with AGENTS.md (#467, #537)', () => {
     expect(contributorsMd).toContain('简体中文');
     expect(dogfoodMd).toMatch(/Hard-Blocked Outbound Channels[\s\S]*ntfy/);
+    expect(dogfoodMd).toMatch(/macOS[\s\S]*Linux/);
+    expect(dogfoodMd).toContain('cdp-unsupported');
+    expect(dogfoodMd).toMatch(/WKWebView|WebKitGTK/);
+    expect(dogfoodMd).toContain('BinanceCopyMonitor-v2-darwin-');
+    expect(dogfoodMd).toContain('BinanceCopyMonitor-v2-linux-');
     expect(codeStandardsMd).toMatch(
       /attach the `layoutScore`[^.\n]*in the PR description or fast-lane commit \/ Issue verification comment/,
     );

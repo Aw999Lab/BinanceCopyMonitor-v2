@@ -225,8 +225,8 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StoredAlertRecord[]>('list_alerts', { limit });
     }
-    const { DEMO_ALERT_RECORDS } = await loadDemoFixtures();
-    return DEMO_ALERT_RECORDS.slice(0, limit);
+    const { buildDemoAlertRecords } = await loadDemoFixtures();
+    return buildDemoAlertRecords().slice(0, limit);
   },
 
   async triggerDemoAlert() {
@@ -250,8 +250,8 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<TickerTick[]>('get_initial_ticks');
     }
-    const { DEMO_TICKS } = await loadDemoFixtures();
-    return DEMO_TICKS;
+    const { buildDemoTicks } = await loadDemoFixtures();
+    return buildDemoTicks();
   },
 
   async onTickerBatch(cb: (ticks: TickerTick[]) => void) {
@@ -324,26 +324,24 @@ const rawDefaultBridge: BcmBridge = {
         timeRange,
       });
     }
-    const { DEMO_TRADER_SNAPSHOTS } = await loadDemoFixtures();
-    const base =
-      DEMO_TRADER_SNAPSHOTS[portfolioId] ?? Object.values(DEMO_TRADER_SNAPSHOTS)[0];
-    return { ...base, portfolio_id: portfolioId, time_range: timeRange };
+    const { buildDemoTraderSnapshot } = await loadDemoFixtures();
+    return buildDemoTraderSnapshot(portfolioId, timeRange);
   },
 
   async getCachedTraderSnapshots() {
     if (isTauriRuntime()) {
       return invoke<TraderFullSnapshot[]>('get_cached_trader_snapshots');
     }
-    const { DEMO_TRADER_SNAPSHOTS } = await loadDemoFixtures();
-    return Object.values(DEMO_TRADER_SNAPSHOTS);
+    const { buildDemoTraderSnapshots } = await loadDemoFixtures();
+    return Object.values(buildDemoTraderSnapshots());
   },
 
   async listWatchedTraders() {
     if (isTauriRuntime()) {
       return invoke<WatchedTraderRecord[]>('list_watched_traders');
     }
-    const { DEMO_WATCHED_TRADERS } = await loadDemoFixtures();
-    return DEMO_WATCHED_TRADERS;
+    const { buildDemoWatchedTraders } = await loadDemoFixtures();
+    return buildDemoWatchedTraders();
   },
 
   async upsertWatchedTrader(record: WatchedTraderRecord) {
@@ -395,8 +393,8 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<ElfAnomalyItem[]>('list_elf_anomalies', { limit });
     }
-    const { DEMO_ELF_ANOMALIES } = await loadDemoFixtures();
-    return DEMO_ELF_ANOMALIES.slice(0, limit);
+    const { buildDemoElfAnomalies } = await loadDemoFixtures();
+    return buildDemoElfAnomalies().slice(0, limit);
   },
 
   async getAnomalyRuleConfig() {
@@ -448,8 +446,8 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<PriceAlertRule[]>('list_price_alert_rules');
     }
-    const { DEMO_PRICE_RULES } = await loadDemoFixtures();
-    return DEMO_PRICE_RULES;
+    const { buildDemoPriceRules } = await loadDemoFixtures();
+    return buildDemoPriceRules();
   },
 
   async upsertPriceAlertRule(rule: PriceAlertRule) {
@@ -651,8 +649,8 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<WatchedSquareCreatorRecord[]>('list_watched_square_creators');
     }
-    const { DEMO_WATCHED_CREATORS } = await loadDemoFixtures();
-    return DEMO_WATCHED_CREATORS;
+    const { buildDemoWatchedCreators } = await loadDemoFixtures();
+    return buildDemoWatchedCreators();
   },
 
   async upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord) {
