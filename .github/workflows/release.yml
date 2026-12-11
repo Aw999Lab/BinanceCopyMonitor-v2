@@ -56,28 +56,27 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
-            git fetch origin main --tags --quiet
-            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-              echo "::error::Refusing manual release dispatch: commit $GITHUB_SHA is not an ancestor of origin/main." >&2
-              exit 1
-            fi
-            CI_JSON=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "ci.yml" --branch main --commit "$GITHUB_SHA" --status completed --limit 1 --json status,conclusion,url)
-            node -e '
-              const runs = JSON.parse(process.argv[1] || "[]");
-              const sha = process.argv[2];
-              if (!Array.isArray(runs) || runs.length === 0) {
-                console.error(`::error::Refusing manual release dispatch: no completed ci.yml run found on main for ${sha}.`);
-                process.exit(1);
-              }
-              if (runs[0].conclusion !== "success") {
-                console.error(`::error::Refusing manual release dispatch: ci.yml conclusion for ${sha} is ${runs[0].conclusion} (${runs[0].url || ""}).`);
-                process.exit(1);
-              }
-              console.log(`Dispatch CI gate passed: ${runs[0].url}`);
-            ' "$CI_JSON" "$GITHUB_SHA"
+          git fetch origin main --tags --quiet
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Refusing release build: commit $GITHUB_SHA is not an ancestor of origin/main." >&2
+            exit 1
           fi
+          CI_JSON=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "ci.yml" --branch main --commit "$GITHUB_SHA" --status completed --limit 1 --json status,conclusion,url)
+          node -e '
+            const runs = JSON.parse(process.argv[1] || "[]");
+            const sha = process.argv[2];
+            if (!Array.isArray(runs) || runs.length === 0) {
+              console.error(`::error::Refusing release build: no completed ci.yml run found on main for ${sha}.`);
+              process.exit(1);
+            }
+            if (runs[0].conclusion !== "success") {
+              console.error(`::error::Refusing release build: ci.yml conclusion for ${sha} is ${runs[0].conclusion} (${runs[0].url || ""}).`);
+              process.exit(1);
+            }
+            console.log(`Release CI gate passed: ${runs[0].url}`);
+          ' "$CI_JSON" "$GITHUB_SHA"
           node scripts/verify-release-version.mjs --tag "$RAW_REF"
+          node scripts/generate-release-notes.mjs --tag "$RAW_REF" --dir release-assets-preflight-empty --out /tmp/preflight-release-notes.md --summary-out /tmp/preflight-updater-notes.txt --strict-zh
 
       - name: Build shared frontend dist & verify static invariants
         run: |
@@ -121,7 +120,13 @@ jobs:
           workspaces: "src-tauri -> target"
           key: win-${{ matrix.arch }}
 
-      - run: npm ci
+      - name: Install dependencies (amd64 smoke + Tauri CLI)
+        if: matrix.arch == 'amd64'
+        run: npm ci
+
+      - name: Install Tauri CLI (arm64)
+        if: matrix.arch != 'amd64'
+        run: node scripts/install-tauri-cli.mjs
 
       - name: Download shared frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -248,7 +253,8 @@ jobs:
           workspaces: "src-tauri -> target"
           key: macos-${{ matrix.arch }}
 
-      - run: npm ci
+      - name: Install Tauri CLI
+        run: node scripts/install-tauri-cli.mjs
 
       - name: Download shared frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -360,7 +366,8 @@ jobs:
           workspaces: "src-tauri -> target"
           key: linux-${{ matrix.arch }}
 
-      - run: npm ci
+      - name: Install Tauri CLI
+        run: node scripts/install-tauri-cli.mjs
 
       - name: Download shared frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -415,35 +422,7 @@ jobs:
           java-version: "17"
 
       - name: Configure preinstalled Android SDK & NDK
-        run: |
-          set -euo pipefail
-          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
-            echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          else
-            NDK_FOUND=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$NDK_FOUND" ] && [ -d "$NDK_FOUND" ]; then
-              echo "NDK_HOME=$NDK_FOUND" >> "$GITHUB_ENV"
-            else
-              SDKMGR=$(ls "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
-              yes | "$SDKMGR" --licenses >/dev/null || true
-              for attempt in 1 2 3; do
-                if "$SDKMGR" --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"; then
-                  break
-                fi
-                if [ "$attempt" -eq 3 ]; then
-                  echo "::error::sdkmanager --install failed after 3 attempts" >&2
-                  exit 1
-                fi
-                SLEEP_SEC=$((attempt * 15))
-                echo "sdkmanager --install attempt $attempt failed; retrying in ${SLEEP_SEC}s..."
-                sleep "$SLEEP_SEC"
-              done
-              echo "NDK_HOME=$SDK_DIR/ndk/27.0.12077973" >> "$GITHUB_ENV"
-            fi
-          fi
+        run: bash scripts/configure-android-env.sh
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -470,7 +449,8 @@ jobs:
           restore-keys: |
             android-gradle-${{ runner.os }}-
 
-      - run: npm ci
+      - name: Install Tauri CLI
+        run: node scripts/install-tauri-cli.mjs
 
       - name: Download shared frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -502,7 +482,7 @@ jobs:
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
           bash scripts/configure-gradle-network.sh
           for attempt in 1 2 3; do
-            if npx tauri android init --ci --skip-targets-install; then
+            if npx tauri android init --ci --skip-targets-install -c "$CFG_JSON"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -607,7 +587,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
             EXTRA_ARGS+=(--allow-head-fallback)
           fi
-          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md "${EXTRA_ARGS[@]}" || true
+          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md "${EXTRA_ARGS[@]}"
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

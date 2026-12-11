@@ -23,7 +23,7 @@ export async function run(page, ctx) {
 
   // Trigger multi-preset backtest comparison and wait for calculation to settle
   const compareBtn = page.getByRole('button', {
-    name: /拉取币安实盘 K 线并对比 [45] 套策略/,
+    name: /拉取币安实盘 K 线并对比 [456] 套策略/,
   });
   await compareBtn.waitFor({ state: 'visible', timeout: 8000 });
   await compareBtn.click();
@@ -68,17 +68,28 @@ export async function run(page, ctx) {
   const saveCfgBtn = page.getByRole('button', { name: '仅保存配置 / 停止托管' });
   await saveCfgBtn.waitFor({ state: 'visible', timeout: 8000 });
 
+  let mainErr = null;
   try {
     await presetSelect.selectOption('EventDrivenAoying');
     await apiToggleBtn.click();
     await apiToggleBtn.click();
     await saveCfgBtn.click();
     await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 });
+  } catch (err) {
+    mainErr = err;
+    throw err;
   } finally {
     if (originalPreset && originalPreset !== 'EventDrivenAoying') {
       await presetSelect.selectOption(originalPreset);
       await saveCfgBtn.click();
-      await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+      await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 }).catch((restoreErr) => {
+        const msg = `[07-ai-strategy] 恢复默认策略后未检测到保存成功横幅: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`;
+        if (mainErr) {
+          console.warn(msg);
+        } else {
+          throw new Error(msg);
+        }
+      });
     }
   }
 

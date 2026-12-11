@@ -322,4 +322,85 @@ describe('generate-release-notes', () => {
     expect(notes).not.toContain('#315');
     expect(notes).not.toContain('#318');
   });
+
+  it('separates .app.tar.gz updater archives and .apk.idsig sidecars into a collapsible details block (#559)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-release-notes-sidecar-'));
+    try {
+      for (const name of [
+        'BinanceCopyMonitor-v2-windows-amd64-setup.exe',
+        'BinanceCopyMonitor-v2-darwin-arm64.dmg',
+        'BinanceCopyMonitor-v2-darwin-arm64.zip',
+        'BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz',
+        'BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz.sig',
+        'BinanceCopyMonitor-v2-android-arm64.apk',
+        'BinanceCopyMonitor-v2-android-arm64.apk.idsig',
+      ]) {
+        fs.writeFileSync(path.join(tmpDir, name), 'bin');
+      }
+      const notes = buildReleaseNotes({
+        tag: 'v0.5.36',
+        prevTag: 'v0.5.35',
+        dir: tmpDir,
+        commits: [{ sha: 'abcdef1', subject: 'fix(ui): 优化提示文案' }],
+      });
+
+      expect(notes).toContain('本次随附构建产物（共 4 项）');
+      expect(notes).toContain('<details>');
+      expect(notes).toContain('BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz');
+      expect(notes).toContain('BinanceCopyMonitor-v2-android-arm64.apk.idsig');
+      const mainListBlock = notes.split('<details>')[0];
+      expect(mainListBlock).not.toContain('BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz');
+      expect(mainListBlock).not.toMatch(/^\s+-\s+\*\*Android\*\*：[^\n]*BinanceCopyMonitor-v2-android-arm64\.apk\.idsig/m);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports --check-zh --subject for CI PR title validation (#588)', () => {
+    const okOut = execFileSync(
+      process.execPath,
+      [
+        path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'),
+        '--check-zh',
+        '--subject',
+        'fix(ui): 修复深色模式对比度',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(okOut).toContain('check-zh passed');
+
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'),
+          '--check-zh',
+          '--subject',
+          'fix(ui): fix dark mode contrast',
+        ],
+        { encoding: 'utf8', stdio: 'pipe' },
+      ),
+    ).toThrow();
+
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'), '--check-zh', '--subject', ''],
+        { encoding: 'utf8', stdio: 'pipe' },
+      ),
+    ).toThrow();
+
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'),
+          '--check-zh',
+          '--commit-range',
+          'nonexistent-ref-a..nonexistent-ref-b',
+        ],
+        { encoding: 'utf8', stdio: 'pipe' },
+      ),
+    ).toThrow();
+  });
 });

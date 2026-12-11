@@ -103,6 +103,74 @@ if ($null -ne $lockAcquire.Result -and $null -ne $lockAcquire.Result.BlockedByPi
 }
 $startedFresh = $false
 $sandboxUnsupported = $false
+$RunDir = $null
+
+function Resolve-DogfoodFallbackTag {
+    param(
+        [string]$ExePath,
+        [string]$RepoRoot
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
+        try {
+            $parentDir = Split-Path -Parent $ExePath
+            $parentName = Split-Path -Leaf $parentDir
+            if ($parentName -match '^(v\d+\.\d+\.\d+)$') {
+                return $matches[1]
+            }
+            if ((Split-Path -Leaf $parentDir) -eq "MacOS") {
+                $contentsDir = Split-Path -Parent $parentDir
+                $plistPath = Join-Path $contentsDir "Info.plist"
+                if (Test-Path -LiteralPath $plistPath -PathType Leaf) {
+                    $plistRaw = Get-Content -LiteralPath $plistPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                    if ($plistRaw -match '<key>\s*CFBundleShortVersionString\s*</key>\s*<string>\s*v?(\d+\.\d+\.\d+)\s*</string>') {
+                        return ("v{0}" -f $matches[1])
+                    }
+                }
+            }
+            $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
+            foreach ($verCandidate in @($vi.ProductVersion, $vi.FileVersion)) {
+                if ($verCandidate -and ($verCandidate -match '^v?(\d+\.\d+\.\d+)')) {
+                    if ($matches[1] -ne "0.0.0") {
+                        return ("v{0}" -f $matches[1])
+                    }
+                }
+            }
+        } catch {
+            Write-Warning ("Resolve-DogfoodFallbackTag binary probe warning: {0}" -f $_)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot) -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
+        try {
+            $gitTag = (& git -C $RepoRoot describe --tags --abbrev=0 --match "v*" 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $gitTag -match '^(v\d+\.\d+\.\d+)$') {
+                return $matches[1]
+            }
+            $sortedTag = (& git -C $RepoRoot tag --list "v*" --sort=-v:refname 2>$null | Select-Object -First 1 | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $sortedTag -match '^(v\d+\.\d+\.\d+)$') {
+                return $matches[1]
+            }
+        } catch {
+            Write-Warning ("Resolve-DogfoodFallbackTag git probe warning: {0}" -f $_)
+        } finally {
+            $global:LASTEXITCODE = 0
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $pkgPath = Join-Path $RepoRoot "package.json"
+        if (Test-Path -LiteralPath $pkgPath -PathType Leaf) {
+            try {
+                $pkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($pkg -and ([string]$pkg.version -match '^(\d+\.\d+\.\d+)$')) {
+                    return ("v{0}" -f $matches[1])
+                }
+            } catch {
+                Write-Warning ("Resolve-DogfoodFallbackTag package.json probe warning: {0}" -f $_)
+            }
+        }
+    }
+    return "unknown"
+}
+
 try {
     if ($SkipIfUserRunning -and $useSandbox) {
         Write-Host "INFO: -SkipIfUserRunning is a no-op in sandbox mode (isolated profile & PID never touches user client)." -ForegroundColor Cyan
@@ -116,10 +184,6 @@ try {
     }
     $existingSandbox = if ($useSandbox) { Get-SandboxProcess -RepoRoot $RepoRoot } else { $null }
     $startedFresh = $useSandbox -and ($null -eq $existingSandbox)
-
-    $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
-    $RunDir = Join-Path $RunsRoot $RunId
-    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 
     $targetTag = if ($Tag) { $Tag } else { "unknown" }
     $exePath = $Exe
@@ -165,6 +229,9 @@ try {
     if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath -PathType Leaf)) {
         throw "Target executable not found: '$exePath'"
     }
+    if ($targetTag -eq "unknown" -or [string]::IsNullOrWhiteSpace($targetTag)) {
+        $targetTag = Resolve-DogfoodFallbackTag -ExePath $exePath -RepoRoot $RepoRoot
+    }
     if ($targetTag -ne "unknown" -and $targetTag -notmatch '^v\d+\.\d+\.\d+$') {
         throw "Invalid resolved release tag '$targetTag': expected format ^v\d+\.\d+\.\d+$"
     }
@@ -175,6 +242,9 @@ try {
     if ($smokeScript -match '["\r\n]' -or $resolvedExePath -match '["\r\n]') {
         throw "Unsafe path characters detected in smoke invocation path"
     }
+    $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
+    $RunDir = Join-Path $RunsRoot $RunId
+    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
     $smokeArgs = @(
         "-NoProfile", "-File", ('"{0}"' -f $smokeScript),
         "-Exe", ('"{0}"' -f $resolvedExePath),
@@ -365,8 +435,16 @@ try {
         Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
     try {
+        if ($RunDir -and (Test-Path -LiteralPath $RunDir)) {
+            $hasReport = Test-Path -LiteralPath (Join-Path $RunDir "report.json")
+            $hasNonEmptyFile = @(Get-ChildItem -LiteralPath $RunDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count -gt 0
+            if (-not $hasReport -and -not $hasNonEmptyFile) {
+                Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
-            Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot -ExcludeRunDirs @($RunDir)
+            $excludeDirs = if ($RunDir) { @($RunDir) } else { @() }
+            Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot -ExcludeRunDirs $excludeDirs
         }
         $timestampDirs = Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |

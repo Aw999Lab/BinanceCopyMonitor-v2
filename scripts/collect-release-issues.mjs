@@ -51,10 +51,55 @@ export function extractCandidateIssueNumbers(commits) {
   return [...all].sort((a, b) => a - b);
 }
 
-export function extractShippedCloseTargets(commits) {
+const EXPLICIT_PR_CONTEXT_RE =
+  /(?:Merge\s+pull\s+request|Pull\s*Request|\bPR\b(?:\s*号)?)\s*(?::\s*)?(?:\(\s*)?#([1-9]\d*)(?!\d)/gi;
+const TRAILING_EXPLICIT_ISSUE_RE =
+  /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|关闭|修复|解决|关联)\s*:?\s*#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b|\s)\s*#[1-9]\d*)*\s*$/i;
+const TRAILING_PRIOR_ISSUE_PAREN_RE =
+  /[（(]\s*(?:(?:关联|修复|解决|关闭|closes?|fix(?:e[sd])?|resolve[sd]?|refs?)\s*:?\s*)?#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b|\s)\s*#[1-9]\d*)*\s*[)）]\s*$/i;
+
+function detectConfirmedPrNumbersInCommits(commits, seedKnownPrNumbers = []) {
+  const prNumbers = new Set();
+  for (const n of Array.isArray(seedKnownPrNumbers) ? seedKnownPrNumbers : []) {
+    if (Number.isInteger(n) && n > 0 && n < 100000) {
+      prNumbers.add(n);
+    }
+  }
+  for (const commit of Array.isArray(commits) ? commits : []) {
+    const rawSubject = String(commit?.subject || '');
+    const rawBody = String(commit?.body || '');
+
+    for (const text of [rawSubject, rawBody]) {
+      let m;
+      EXPLICIT_PR_CONTEXT_RE.lastIndex = 0;
+      while ((m = EXPLICIT_PR_CONTEXT_RE.exec(text)) !== null) {
+        const val = Number(m[1]);
+        if (Number.isInteger(val) && val > 0 && val < 100000) {
+          prNumbers.add(val);
+        }
+      }
+    }
+
+    const prMatch = TRAILING_PR_SUFFIX_RE.exec(rawSubject);
+    if (prMatch) {
+      const candidateNum = Number(prMatch[1]);
+      const withoutSuffix = rawSubject.slice(0, prMatch.index);
+      const hasPriorIssueSuffix =
+        TRAILING_PRIOR_ISSUE_PAREN_RE.test(withoutSuffix) ||
+        TRAILING_EXPLICIT_ISSUE_RE.test(withoutSuffix);
+      if (hasPriorIssueSuffix && Number.isInteger(candidateNum) && candidateNum > 0 && candidateNum < 100000) {
+        prNumbers.add(candidateNum);
+      }
+    }
+  }
+  return prNumbers;
+}
+
+export function extractShippedCloseTargets(commits, options = {}) {
   const closeNumbers = new Set();
   const ignoredPrNumbers = new Set();
   const allCandidateNumbers = new Set();
+  const confirmedPrNumbers = detectConfirmedPrNumbersInCommits(commits, options?.knownPrNumbers);
 
   for (const commit of Array.isArray(commits) ? commits : []) {
     const rawSubject = String(commit?.subject || '');
@@ -62,11 +107,11 @@ export function extractShippedCloseTargets(commits) {
 
     let cleanedSubject = rawSubject;
     const prMatch = TRAILING_PR_SUFFIX_RE.exec(rawSubject);
-    const hasTrailingPrSuffix = Boolean(prMatch);
-    if (prMatch) {
-      const prNum = Number(prMatch[1]);
-      if (Number.isInteger(prNum) && prNum > 0 && prNum < 100000) {
-        ignoredPrNumbers.add(prNum);
+    const trailingNum = prMatch ? Number(prMatch[1]) : 0;
+    const hasTrailingPrSuffix = Boolean(prMatch && confirmedPrNumbers.has(trailingNum));
+    if (hasTrailingPrSuffix) {
+      if (Number.isInteger(trailingNum) && trailingNum > 0 && trailingNum < 100000) {
+        ignoredPrNumbers.add(trailingNum);
       }
       cleanedSubject = rawSubject.slice(0, prMatch.index);
     }
@@ -87,7 +132,7 @@ export function extractShippedCloseTargets(commits) {
       );
       if (
         !NEGATED_CLOSE_PREFIX_RE.test(prefixBeforeParen) &&
-        (parenNums.length >= 2 || (hasTrailingPrSuffix && parenNums.length >= 1))
+        parenNums.length >= 1
       ) {
         for (const num of parenNums) {
           closeNumbers.add(num);
@@ -314,34 +359,67 @@ export function collectCommitsWithBodiesSince(prevTag, currentTag = '', limit = 
   }
 }
 
-export function queryOpenIssuesViaGh({ repo = DEFAULT_REPO, limit = 500 } = {}) {
+export function queryOpenIssuesViaGh({ repo = DEFAULT_REPO, runGh = defaultRunGh } = {}) {
   try {
-    const raw = execFileSync(
-      'gh',
-      [
-        'issue',
-        'list',
-        '--repo',
-        repo,
-        '--state',
-        'open',
-        '--limit',
-        String(limit),
-        '--json',
-        'number,title,url,labels',
-      ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    const parsed = JSON.parse(raw);
+    const raw = runGh([
+      'api',
+      '--paginate',
+      '--slurp',
+      `repos/${repo}/issues?state=open&per_page=100`,
+    ]);
+    const pages = JSON.parse(raw);
+    const items = Array.isArray(pages) ? pages.flat() : [];
+    const openIssues = items
+      .filter((item) => item && !item.pull_request && Number.isInteger(item.number))
+      .map((item) => ({
+        number: item.number,
+        title: String(item.title || ''),
+        url: String(item.html_url || item.url || ''),
+        labels: Array.isArray(item.labels)
+          ? item.labels.map((l) => ({ name: String(l?.name || '') })).filter((l) => l.name)
+          : [],
+      }));
     return {
       ok: true,
-      openIssues: Array.isArray(parsed) ? parsed : [],
+      openIssues,
       error: '',
     };
   } catch (err) {
     return {
       ok: false,
       openIssues: [],
+      error: redactHomePaths(err instanceof Error ? err.message : String(err)),
+    };
+  }
+}
+
+export function queryRecentMergedPrNumbersViaGh({
+  repo = DEFAULT_REPO,
+  limit = 100,
+  runGh = defaultRunGh,
+} = {}) {
+  try {
+    const raw = runGh([
+      'pr',
+      'list',
+      '--repo',
+      repo,
+      '--state',
+      'merged',
+      '--limit',
+      String(limit),
+      '--json',
+      'number',
+    ]);
+    const parsed = JSON.parse(raw);
+    const prNumbers = (Array.isArray(parsed) ? parsed : [])
+      .map((p) => Number(p?.number))
+      .filter((n) => Number.isInteger(n) && n > 0 && n < 100000);
+    return { ok: true, prNumbers, error: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      prNumbers: [],
       error: redactHomePaths(err instanceof Error ? err.message : String(err)),
     };
   }
@@ -419,15 +497,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     allowHeadFallback: args['allow-head-fallback'] === true || args['allow-head-fallback'] === 'true',
   });
   const candidateNumbers = extractCandidateIssueNumbers(commits);
-  const closeTargets = extractShippedCloseTargets(commits);
   const wantCloseShipped = args['close-shipped'] === true || args['close-shipped'] === 'true';
   const dryRun = args['dry-run'] === true || args['dry-run'] === 'true';
 
   let queriedGitHub = false;
   let openIssues = [];
+  let knownPrNumbers = [];
   let queryError = '';
   const shouldQueryGh =
     args['query-gh'] === true || args['query-gh'] === 'true' || wantCloseShipped;
+  if (shouldQueryGh && candidateNumbers.length > 0) {
+    const prRes = queryRecentMergedPrNumbersViaGh({ repo });
+    if (prRes.ok) {
+      knownPrNumbers = prRes.prNumbers;
+    } else if (prRes.error) {
+      console.warn(`[collect-release-issues] 查询近期已合并 PR 失败，回退至本地规则识别：${prRes.error}`);
+    }
+  }
+  const closeTargets = extractShippedCloseTargets(commits, { knownPrNumbers });
   if (shouldQueryGh && (candidateNumbers.length > 0 || closeTargets.closeNumbers.length > 0)) {
     const res = queryOpenIssuesViaGh({ repo });
     queriedGitHub = res.ok;

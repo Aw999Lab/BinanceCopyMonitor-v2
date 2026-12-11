@@ -41,7 +41,7 @@ function createFakePage({
     getByRole: vi.fn((role, opts) => {
       const name = opts?.name;
       if (name === 'AI 策略') return makeBtn();
-      if (name instanceof RegExp && name.test('拉取币安实盘 K 线并对比 5 套策略')) return compareBtn;
+      if (name instanceof RegExp && name.test('拉取币安实盘 K 线并对比 6 套策略')) return compareBtn;
       if (name instanceof RegExp && name.test('链上 P 小将 · 枯坐抓金狗')) {
         if (role !== 'tab') {
           return {
@@ -168,5 +168,29 @@ describe('07-ai-strategy dogfood scenario', () => {
     await expect(
       runAiStrategyScenario(alertPage, { screenshot: vi.fn() }),
     ).rejects.toThrow(/回测接口失败/);
+  });
+
+  it('surfaces restore-save banner timeout instead of silently swallowing it when main test succeeded (#591)', async () => {
+    const page = createFakePage({ rowCount: 5 });
+    let savedBannerCount = 0;
+    const origGetByText = page.getByText;
+    page.getByText = vi.fn((text, opts) => {
+      if (text instanceof RegExp && text.source.includes('已保存风控与策略配置')) {
+        savedBannerCount += 1;
+        if (savedBannerCount === 2) {
+          return {
+            first: () => ({
+              waitFor: vi.fn(async () => {
+                throw new Error('restore banner timeout');
+              }),
+            }),
+          };
+        }
+      }
+      return origGetByText(text, opts);
+    });
+    await expect(
+      runAiStrategyScenario(page, { screenshot: vi.fn() }),
+    ).rejects.toThrow(/恢复默认策略|restore banner timeout/);
   });
 });

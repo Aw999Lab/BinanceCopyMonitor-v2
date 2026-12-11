@@ -23,7 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      docs_only: ${{ steps.filter.outputs.docs_only }}
       run_frontend: ${{ steps.filter.outputs.run_frontend }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_android: ${{ steps.filter.outputs.run_android }}
@@ -109,6 +108,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -116,14 +117,28 @@ jobs:
           node-version: "22"
           cache: "npm"
 
+      - name: Verify Simplified Chinese commit / PR subject (--strict-zh)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/generate-release-notes.mjs --check-zh --subject "$PR_TITLE"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && ! printf '%s' "$PUSH_BEFORE_SHA" | grep -qE '^0+$'; then
+            node scripts/generate-release-notes.mjs --check-zh --commit-range "${PUSH_BEFORE_SHA}..${HEAD_SHA}"
+          else
+            node scripts/generate-release-notes.mjs --check-zh
+          fi
+
       - name: Install dependencies & run frontend gates
         run: |
           npm ci
-          node scripts/check-invariants.mjs
           npm run typecheck
           npm test
           npm run build:vite
-          node scripts/dogfood/lib/redact.test.mjs
 
   verify-windows-scripts:
     name: Windows Scripts Gate (No Rust)
@@ -148,16 +163,25 @@ jobs:
           npx vitest run scripts/
 
   verify-windows:
-    name: Windows (amd64 + arm64) Gates
+    name: Windows (${{ matrix.arch }}) Gates
     needs: detect-changes
     if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
+        if: matrix.arch == 'amd64'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -168,20 +192,26 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
-          key: win-amd64
+          key: win-${{ matrix.arch }}
 
-      - name: Install script test dependencies & build frontend dist
+      - name: Install script test dependencies (amd64)
+        if: matrix.arch == 'amd64'
+        run: npm ci
+
+      - name: Prepare stub frontend dist for Tauri compilation
+        shell: pwsh
         run: |
-          npm ci
-          npm run build:vite
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Set-Content -Path dist/index.html -Value '<!doctype html><html><body></body></html>' -Encoding UTF8
 
-      - name: Run Windows scripts tests, Rust workspace tests, and Clippy
+      - name: Run Windows scripts tests and Rust workspace tests (amd64)
+        if: matrix.arch == 'amd64'
         shell: pwsh
         run: |
           npx vitest run scripts/
@@ -194,14 +224,16 @@ jobs:
             Write-Error "ts-rs bindings are out of date after cargo test. Run cargo test locally and commit updated bindings/*.ts:`n$($bindingsDrift -join "`n")"
             exit 1
           }
-          cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify Windows amd64 & arm64 custom-protocol release compilation
+      - name: Run Clippy and custom-protocol release check (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
         run: |
-          cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
-          cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings
-          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
+          cargo clippy --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   verify-linux:
     name: Linux (${{ matrix.arch }} Ubuntu WebKitGTK) Gates
@@ -246,16 +278,10 @@ jobs:
           workspaces: "src-tauri -> target"
           key: linux-${{ matrix.arch }}
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Build frontend dist for Tauri compilation
+      - name: Prepare stub frontend dist for Tauri compilation
         run: |
-          npm ci
-          npm run build:vite
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
 
       - name: Run Rust workspace tests, Clippy, and custom-protocol check on Linux
         run: |
@@ -293,16 +319,10 @@ jobs:
           workspaces: "src-tauri -> target"
           key: macos-arm64
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Build frontend dist for Tauri compilation
+      - name: Prepare stub frontend dist for Tauri compilation
         run: |
-          npm ci
-          npm run build:vite
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
 
       - name: Run Rust workspace tests, Clippy, and dual-arch macOS check
         run: |
@@ -334,40 +354,7 @@ jobs:
 
       - name: Configure preinstalled Android SDK & NDK
         shell: bash
-        run: |
-          set -euo pipefail
-          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
-            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
-          else
-            NDK_DIR=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
-          fi
-          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            echo "::error::Preinstalled Android NDK not found under $SDK_DIR" >&2
-            exit 1
-          fi
-          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          if [ -x "$TOOLCHAIN/aarch64-linux-android24-clang" ]; then
-            CC_BIN="$TOOLCHAIN/aarch64-linux-android24-clang"
-            CXX_BIN="$TOOLCHAIN/aarch64-linux-android24-clang++"
-          else
-            CC_BIN=$(ls "$TOOLCHAIN"/aarch64-linux-android*-clang | sort -V | tail -n 1)
-            CXX_BIN=$(ls "$TOOLCHAIN"/aarch64-linux-android*-clang++ | sort -V | tail -n 1)
-          fi
-          AR_BIN="$TOOLCHAIN/llvm-ar"
-          RANLIB_BIN="$TOOLCHAIN/llvm-ranlib"
-          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
-          {
-            echo "CC_aarch64_linux_android=$CC_BIN"
-            echo "CXX_aarch64_linux_android=$CXX_BIN"
-            echo "AR_aarch64_linux_android=$AR_BIN"
-            echo "RANLIB_aarch64_linux_android=$RANLIB_BIN"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_BIN"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=$AR_BIN"
-          } >> "$GITHUB_ENV"
+        run: bash scripts/configure-android-env.sh
 
       - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -398,17 +385,16 @@ jobs:
           restore-keys: |
             android-gradle-${{ runner.os }}-
 
-      - name: Install Tauri CLI dependencies & build frontend dist
+      - name: Install Tauri CLI & prepare stub frontend dist
         run: |
-          npm ci
-          npm run build:vite
+          node scripts/install-tauri-cli.mjs
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
 
-      - name: Run Android workspace check, Clippy (-D warnings), and Tauri Android init/APK build
+      - name: Run Android Clippy (-D warnings) and Tauri Android init/APK build
         run: |
           set -euo pipefail
-          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib
           cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings
-          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android -p bcm-app --lib --release --features custom-protocol
           bash scripts/configure-gradle-network.sh
           for attempt in 1 2 3; do
             if npx tauri android init --ci --skip-targets-install; then

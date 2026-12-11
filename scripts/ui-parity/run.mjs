@@ -208,7 +208,7 @@ async function extractPageProbe(page, tokens) {
       await Promise.race([
         document.fonts.ready,
         new Promise((resolve) => setTimeout(resolve, 3000)),
-      ]).catch(() => {});
+      ]).catch(() => { /* best-effort font settle wait */ });
     }
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
@@ -586,7 +586,7 @@ async function run() {
           for (const btnText of ['接受', 'Accept', '同意']) {
             const btn = offPage.getByRole('button', { name: btnText, exact: true }).first();
             if (await btn.isVisible().catch(() => false)) {
-              await btn.click().catch(() => {});
+              await btn.click().catch(() => { /* best-effort cookie banner dismiss */ });
               await offPage.waitForTimeout(500);
               break;
             }
@@ -690,7 +690,9 @@ async function run() {
             const drawerProbe = await extractPageProbe(ourPage, selectedThemes.includes('light') ? LIGHT_BRAND_TOKENS : BRAND_TOKENS);
             drawerCheck = evaluateProbeChecks(drawerProbe);
             await ourPage.keyboard.press('Escape');
-            await ourPage.waitForSelector('[role="dialog"]', { state: 'detached', timeout: 5000 }).catch(() => {});
+            await ourPage.waitForSelector('[role="dialog"]', { state: 'detached', timeout: 5000 }).catch((err) => {
+              console.warn(`[ui-parity] Settings dialog detach wait timed out: ${err instanceof Error ? err.message : String(err)}`);
+            });
           }
         } finally {
           await ourCtx.close();
@@ -877,7 +879,7 @@ async function run() {
     console.log(JSON.stringify({ ok: !allOfficialBlocked && checksFailedCount === 0, comparedCount, allOfficialBlocked, checksFailedCount, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
   } finally {
     if (browser) {
-      await browser.close().catch(() => {});
+      await browser.close().catch(() => { /* best-effort browser close */ });
     }
     stopChild(previewProc);
   }

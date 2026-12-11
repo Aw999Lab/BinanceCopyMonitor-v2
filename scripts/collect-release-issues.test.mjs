@@ -217,4 +217,78 @@ describe('collect-release-issues', () => {
     expect(md).toContain('#429');
     expect(md).toContain('#473');
   });
+
+  it('preserves single (#NNN) fast-lane issue suffixes while still filtering double suffixes, explicit PR context, and known PRs (#591)', () => {
+    const commits = [
+      {
+        sha: 'a35ff01',
+        subject: 'fix: 修复带单详情跳K线自动叠图、广场链接截断及空状态引导交互 (#568)',
+        body: '',
+      },
+      {
+        sha: '5f5a66e',
+        subject: 'feat: 新增多带单员轮询并发保护 (#572)',
+        body: '',
+      },
+      {
+        sha: 'ccc3333',
+        subject: 'fix(ci): 误引用 PR 号 (#473)',
+        body: 'See #473',
+      },
+      {
+        sha: 'ddd4444',
+        subject: 'fix(ui): 修复样式问题 (#580) (#585)',
+        body: '',
+      },
+      {
+        sha: 'eee5555',
+        subject: 'chore(release): 同步发版清单版本号至 0.5.35 (#584)',
+        body: '',
+      },
+    ];
+
+    const targets = extractShippedCloseTargets(commits, { knownPrNumbers: [584] });
+    expect(targets.closeNumbers).toEqual([568, 572, 580]);
+    expect(targets.ignoredPrNumbers).toEqual([473, 584, 585]);
+  });
+
+  it('paginates open issues via gh api and filters out pull_request entries (#559)', async () => {
+    const { queryOpenIssuesViaGh } = await import('./collect-release-issues.mjs');
+    const ghCalls = [];
+    const runGh = vi.fn((args) => {
+      ghCalls.push(args);
+      return JSON.stringify([
+        [
+          {
+            number: 559,
+            title: 'Issue 559',
+            html_url: 'https://github.com/Aw999Lab/bcm-terminal/issues/559',
+            labels: [{ name: 'bug' }],
+          },
+          {
+            number: 590,
+            title: 'PR 590',
+            html_url: 'https://github.com/Aw999Lab/bcm-terminal/pull/590',
+            pull_request: { url: 'https://api.github.com/repos/Aw999Lab/bcm-terminal/pulls/590' },
+            labels: [],
+          },
+        ],
+        [
+          {
+            number: 601,
+            title: 'Issue 601',
+            html_url: 'https://github.com/Aw999Lab/bcm-terminal/issues/601',
+            labels: [{ name: 'in-progress' }],
+          },
+        ],
+      ]);
+    });
+
+    const res = queryOpenIssuesViaGh({ repo: 'Aw999Lab/bcm-terminal', runGh });
+    expect(res.ok).toBe(true);
+    expect(res.openIssues.map((i) => i.number)).toEqual([559, 601]);
+    expect(ghCalls[0]).toContain('--paginate');
+    expect(ghCalls[0]).toContain('--slurp');
+    expect(ghCalls[0].join(' ')).not.toContain('--limit 500');
+  });
 });

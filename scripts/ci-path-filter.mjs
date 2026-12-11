@@ -7,14 +7,19 @@ const RUST_OR_INFRA_PATTERNS = [
   /^src-tauri\//,
   /^\.github\/workflows\//,
   /^package(-lock)?\.json$/,
-  /^scripts\/(?:check|release|smoke-launch)\.ps1$/,
-  /^scripts\/lib\/.*\.ps1$/,
-  /^scripts\/check\.test\.mjs$/,
+];
+
+const ANDROID_INFRA_PATTERNS = [
   /^scripts\/sign-android-apk\.sh$/,
   /^scripts\/configure-gradle-network\.sh$/,
+  /^scripts\/configure-android-env\.sh$/,
+  /^scripts\/install-tauri-cli\.mjs$/,
 ];
 
 const WINDOWS_SCRIPT_PATTERNS = [
+  /^scripts\/(?:check|release|smoke-launch)\.ps1$/,
+  /^scripts\/lib\/.*\.ps1$/,
+  /^scripts\/check\.test\.mjs$/,
   /^scripts\/dogfood\/.*\.ps1$/,
   /^scripts\/dogfood\/.*\.test\.mjs$/,
   /^scripts\/release\.test\.mjs$/,
@@ -68,6 +73,7 @@ export function classifyChangedFiles(files, options = {}) {
   }
 
   let hasRustOrInfra = false;
+  let hasAndroidInfra = false;
   let hasWindowsScripts = false;
   let hasFrontendOrScript = false;
   let hasUnknown = false;
@@ -78,6 +84,9 @@ export function classifyChangedFiles(files, options = {}) {
 
     if (matchesAny(filePath, RUST_OR_INFRA_PATTERNS)) {
       hasRustOrInfra = true;
+    } else if (matchesAny(filePath, ANDROID_INFRA_PATTERNS)) {
+      hasAndroidInfra = true;
+      hasFrontendOrScript = true;
     } else if (matchesAny(filePath, WINDOWS_SCRIPT_PATTERNS)) {
       hasWindowsScripts = true;
       hasFrontendOrScript = true;
@@ -89,10 +98,10 @@ export function classifyChangedFiles(files, options = {}) {
   }
 
   const runRust = hasRustOrInfra || hasUnknown;
-  const runFrontend = runRust || hasFrontendOrScript;
-  const runAndroid = runRust;
+  const runAndroid = runRust || hasAndroidInfra;
+  const runFrontend = runRust || hasAndroidInfra || hasFrontendOrScript;
   const runWindowsScripts = runRust || hasWindowsScripts;
-  const docsOnly = !runRust && !runFrontend;
+  const docsOnly = !runRust && !runAndroid && !runFrontend;
 
   const reason = docsOnly
     ? 'docs-only'
@@ -100,7 +109,9 @@ export function classifyChangedFiles(files, options = {}) {
       ? hasUnknown
         ? 'unknown-files-fallback'
         : 'rust-or-infra'
-      : 'frontend-only';
+      : hasAndroidInfra
+        ? 'android-infra'
+        : 'frontend-only';
 
   return {
     docsOnly,

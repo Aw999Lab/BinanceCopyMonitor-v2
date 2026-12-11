@@ -16,8 +16,8 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
         }) || pages.find((p) => !p.url().includes('#alert-overlay'));
 
       if (mainPage) {
-        await mainPage.bringToFront().catch(() => {});
-        await mainPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        await mainPage.bringToFront().catch(() => { /* best-effort window focus during CDP attach */ });
+        await mainPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => { /* best-effort load wait during CDP attach */ });
         const hasRoot = await mainPage
           .evaluate(() => {
             const root = document.getElementById('root');
@@ -28,7 +28,7 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
           return { browser, page: mainPage };
         }
       }
-      await browser.close().catch(() => {});
+      await browser.close().catch(() => { /* best-effort close before retry */ });
     } catch (err) {
       lastErr = err;
     }
@@ -59,7 +59,7 @@ async function isLocatorVisible(loc) {
 
 async function pressEscape(page) {
   if (page?.keyboard && typeof page.keyboard.press === 'function') {
-    await page.keyboard.press('Escape').catch(() => {});
+    await page.keyboard.press('Escape').catch(() => { /* best-effort dismiss popover */ });
   }
 }
 
@@ -75,7 +75,7 @@ async function getOrCreateViewportCdpSession(page) {
     page.once('close', () => {
       desktopViewportSessions.delete(page);
       if (typeof cdp.detach === 'function') {
-        cdp.detach().catch(() => {});
+        cdp.detach().catch(() => { /* best-effort CDP detach on page close */ });
       }
     });
   }
@@ -89,7 +89,7 @@ async function restoreDesktopViewport(page) {
   try {
     cdp = await getOrCreateViewportCdpSession(page);
     if (cdp) {
-      await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+      await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => { /* ignore if no active override */ });
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: DEFAULT_DESKTOP_VIEWPORT.width,
         height: DEFAULT_DESKTOP_VIEWPORT.height,
@@ -102,7 +102,7 @@ async function restoreDesktopViewport(page) {
     lastErr = err;
     desktopViewportSessions.delete(page);
     if (cdp && typeof cdp.detach === 'function') {
-      await cdp.detach().catch(() => {});
+      await cdp.detach().catch(() => { /* best-effort CDP detach after failure */ });
     }
   }
 
@@ -127,7 +127,7 @@ async function restoreDesktopViewport(page) {
       .catch(() => undefined);
     if (typeof width === 'number' && width < 1200) {
       if (typeof page.setViewportSize === 'function') {
-        await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT).catch(() => {});
+        await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT).catch(() => { /* best-effort fallback before explicit width assertion */ });
         width = await page
           .evaluate(() => (typeof window !== 'undefined' ? window.innerWidth : undefined))
           .catch(() => width);
@@ -149,7 +149,9 @@ async function dismissDialogContainer(page, containerLoc) {
       ? firstLocator(container.getByRole('button', { name: '关闭', exact: true }))
       : null;
   if (await isLocatorVisible(closeBtn)) {
-    await closeBtn.click({ timeout: 5000 }).catch(() => {});
+    await closeBtn.click({ timeout: 5000 }).catch((err) => {
+      console.warn(`[cdp] Failed to click dialog close button: ${err instanceof Error ? err.message : String(err)}`);
+    });
   } else {
     await pressEscape(page);
   }
@@ -157,14 +159,16 @@ async function dismissDialogContainer(page, containerLoc) {
 
 export async function prepareScenarioPage(page) {
   if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return;
-  await page.bringToFront().catch(() => {});
+  await page.bringToFront().catch(() => { /* best-effort window focus before scenario */ });
   await restoreDesktopViewport(page);
 
   if (typeof page.locator === 'function') {
     const lightboxClose = firstLocator(page.locator('.sq-lightbox-backdrop button', { hasText: '关闭' }));
     const lightboxBackdrop = firstLocator(page.locator('.sq-lightbox-backdrop'));
     if (await isLocatorVisible(lightboxClose)) {
-      await lightboxClose.click({ timeout: 5000 }).catch(() => {});
+      await lightboxClose.click({ timeout: 5000 }).catch((err) => {
+        console.warn(`[cdp] Failed to click lightbox close button: ${err instanceof Error ? err.message : String(err)}`);
+      });
     } else if (await isLocatorVisible(lightboxBackdrop)) {
       await pressEscape(page);
     }
@@ -183,7 +187,7 @@ export async function prepareScenarioPage(page) {
           window.scrollTo(0, 0);
         }
       })
-      .catch(() => {});
+      .catch(() => { /* best-effort scroll reset */ });
   }
 }
 

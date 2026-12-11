@@ -62,7 +62,7 @@ export async function waitForCopyLobbySettled(page) {
 }
 
 export async function run(page, ctx) {
-  await page.bringToFront().catch(() => {});
+  await page.bringToFront().catch(() => { /* best-effort window focus */ });
   const copyNavBtn = page.getByRole('button', { name: '跟单交易', exact: true });
   await copyNavBtn.waitFor({ state: 'visible', timeout: 10000 });
   await copyNavBtn.click();

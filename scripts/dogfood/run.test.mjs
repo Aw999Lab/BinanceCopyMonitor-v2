@@ -186,4 +186,84 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/run.ps1 mode guards (#501)', () => {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('resolves version tag from macOS Info.plist when -SkipInstall -Exe omits -Tag (#559)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-plist-ver-'));
+    try {
+      const { repoDir, dogfoodDir } = createMockRunRepo(tmpBase);
+      const appMacOs = path.join(tmpBase, 'BCM Terminal.app', 'Contents', 'MacOS');
+      const appContents = path.dirname(appMacOs);
+      fs.mkdirSync(appMacOs, { recursive: true });
+      const appBin = path.join(appMacOs, 'binance-copy-monitor');
+      fs.writeFileSync(appBin, 'mock-bin', 'utf8');
+      fs.writeFileSync(
+        path.join(appContents, 'Info.plist'),
+        '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.5.35</string></dict></plist>\n',
+        'utf8',
+      );
+      const res = spawnSync(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          appBin,
+          '-Port',
+          '19445',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_PLIST_${process.pid}` },
+          timeout: 30000,
+        },
+      );
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name));
+      expect(runFolders).toHaveLength(1);
+      const report = JSON.parse(
+        fs.readFileSync(path.join(runsDir, runFolders[0], 'report.json'), 'utf8'),
+      );
+      expect(report.version, `${res.stdout}\n${res.stderr}`).toBe('v0.5.35');
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('does not leave empty 0-byte timestamp directory when target executable is missing (#591)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-nodir-'));
+    try {
+      const { repoDir, dogfoodDir } = createMockRunRepo(tmpBase);
+      const missingExe = path.join(tmpBase, 'missing-binance-copy-monitor');
+      const res = spawnSync(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-File',
+          path.join(dogfoodDir, 'run.ps1'),
+          '-SkipInstall',
+          '-SkipFileIssues',
+          '-Exe',
+          missingExe,
+          '-Port',
+          '19446',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, BCM_DOGFOOD_RUN_MUTEX: `Global\\BCM_TEST_RUN_EMPTY_${process.pid}` },
+          timeout: 30000,
+        },
+      );
+      expect(res.status).not.toBe(0);
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      const runFolders = fs.existsSync(runsDir)
+        ? fs.readdirSync(runsDir).filter((name) => /^\d{8}-\d{6}$/.test(name))
+        : [];
+      expect(runFolders).toEqual([]);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

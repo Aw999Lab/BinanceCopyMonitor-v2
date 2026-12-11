@@ -221,6 +221,11 @@ export function buildUpdaterSummary({
   return `${lines.join('\n')}\n`;
 }
 
+export function isInternalSidecarAsset(name) {
+  const s = String(name || '');
+  return s.endsWith('.app.tar.gz') || s.endsWith('.apk.idsig');
+}
+
 function groupAssetsByPlatform(assets) {
   const groups = {
     Windows: [],
@@ -291,9 +296,25 @@ export function buildReleaseNotes({
   );
 
   if (assets.length > 0) {
-    lines.push(`- 本次随附构建产物（共 ${assets.length} 项）：`);
-    for (const [platform, list] of groupAssetsByPlatform(assets)) {
-      lines.push(`  - **${platform}**：${list.map((a) => `\`${a}\``).join('、')}`);
+    const userAssets = assets.filter((a) => !isInternalSidecarAsset(a));
+    const internalAssets = assets.filter((a) => isInternalSidecarAsset(a));
+    if (userAssets.length > 0) {
+      lines.push(`- 本次随附构建产物（共 ${userAssets.length} 项）：`);
+      for (const [platform, list] of groupAssetsByPlatform(userAssets)) {
+        lines.push(`  - **${platform}**：${list.map((a) => `\`${a}\``).join('、')}`);
+      }
+    }
+    if (internalAssets.length > 0) {
+      lines.push(
+        '',
+        '<details>',
+        `<summary>在线更新包与签名校验侧车文件（共 ${internalAssets.length} 项，日常安装无需手动下载）</summary>`,
+        '',
+      );
+      for (const [platform, list] of groupAssetsByPlatform(internalAssets)) {
+        lines.push(`- **${platform}**：${list.map((a) => `\`${a}\``).join('、')}`);
+      }
+      lines.push('', '</details>');
     }
   } else {
     lines.push(
@@ -310,14 +331,65 @@ export function buildReleaseNotes({
   return `${lines.join('\n')}\n`;
 }
 
+export function collectCommitsInRange(rangeSpec, limit = 300, options = {}) {
+  const throwOnError = Boolean(options?.throwOnError);
+  try {
+    const out = execFileSync(
+      'git',
+      ['log', '--no-merges', '-n', String(limit), '--pretty=format:%H%x09%s', rangeSpec],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    return out
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx === -1) return { sha: '', subject: line.trim() };
+        return {
+          sha: line.slice(0, tabIdx).trim(),
+          subject: line.slice(tabIdx + 1).trim(),
+        };
+      })
+      .filter((c) => c.subject.length > 0);
+  } catch (err) {
+    const msg = `[generate-release-notes] git log failed for range ${rangeSpec}: ${redactHomePaths(err instanceof Error ? err.message : String(err))}`;
+    if (throwOnError) {
+      throw new Error(msg);
+    }
+    console.warn(msg);
+    return [];
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['strict-zh'] });
+  const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['strict-zh', 'check-zh'] });
+  const strictZh = Boolean(args['strict-zh']);
+  if (args['check-zh']) {
+    const commits = [];
+    if (Object.hasOwn(args, 'subject')) {
+      const subject = typeof args.subject === 'string' ? args.subject.trim() : '';
+      if (!subject) {
+        throw new Error('--check-zh --subject requires a non-empty commit/PR subject');
+      }
+      commits.push({ sha: 'PR', subject });
+    } else if (Object.hasOwn(args, 'commit-range')) {
+      const rangeSpec = typeof args['commit-range'] === 'string' ? args['commit-range'].trim() : '';
+      if (!rangeSpec) {
+        throw new Error('--check-zh --commit-range requires a non-empty git range');
+      }
+      commits.push(...collectCommitsInRange(rangeSpec, 300, { throwOnError: true }));
+    } else {
+      commits.push(...collectCommitsInRange('HEAD', 1, { throwOnError: true }));
+    }
+    assertChineseUserCommits(commits, true);
+    console.log(`check-zh passed (${commits.length} commit(s) verified)`);
+    process.exit(0);
+  }
   const rawTag = args.tag || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const { tag } = normalizeTagAndVersion(rawTag);
   const dir = args.dir || 'release-assets';
   const prevTag = args['prev-tag'] !== undefined ? args['prev-tag'] : findPreviousTag(tag);
   const androidSigningMode = args['android-signing'] || readAndroidSigningMode(dir);
-  const strictZh = Boolean(args['strict-zh']);
   const commits = collectCommitsSince(prevTag, tag);
   const markdown = buildReleaseNotes({
     tag,
