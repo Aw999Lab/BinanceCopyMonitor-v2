@@ -64,6 +64,8 @@ fn hold(regime: MarketRegime, reason: impl Into<String>) -> StrategySignal {
 }
 
 /// Evaluates the strategy on closed history ending at `end_idx` (inclusive).
+/// Note: defaults `entry_sub_mode` to `None`; callers tracking `RegimeAdaptive` positions should use
+/// [`evaluate_signal_at_with_mode`] so entry sub-mode exits remain locked.
 pub fn evaluate_signal_at(
     preset: StrategyPreset,
     bars: &[KlineBar],
@@ -116,6 +118,20 @@ fn clamp_long_stop(close: f64, raw_stop: f64) -> f64 {
     }
 }
 
+fn clamp_short_stop(close: f64, raw_stop: f64) -> f64 {
+    let ceil = close * 10.0;
+    let clamped = if raw_stop.is_finite() {
+        raw_stop.min(ceil)
+    } else {
+        close * 1.01
+    };
+    if RiskGuard::validate_stop_loss(PositionSideLabel::Short, close, clamped).is_ok() {
+        clamped
+    } else {
+        (close * 1.01).max(close + 1e-8)
+    }
+}
+
 fn clamp_short_take_profit(close: f64, raw_tp: f64) -> f64 {
     let floor = (close * 0.05).max(1e-8);
     let clamped = raw_tp.max(floor);
@@ -127,6 +143,7 @@ fn clamp_short_take_profit(close: f64, raw_tp: f64) -> f64 {
 }
 
 /// Evaluates the strategy with optional event-driven catalyst & macro pause context.
+/// Note: defaults `entry_sub_mode` to `None`; use [`evaluate_signal_at_with_mode`] when managing an open position.
 pub fn evaluate_signal_at_with_event(
     preset: StrategyPreset,
     bars: &[KlineBar],
@@ -201,6 +218,7 @@ pub fn evaluate_signal_at_with_mode(
 }
 
 /// Evaluates the strategy at `end_idx` using O(N) precomputed indicator series (zero per-bar prefix allocations).
+/// Note: defaults `entry_sub_mode` to `None`; use [`evaluate_signal_with_indicators_and_mode`] when managing an open position.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_signal_with_indicators(
     preset: StrategyPreset,
@@ -365,7 +383,9 @@ fn evaluate_signal_from_values(
                             PositionSideLabel::Long => {
                                 clamp_long_stop(bar.close, (bar.close - 1.5 * atr).max(ema20 * 0.995))
                             }
-                            PositionSideLabel::Short => (bar.close + 1.5 * atr).min(ema20 * 1.005),
+                            PositionSideLabel::Short => {
+                                clamp_short_stop(bar.close, (bar.close + 1.5 * atr).min(ema20 * 1.005))
+                            }
                         };
                         return StrategySignal {
                             action: SignalAction::AddPyramid,
@@ -416,7 +436,7 @@ fn evaluate_signal_from_values(
                 };
             }
             if ema20 < ema50 && bar.close < prev_low && rsi > 18.0 {
-                let stop = bar.close + 2.0 * atr;
+                let stop = clamp_short_stop(bar.close, bar.close + 2.0 * atr);
                 let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 return StrategySignal {
@@ -478,7 +498,7 @@ fn evaluate_signal_from_values(
                 };
             }
             if touched_upper && rsi >= 66.0 && bar.close < bar.open && bar.close > bb_mid {
-                let stop = (bar.high.max(prev_bar.high)) + 0.8 * atr;
+                let stop = clamp_short_stop(bar.close, (bar.high.max(prev_bar.high)) + 0.8 * atr);
                 let risk_dist = (stop - bar.close).max(1e-8);
                 let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bb_mid.min(bar.close - min_tp_dist));
@@ -607,7 +627,7 @@ fn evaluate_signal_from_values(
             if setup_b_euphoria || setup_b_pre {
                 let raw_stop = bar.high.max(prev_bar.high) + 0.6 * atr;
                 let risk_dist = (raw_stop - bar.close).clamp(0.8 * atr, 3.0 * atr);
-                let stop = bar.close + risk_dist;
+                let stop = clamp_short_stop(bar.close, bar.close + risk_dist);
                 let tp_dist = (2.5 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 let tag = if setup_b_euphoria {
@@ -1056,5 +1076,99 @@ mod tests {
             "sub-cent signal reason must keep smart precision: {}",
             sig.reason
         );
+    }
+
+    #[test]
+    fn test_issue_485_short_ultra_tiny_atr_clamps_stop_strictly_above_close() {
+        // Ultra-tiny ATR (< 0.5 * ULP(close)) on a high-priced downtrend bar must still yield stop > close
+        // At 100_000.0, 0.5 * ULP = 7.2759576e-12; step down by 1e-10 (so ema20 < ema50) with bar range 1e-12.
+        let mut tiny_bars = Vec::new();
+        for i in 0..55 {
+            let p = 100_000.0 - (i as f64) * 1e-10;
+            tiny_bars.push(make_bar(i * 60_000, p, p, p - 1e-12, p));
+        }
+        // Last bar breaks prev_low while ATR14 stays ~1e-10 (or let's test direct ultra-tiny atr = 1e-12):
+        let last_close = 100_000.0 - 55.0 * 1e-10 - 1e-10;
+        tiny_bars.push(make_bar(
+            55 * 60_000,
+            last_close,
+            last_close,
+            last_close - 1e-12,
+            last_close,
+        ));
+        // Also verify evaluate_signal_from_values directly with atr = 1e-12 (< 0.5 * ULP(100_000))
+        let sig_direct = evaluate_signal_from_values(
+            StrategyPreset::TrendBreakout,
+            &tiny_bars,
+            tiny_bars.len() - 1,
+            None,
+            None,
+            0.0,
+            0,
+            None,
+            99_999.9,
+            100_000.0,
+            1e-12,
+            30.0,
+            25.0,
+        );
+        assert_eq!(sig_direct.action, SignalAction::OpenShort, "got {sig_direct:?}");
+        let stop = sig_direct.stop_price.expect("short stop_price");
+        assert!(
+            stop > last_close,
+            "ultra-tiny ATR short stop ({stop}) must remain strictly above close ({last_close})"
+        );
+    }
+
+    #[test]
+    fn test_issue_485_regime_adaptive_honors_entry_sub_mode_across_both_mode_apis() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 3_600_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55: breakout above prev_high while trending -> sub_mode = TrendBreakout
+        bars.push(make_bar(55 * 3_600_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 56: wide high-volatility bar (> 4% ATR -> ExtremeVolatility) staying above bb_mid and EMA20>EMA50
+        bars.push(make_bar(56 * 3_600_000, 121.0, 124.5, 118.5, 121.5));
+
+        let entry_sig = evaluate_signal_at_with_mode(
+            StrategyPreset::RegimeAdaptive,
+            &bars,
+            55,
+            None,
+            None,
+            0.0,
+            0,
+            None,
+        );
+        assert_eq!(entry_sig.action, SignalAction::OpenLong);
+        assert_eq!(entry_sig.sub_mode, Some(StrategyPreset::TrendBreakout));
+
+        let pre = PrecomputedIndicators::new(&bars);
+        let hold_at = evaluate_signal_at_with_mode(
+            StrategyPreset::RegimeAdaptive,
+            &bars,
+            56,
+            Some(PositionSideLabel::Long),
+            entry_sig.sub_mode,
+            0.2,
+            0,
+            None,
+        );
+        let hold_ind = evaluate_signal_with_indicators_and_mode(
+            StrategyPreset::RegimeAdaptive,
+            &bars,
+            56,
+            &pre,
+            Some(PositionSideLabel::Long),
+            entry_sig.sub_mode,
+            0.2,
+            0,
+            None,
+        );
+        assert_eq!(hold_at.action, SignalAction::Hold, "got {hold_at:?}");
+        assert_eq!(hold_ind.action, SignalAction::Hold, "got {hold_ind:?}");
     }
 }

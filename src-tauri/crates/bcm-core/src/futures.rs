@@ -430,7 +430,10 @@ pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
         }
     };
     let mut res = round_steps(steps);
-    if res > value && steps > 0.0 {
+    // Allow tiny IEEE-754 representation/addition dust (e.g. 0.1 + 0.7 = 0.7999999999999999 vs 0.8)
+    // without letting macro floor tolerance (e.g. 99_999_999.999_9 -> 100_000_000.0) round upward.
+    let float_eps = (value * 1e-13).max(step * 1e-12).min(step * 1e-6);
+    if res > value + float_eps && steps > 0.0 {
         steps -= 1.0;
         res = round_steps(steps);
     }
@@ -830,6 +833,11 @@ mod tests {
         assert!((quantize_to_step(2999.999, 0.001, 3) - 2999.999).abs() < 1e-9);
         assert!((quantize_to_step(0.15, 0.05, 1) - 0.15).abs() < 1e-9);
         assert!((quantize_to_step(0.5, 1e-5, 0) - 0.5).abs() < 1e-9);
+        assert!(
+            (quantize_to_step(0.1_f64 + 0.7_f64, 0.1, 1) - 0.8).abs() < 1e-9,
+            "0.1 + 0.7 = 0.7999999999999999 must quantize to 0.8, got {}",
+            quantize_to_step(0.1_f64 + 0.7_f64, 0.1, 1)
+        );
         assert_eq!(decimals_from_step(1e-9), 9);
 
         let long_1x = TraderPosition {

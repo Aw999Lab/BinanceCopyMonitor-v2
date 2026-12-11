@@ -9,7 +9,7 @@ use bcm_binance::{
     spawn_futures_market_ws_stream_with_status, spawn_mini_ticker_stream_with_proxy,
     validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient,
     DerivativesClient, DerivativesHttpPool, EgressCooldownRegistry, EndpointPool,
-    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, FuturesWsStatus, LobbyPage,
+    FuturesMarketClient, FuturesMarketSnapshot, FuturesServerClock, FuturesWsEvent, FuturesWsStatus, LobbyPage,
     LobbyQuery, PersonalAccountClient, ProxyHttpClients, SquareClient, SquareCommentsPage,
     SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost, TraderFullSnapshot,
     DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
@@ -634,6 +634,7 @@ pub struct AppCoreState {
     pub trader_snapshot_inflight: tokio::sync::Mutex<TraderInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    pub futures_server_clock: Arc<FuturesServerClock>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
@@ -1454,6 +1455,7 @@ impl AppCoreState {
             trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            futures_server_clock: Arc::new(FuturesServerClock::new()),
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
@@ -2628,7 +2630,11 @@ impl AppCoreState {
 
     pub async fn futures_client(&self) -> FuturesMarketClient {
         let pool = self.endpoint_pool.read().await.clone();
-        FuturesMarketClient::with_shared_cache(pool, self.futures_specs_cache.clone())
+        FuturesMarketClient::with_shared_cache_and_clock(
+            pool,
+            self.futures_specs_cache.clone(),
+            self.futures_server_clock.clone(),
+        )
     }
 
     pub async fn personal_client(&self) -> PersonalAccountClient {
@@ -2822,6 +2828,7 @@ impl AppCoreState {
         let sub_interval = interval.clone();
         let backfill_pool = Arc::clone(&self.endpoint_pool);
         let backfill_specs = self.futures_specs_cache.clone();
+        let backfill_clock = self.futures_server_clock.clone();
 
         let status_app = app.clone();
         let status_cancel = child_cancel.clone();
@@ -2886,6 +2893,7 @@ impl AppCoreState {
                     active_backfill_seq.store(my_bf_seq, Ordering::SeqCst);
                     let pool_holder = backfill_pool.clone();
                     let specs = backfill_specs.clone();
+                    let bf_clock = backfill_clock.clone();
                     let app_bf = status_app.clone();
                     let cancel_bf = status_cancel.clone();
                     let gen_bf = status_gen_arc.clone();
@@ -2894,7 +2902,7 @@ impl AppCoreState {
                     let seq_guard = active_backfill_seq.clone();
                     tauri::async_runtime::spawn(async move {
                         let pool = pool_holder.read().await.clone();
-                        let client = FuturesMarketClient::with_shared_cache(pool, specs);
+                        let client = FuturesMarketClient::with_shared_cache_and_clock(pool, specs, bf_clock);
                         let snap_opt = fetch_futures_backfill_with_retry(&cancel_bf, || {
                             client.fetch_market_snapshot(&sym_bf, &int_bf)
                         })
@@ -6320,6 +6328,14 @@ impl AppCoreState {
         &self,
         config: StrategyConfig,
     ) -> Result<StrategyDashboardState, String> {
+        self.save_strategy_config_with_testnet_url(config, None).await
+    }
+
+    pub(crate) async fn save_strategy_config_with_testnet_url(
+        &self,
+        config: StrategyConfig,
+        testnet_base_url: Option<&str>,
+    ) -> Result<StrategyDashboardState, String> {
         self.ensure_db_writable()?;
         if self.strategy_persistence_locked.load(Ordering::SeqCst) {
             return Err("策略启动加载异常，已锁定配置写入以保护原磁盘存档；请先点击「重置模拟盘 / 解除熔断」".into());
@@ -6376,19 +6392,23 @@ impl AppCoreState {
                 .unwrap_or(0)
                 / 86_400_000;
             let mut migrated_preset_positions = false;
+            let mut migrated_tp_symbols: Vec<String> = Vec::new();
             *cfg_guard = clean.clone();
             if interval_changed || mode_changed || preset_changed {
                 paper.last_bar_open_time_ms.clear();
                 if preset_changed && !paper.open_positions.is_empty() {
                     for pos in &mut paper.open_positions {
                         pos.take_profit_price = None;
+                        migrated_tp_symbols.push(pos.symbol.clone());
                     }
                     migrated_preset_positions = true;
                 }
                 if mode_changed {
+                    let was_testnet_synced = paper.testnet_balance_synced;
                     paper.testnet_balance_synced = false;
                     paper.testnet_unpnl_in_avail = 0.0;
                     paper.testnet_cross_unpnl_tracked = false;
+                    paper.testnet_external_locked_usdt = 0.0;
                     if prev_mode == ExecutionMode::Paper && clean.mode == ExecutionMode::BinanceTestnet {
                         paper.paper_saved_ledger = Some(PaperLedgerSnapshot {
                             day_bucket: paper.last_day_bucket,
@@ -6400,6 +6420,19 @@ impl AppCoreState {
                                 paper.circuit_breaker_reason.clone()
                             },
                         });
+                        if let Some(saved_tn) = paper
+                            .testnet_saved_ledger
+                            .as_ref()
+                            .filter(|s| {
+                                s.day_bucket >= now_day
+                                    && s.daily_anchor_equity_usdt.is_finite()
+                                    && s.daily_anchor_equity_usdt > 0.0
+                            })
+                            .cloned()
+                        {
+                            paper.last_day_bucket = saved_tn.day_bucket;
+                            paper.daily_anchor_equity_usdt = saved_tn.daily_anchor_equity_usdt;
+                        }
                         if !paper.kill_switch_triggered {
                             paper.circuit_breaker_reason = paper
                                 .testnet_saved_breaker
@@ -6409,7 +6442,14 @@ impl AppCoreState {
                                         || paper.testnet_saved_breaker_persistent
                                         || PaperPortfolio::is_persistent_system_breaker_reason(r)
                                 })
-                                .map(|(_, r)| r.clone());
+                                .map(|(_, r)| r.clone())
+                                .or_else(|| {
+                                    paper
+                                        .testnet_saved_ledger
+                                        .as_ref()
+                                        .filter(|s| s.day_bucket >= now_day)
+                                        .and_then(|s| s.circuit_breaker_reason.clone())
+                                });
                             paper.persistent_breaker_lock = paper.circuit_breaker_reason.is_some()
                                 && (paper.testnet_saved_breaker_persistent
                                     || paper
@@ -6424,6 +6464,18 @@ impl AppCoreState {
                     } else if prev_mode == ExecutionMode::BinanceTestnet
                         && clean.mode == ExecutionMode::Paper
                     {
+                        if was_testnet_synced {
+                            paper.testnet_saved_ledger = Some(PaperLedgerSnapshot {
+                                day_bucket: paper.last_day_bucket,
+                                available_margin_usdt: paper.available_margin_usdt,
+                                daily_anchor_equity_usdt: paper.daily_anchor_equity_usdt,
+                                circuit_breaker_reason: if paper.kill_switch_triggered {
+                                    None
+                                } else {
+                                    paper.circuit_breaker_reason.clone()
+                                },
+                            });
+                        }
                         if !paper.kill_switch_triggered {
                             if let Some(reason) = paper.circuit_breaker_reason.clone() {
                                 paper.testnet_saved_breaker_persistent = paper.has_persistent_breaker_lock();
@@ -6477,7 +6529,7 @@ impl AppCoreState {
             } else {
                 paper.prune_last_bar_symbols(&clean.symbols);
             }
-            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            let target_epoch = self.strategy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
             if migrated_preset_positions {
                 drop(paper);
                 drop(cfg_guard);
@@ -6491,6 +6543,84 @@ impl AppCoreState {
                     ),
                 )
                 .await;
+                if clean.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
+                    let storage_for_secrets = self.active_storage();
+                    let creds_res = tokio::task::spawn_blocking(move || {
+                        (
+                            storage_for_secrets
+                                .get_secret("binance_testnet_api_key")
+                                .map_err(|e| e.to_string()),
+                            storage_for_secrets
+                                .get_secret("binance_testnet_api_secret")
+                                .map_err(|e| e.to_string()),
+                        )
+                    })
+                    .await;
+                    let mut failed_tp_syms: Vec<String> = Vec::new();
+                    let mut cancelled_tp_syms: Vec<String> = Vec::new();
+                    if let Ok((Ok(Some(k)), Ok(Some(s)))) = creds_res {
+                        let proxy_mode = self
+                            .get_settings_sync()
+                            .map(|st| st.proxy_mode)
+                            .unwrap_or_default();
+                        match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
+                            Ok(exec) => {
+                                for sym in &migrated_tp_symbols {
+                                    match exec.cancel_take_profit_orders(&k, &s, sym).await {
+                                        Ok(cancelled) => {
+                                            cancelled_tp_syms.push(sym.clone());
+                                            if cancelled > 0 {
+                                                self.append_strategy_log(
+                                                    "INFO",
+                                                    sym,
+                                                    format!(
+                                                        "切换策略预设已同步撤销 Testnet {cancelled} 笔旧止盈单 (TAKE_PROFIT_MARKET)，保留硬止损保护"
+                                                    ),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            failed_tp_syms.push(sym.clone());
+                                            self.append_strategy_log(
+                                                "WARN",
+                                                sym,
+                                                format!(
+                                                    "切换策略预设已清除本地止盈，但撤销 Testnet 旧止盈单失败（将在策略周期自动重试）: {err}"
+                                                ),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                failed_tp_syms.extend(migrated_tp_symbols.iter().cloned());
+                                self.append_strategy_log(
+                                    "WARN",
+                                    "TESTNET",
+                                    format!(
+                                        "切换策略预设已清除本地止盈，但初始化 Testnet 执行器撤单失败（将在策略周期自动重试）: {err}"
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch
+                        && (!cancelled_tp_syms.is_empty() || !failed_tp_syms.is_empty())
+                    {
+                        let mut paper_w = self.paper_portfolio.write().await;
+                        if self.strategy_epoch.load(Ordering::SeqCst) == target_epoch {
+                            if !cancelled_tp_syms.is_empty() {
+                                paper_w.remove_pending_testnet_tp_cancels(&cancelled_tp_syms);
+                            }
+                            if !failed_tp_syms.is_empty() {
+                                paper_w.queue_pending_testnet_tp_cancels(&failed_tp_syms);
+                            }
+                        }
+                    }
+                }
             }
         }
         self.testnet_failed_bar_guard.write().await.clear();
@@ -12463,5 +12593,154 @@ mod tests {
         assert_eq!(yv["source"], "copy");
         assert_eq!(yv["ok"], false);
         assert_eq!(yv["error"], "timeout");
+    }
+
+    #[tokio::test]
+    async fn test_issue_484_same_day_mode_toggle_preserves_testnet_anchor_and_preset_switch_cancels_tp() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let now_day = now_ms / 86_400_000;
+
+        // 1) Testnet -> Paper -> Testnet on same UTC day must preserve Testnet's daily_anchor_equity_usdt (1000)
+        //    even after -2.5% intraday drawdown (975).
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("enter testnet");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            let _ = paper.sync_testnet_account_with_info(
+                bcm_strategy::TestnetBalanceInfo {
+                    wallet_balance: 1_000.0,
+                    available_balance: 1_000.0,
+                    cross_un_pnl: Some(0.0),
+                },
+                &[],
+                now_ms,
+            );
+            assert!((paper.daily_anchor_equity_usdt - 1_000.0).abs() < 1e-6);
+            // Simulate -2.5% intraday loss (still below -3% breaker)
+            let _ = paper.sync_testnet_account_with_info(
+                bcm_strategy::TestnetBalanceInfo {
+                    wallet_balance: 975.0,
+                    available_balance: 975.0,
+                    cross_un_pnl: Some(0.0),
+                },
+                &[],
+                now_ms + 1_000,
+            );
+            assert_eq!(paper.last_day_bucket, now_day);
+        }
+
+        // Toggle BinanceTestnet -> Paper -> BinanceTestnet on same day
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::Paper,
+                ..Default::default()
+            })
+            .await
+            .expect("testnet -> paper");
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("paper -> testnet");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            let _ = paper.sync_testnet_account_with_info(
+                bcm_strategy::TestnetBalanceInfo {
+                    wallet_balance: 975.0,
+                    available_balance: 975.0,
+                    cross_un_pnl: Some(0.0),
+                },
+                &[],
+                now_ms + 2_000,
+            );
+            assert!(
+                (paper.daily_anchor_equity_usdt - 1_000.0).abs() < 1e-6,
+                "same-day Testnet -> Paper -> Testnet must preserve original 1000.0 anchor, got {}",
+                paper.daily_anchor_equity_usdt
+            );
+        }
+
+        // 2) Switching strategy preset while holding a Testnet position must cancel Testnet TAKE_PROFIT_MARKET
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+                    let body = if line.contains("GET /fapi/v1/openOrders") {
+                        r#"[{"orderId":401,"type":"STOP_MARKET"},{"orderId":402,"type":"TAKE_PROFIT_MARKET"}]"#
+                    } else if line.contains("DELETE /fapi/v1/order") {
+                        r#"{"orderId":402,"status":"CANCELED"}"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        {
+            let storage = state.active_storage();
+            storage.set_secret("binance_testnet_api_key", "tn_k").expect("k");
+            storage.set_secret("binance_testnet_api_secret", "tn_s").expect("s");
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.push(bcm_strategy::AutoPosition {
+                symbol: "BTCUSDT".into(),
+                side: bcm_core::PositionSideLabel::Long,
+                qty: 0.02,
+                entry_price: 50_000.0,
+                mark_price: 50_500.0,
+                initial_stop: 49_000.0,
+                stop_price: 49_000.0,
+                take_profit_price: Some(54_000.0),
+                leverage: 5,
+                margin_used_usdt: 200.0,
+                ..Default::default()
+            });
+        }
+        let base_url = format!("http://{addr}");
+        state
+            .save_strategy_config_with_testnet_url(
+                StrategyConfig {
+                    mode: ExecutionMode::BinanceTestnet,
+                    preset: StrategyPreset::MeanReversion,
+                    ..Default::default()
+                },
+                Some(&base_url),
+            )
+            .await
+            .expect("preset switch");
+
+        let recorded = requests.lock().unwrap();
+        assert!(
+            recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=402")),
+            "preset switch must cancel TAKE_PROFIT_MARKET (402), got {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=401")),
+            "preset switch must preserve STOP_MARKET (401)"
+        );
     }
 }
