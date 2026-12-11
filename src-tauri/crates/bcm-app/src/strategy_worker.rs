@@ -3928,6 +3928,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 2,
+            ..Default::default()
         };
         sync_paper_action_to_testnet(
             &state, &exec, "k", "s", "ETHUSDT", Some(&prev), 500.0, &centi_spec, 900_000, 10_000,

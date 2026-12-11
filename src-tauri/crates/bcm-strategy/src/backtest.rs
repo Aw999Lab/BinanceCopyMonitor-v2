@@ -140,12 +140,14 @@ pub(crate) fn compute_2r_target(
 }
 
 pub fn compute_partial_2r_split(qty: f64, spec: &SymbolTradeSpec) -> Option<(f64, f64)> {
-    let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
-    let half_qty = quantize_to_step(qty * 0.5, spec.step_size, qty_prec);
+    let eff_step = spec.effective_market_step_size();
+    let eff_min_qty = spec.effective_market_min_qty();
+    let qty_prec = effective_precision(eff_step, spec.quantity_precision);
+    let half_qty = quantize_to_step(qty * 0.5, eff_step, qty_prec);
     let factor = 10_f64.powi(qty_prec.min(10) as i32);
     let exact_rem = ((qty - half_qty).max(0.0) * factor).round() / factor;
-    let remaining_qty = quantize_to_step(exact_rem, spec.step_size, qty_prec);
-    if half_qty >= spec.min_qty && remaining_qty >= spec.min_qty {
+    let remaining_qty = quantize_to_step(exact_rem, eff_step, qty_prec);
+    if half_qty >= eff_min_qty && remaining_qty >= eff_min_qty {
         Some((half_qty, remaining_qty))
     } else {
         None
@@ -215,12 +217,39 @@ pub(crate) fn is_valid_pyramid_add(
     entry_px: f64,
     spec: &SymbolTradeSpec,
 ) -> bool {
+    let eff_min_qty = spec.effective_market_min_qty();
+    let within_max = spec
+        .effective_market_max_qty()
+        .is_none_or(|max_q| actual_add_qty <= max_q);
     actual_add_qty.is_finite()
         && actual_add_qty > 0.0
         && entry_px.is_finite()
         && entry_px > 0.0
-        && actual_add_qty >= spec.min_qty
+        && actual_add_qty >= eff_min_qty
+        && within_max
         && (actual_add_qty * entry_px) >= spec.min_notional
+}
+
+/// Computes the nominal initial margin denominator for ROE% (`pnl_pct`), avoiding
+/// order-of-magnitude inflation when funding fees erode `margin_used_usdt`.
+pub(crate) fn compute_roe_margin_basis(
+    entry_price: f64,
+    qty: f64,
+    leverage: u32,
+    fallback_margin: f64,
+) -> f64 {
+    let nominal = if entry_price.is_finite() && entry_price > 0.0 && qty.is_finite() && qty > 0.0 {
+        (entry_price * qty) / (leverage.max(1) as f64)
+    } else {
+        0.0
+    };
+    if nominal.is_finite() && nominal > 0.0 {
+        nominal
+    } else if fallback_margin.is_finite() && fallback_margin > 0.0 {
+        fallback_margin
+    } else {
+        1e-6
+    }
 }
 
 pub(crate) fn did_breakeven_ratchet_stop_trigger_same_bar(
@@ -382,11 +411,24 @@ fn settle_backtest_trade(
         } else {
             0.0
         };
+        let raw_loss = match side {
+            PositionSideLabel::Long => (entry_price - exit_price) * qty,
+            PositionSideLabel::Short => (exit_price - entry_price) * qty,
+        }
+        .max(0.0);
+        let clearance_fee = exit_price * qty * 0.004;
+        let safe_clearance_fee = if clearance_fee.is_finite() && clearance_fee >= 0.0 {
+            clearance_fee
+        } else {
+            0.0
+        };
         let collateral_wiped = (*cash + margin_released).max(margin_released);
+        let effective_clearance_fee =
+            (collateral_wiped - raw_loss).clamp(0.0, safe_clearance_fee);
         (
             -(collateral_wiped + safe_entry_fee + safe_funding_fee),
             -collateral_wiped,
-            safe_entry_fee + safe_funding_fee.max(0.0),
+            safe_entry_fee + safe_funding_fee.max(0.0) + effective_clearance_fee,
         )
     } else {
         let s = compute_trade_settlement_with_funding(
@@ -405,6 +447,7 @@ fn settle_backtest_trade(
     let actual_net_pnl = net_pnl + clamped_relief;
     *cash = next_cash;
     *trade_seq += 1;
+    let roe_basis = compute_roe_margin_basis(entry_price, qty, leverage, margin_released);
     trades.push(SimulatedTrade {
         id: format!("bt-{}", *trade_seq),
         symbol: symbol.to_string(),
@@ -414,7 +457,7 @@ fn settle_backtest_trade(
         qty,
         leverage,
         pnl_usdt: actual_net_pnl,
-        pnl_pct: (actual_net_pnl / margin_released.max(1e-6)) * 100.0,
+        pnl_pct: (actual_net_pnl / roe_basis) * 100.0,
         fee_usdt: total_fee,
         close_reason: close_reason.into(),
         opened_at_ms,
@@ -870,7 +913,7 @@ pub fn run_backtest_with_spec_and_event(
                                     pos.qty,
                                     entry_px,
                                     add_qty,
-                                    spec.step_size,
+                                    spec.effective_market_step_size(),
                                     spec.quantity_precision,
                                 ) {
                                     let actual_add_qty =
@@ -1359,6 +1402,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 0,
+            ..Default::default()
         };
         let report = run_backtest_with_spec(
             "TESTSPECUSDT",
@@ -1388,6 +1432,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 1,
+            ..Default::default()
         };
         let frac_report = run_backtest_with_spec(
             "FRACUSDT",
@@ -1420,6 +1465,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 1,
             quantity_precision: 3,
+            ..Default::default()
         };
         let (half, rem) = compute_partial_2r_split(16.005, &spec_milli).expect("split");
         assert!((half - 8.002).abs() < 1e-9, "got half={half}");
@@ -1436,6 +1482,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 2,
+            ..Default::default()
         };
         let (half2, rem2) = compute_partial_2r_split(327.71, &spec_centi).expect("split");
         assert!(((half2 + rem2) - 327.71).abs() < 1e-9, "half2={half2}, rem2={rem2}");
@@ -1589,6 +1636,7 @@ mod tests {
             step_size: 0.0001,
             min_qty: 0.0,
             min_notional: 0.0,
+            ..Default::default()
         };
         let report = run_backtest_with_spec(
             "SOLUSDT",
@@ -1637,6 +1685,7 @@ mod tests {
             step_size: 0.01,
             min_qty: 0.01,
             min_notional: 5.0,
+            ..Default::default()
         };
         let risk = StrategyRiskConfig {
             initial_capital_usdt: 10.0,
@@ -2017,6 +2066,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 1,
+            ..Default::default()
         };
         let small_risk = StrategyRiskConfig {
             initial_capital_usdt: 200.0,
@@ -2166,5 +2216,73 @@ mod tests {
         assert!((next_ep - ((100.0 * 0.1 + 110.0 * 0.7) / 0.8)).abs() < 1e-9);
         assert!(!is_valid_pyramid_add(0.04, 100.0, &coarse_spec)); // < min_qty 0.5 and < min_notional 5.0
         assert!(is_valid_pyramid_add(0.5, 100.0, &coarse_spec));
+    }
+
+    #[test]
+    fn test_issue_556_backtest_roe_stability_under_eroded_margin() {
+        let mut trades = Vec::new();
+        let mut seq = 0_usize;
+        let mut cash = 50.0;
+        // Simulate 10x BTC Long (nominal initial margin = (50_000 * 0.02)/10 = 100 USDT)
+        // whose margin_released was eroded by funding down to 0.001 USDT.
+        settle_backtest_trade(
+            &mut trades,
+            &mut seq,
+            &mut cash,
+            "BTCUSDT",
+            10,
+            PositionSideLabel::Long,
+            50_000.0,
+            49_000.0,
+            0.02,
+            0.001,
+            0.5,
+            99.999,
+            0,
+            10_000,
+            "止损离场",
+            false,
+        );
+        assert_eq!(trades.len(), 1);
+        assert!(
+            trades[0].pnl_pct.abs() < 500.0,
+            "backtest pnl_pct must NOT explode when margin_released is eroded by funding, got {}",
+            trades[0].pnl_pct
+        );
+
+        // Liquidation path must also include effective clearance_fee in fee_usdt and stabilize ROE%
+        let mut liq_trades = Vec::new();
+        let mut liq_seq = 0_usize;
+        let mut liq_cash = 916.4;
+        settle_backtest_trade(
+            &mut liq_trades,
+            &mut liq_seq,
+            &mut liq_cash,
+            "BTCUSDT",
+            10,
+            PositionSideLabel::Long,
+            50_000.0,
+            41_000.0,
+            0.1,
+            0.001,
+            2.5,
+            499.999,
+            0,
+            20_000,
+            "强平",
+            true,
+        );
+        let lt = &liq_trades[0];
+        let expected_clearance_fee = 41_000.0 * 0.1 * 0.004; // 16.4
+        assert!(
+            (lt.fee_usdt - (2.5 + 499.999 + expected_clearance_fee)).abs() < 1e-6,
+            "backtest liquidation fee_usdt ({}) must include clearance_fee ({expected_clearance_fee})",
+            lt.fee_usdt
+        );
+        assert!(
+            lt.pnl_pct.abs() < 500.0,
+            "backtest liquidation pnl_pct must NOT explode when margin_released is eroded, got {}",
+            lt.pnl_pct
+        );
     }
 }

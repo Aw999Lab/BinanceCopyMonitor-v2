@@ -69,6 +69,7 @@ pub struct FuturesMarkPriceUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct SymbolTradeSpec {
@@ -78,9 +79,83 @@ pub struct SymbolTradeSpec {
     pub tick_size: f64,
     pub step_size: f64,
     pub min_qty: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub max_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub market_step_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub market_min_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub market_max_qty: Option<f64>,
     pub min_notional: f64,
     pub price_precision: u32,
     pub quantity_precision: u32,
+}
+
+impl Default for SymbolTradeSpec {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            base_asset: String::new(),
+            quote_asset: "USDT".to_string(),
+            tick_size: 0.01,
+            step_size: 0.001,
+            min_qty: 0.001,
+            max_qty: None,
+            market_step_size: None,
+            market_min_qty: None,
+            market_max_qty: None,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 3,
+        }
+    }
+}
+
+impl SymbolTradeSpec {
+    /// Effective step size for `MARKET` orders (`max(LOT_SIZE.stepSize, MARKET_LOT_SIZE.stepSize)`).
+    pub fn effective_market_step_size(&self) -> f64 {
+        let lot_step = if self.step_size.is_finite() && self.step_size > 0.0 {
+            self.step_size
+        } else {
+            0.0
+        };
+        match self.market_step_size.filter(|v| v.is_finite() && *v > 0.0) {
+            Some(mkt_step) if lot_step > 0.0 => mkt_step.max(lot_step),
+            Some(mkt_step) => mkt_step,
+            None => self.step_size,
+        }
+    }
+
+    /// Effective minimum quantity for `MARKET` orders (`max(LOT_SIZE.minQty, MARKET_LOT_SIZE.minQty)`).
+    pub fn effective_market_min_qty(&self) -> f64 {
+        let lot_min = if self.min_qty.is_finite() && self.min_qty > 0.0 {
+            self.min_qty
+        } else {
+            0.0
+        };
+        match self.market_min_qty.filter(|v| v.is_finite() && *v > 0.0) {
+            Some(mkt_min) => mkt_min.max(lot_min),
+            None => lot_min,
+        }
+    }
+
+    /// Effective maximum quantity for `MARKET` orders (`min(LOT_SIZE.maxQty, MARKET_LOT_SIZE.maxQty)`).
+    pub fn effective_market_max_qty(&self) -> Option<f64> {
+        match (
+            self.max_qty.filter(|v| v.is_finite() && *v > 0.0),
+            self.market_max_qty.filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            (Some(lot_max), Some(mkt_max)) => Some(lot_max.min(mkt_max)),
+            (Some(lot_max), None) => Some(lot_max),
+            (None, Some(mkt_max)) => Some(mkt_max),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,11 +204,30 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             tick_size: 0.1,
             step_size: 0.001,
             min_qty: 0.001,
+            max_qty: Some(1000.0),
+            market_step_size: Some(0.001),
+            market_min_qty: Some(0.001),
+            market_max_qty: Some(120.0),
             min_notional: 50.0,
             price_precision: 1,
             quantity_precision: 3,
         },
-        "ETHUSDT" | "ETHUSDC" | "BCHUSDT" | "LTCUSDT" => SymbolTradeSpec {
+        "ETHUSDT" | "ETHUSDC" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.01,
+            step_size: 0.001,
+            min_qty: 0.001,
+            max_qty: Some(10000.0),
+            market_step_size: Some(0.001),
+            market_min_qty: Some(0.001),
+            market_max_qty: Some(2000.0),
+            min_notional: 20.0,
+            price_precision: 2,
+            quantity_precision: 3,
+        },
+        "BCHUSDT" | "LTCUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -143,6 +237,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 20.0,
             price_precision: 2,
             quantity_precision: 3,
+            ..Default::default()
         },
         "ETCUSDT" | "LINKUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -154,6 +249,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 20.0,
             price_precision: 3,
             quantity_precision: 2,
+            ..Default::default()
         },
         "SOLUSDT" | "BNBUSDT" | "CLUSDT" | "MUUSDT" | "SNDKUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -165,6 +261,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 2,
+            ..Default::default()
         },
         "DOGEUSDT" | "1000FLOKIUSDT" | "1000LUNCUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -176,6 +273,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 5,
             quantity_precision: 0,
+            ..Default::default()
         },
         "XRPUSDT" | "SUIUSDT" | "WIFUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -187,6 +285,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 4,
             quantity_precision: 1,
+            ..Default::default()
         },
         "1000SHIBUSDT" | "1000BONKUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -198,8 +297,24 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 6,
             quantity_precision: 0,
+            ..Default::default()
         },
-        "1000PEPEUSDT" | "NEIROUSDT" => SymbolTradeSpec {
+        "1000PEPEUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.0000001,
+            step_size: 1.0,
+            min_qty: 1.0,
+            max_qty: Some(800_000_000.0),
+            market_step_size: Some(1.0),
+            market_min_qty: Some(1.0),
+            market_max_qty: Some(100_000_000.0),
+            min_notional: 5.0,
+            price_precision: 7,
+            quantity_precision: 0,
+        },
+        "NEIROUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -209,6 +324,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 7,
             quantity_precision: 0,
+            ..Default::default()
         },
         "PEPEUSDT" | "BONKUSDT" | "SHIBUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -220,6 +336,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 5.0,
             price_precision: 8,
             quantity_precision: 0,
+            ..Default::default()
         },
         _ => {
             if let Some(contract_size) = coin_m_contract_size_usd(&sym) {
@@ -241,6 +358,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
                     min_notional: contract_size,
                     price_precision,
                     quantity_precision: 0,
+                    ..Default::default()
                 }
             } else {
                 SymbolTradeSpec {
@@ -253,6 +371,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
                     min_notional: 5.0,
                     price_precision: 3,
                     quantity_precision: 1,
+                    ..Default::default()
                 }
             }
         }

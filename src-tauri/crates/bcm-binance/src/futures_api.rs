@@ -402,6 +402,10 @@ impl FuturesMarketClient {
             let mut tick_size = 0.01;
             let mut step_size = 0.001;
             let mut min_qty = 0.001;
+            let mut max_qty: Option<f64> = None;
+            let mut market_step_size: Option<f64> = None;
+            let mut market_min_qty: Option<f64> = None;
+            let mut market_max_qty: Option<f64> = None;
             let mut min_notional = 5.0;
 
             if let Some(filters) = item.get("filters").and_then(|v| v.as_array()) {
@@ -436,6 +440,21 @@ impl FuturesMarketClient {
                             if let Some(mq) = parse_f64_val(f.get("minQty")).filter(|&x| x > 0.0) {
                                 min_qty = mq;
                             }
+                            if let Some(xq) = parse_f64_val(f.get("maxQty")).filter(|&x| x > 0.0) {
+                                max_qty = Some(xq);
+                            }
+                        }
+                        "MARKET_LOT_SIZE" => {
+                            if let Some(ss) = parse_f64_val(f.get("stepSize")).filter(|&x| x > 0.0)
+                            {
+                                market_step_size = Some(ss);
+                            }
+                            if let Some(mq) = parse_f64_val(f.get("minQty")).filter(|&x| x > 0.0) {
+                                market_min_qty = Some(mq);
+                            }
+                            if let Some(xq) = parse_f64_val(f.get("maxQty")).filter(|&x| x > 0.0) {
+                                market_max_qty = Some(xq);
+                            }
                         }
                         "MIN_NOTIONAL" => {
                             if let Some(mn) = parse_f64_val(f.get("notional")).filter(|&x| x > 0.0)
@@ -457,6 +476,10 @@ impl FuturesMarketClient {
                     tick_size,
                     step_size,
                     min_qty,
+                    max_qty,
+                    market_step_size,
+                    market_min_qty,
+                    market_max_qty,
                     min_notional,
                     price_precision,
                     quantity_precision,
@@ -1043,5 +1066,78 @@ mod tests {
         let levels = parse_depth_levels(Some(&rows), 10);
         assert_eq!(levels.len(), 2);
         assert!(levels.iter().all(|l| l.total.is_finite()));
+    }
+
+    #[tokio::test]
+    async fn test_issue_556_fetch_exchange_specs_parses_market_lot_size() {
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lok.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await.unwrap_or(0);
+                    let body = r#"{
+                        "symbols": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "baseAsset": "BTC",
+                                "quoteAsset": "USDT",
+                                "pricePrecision": 1,
+                                "quantityPrecision": 3,
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                                    {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "120"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "50"}
+                                ]
+                            },
+                            {
+                                "symbol": "ETHUSDT",
+                                "baseAsset": "ETH",
+                                "quoteAsset": "USDT",
+                                "pricePrecision": 2,
+                                "quantityPrecision": 3,
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "10000"},
+                                    {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "2000"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "20"}
+                                ]
+                            }
+                        ]
+                    }"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let map = client.fetch_exchange_specs().await.expect("specs");
+        let btc = map.get("BTCUSDT").expect("BTCUSDT");
+        assert_eq!(btc.max_qty, Some(1000.0));
+        assert_eq!(btc.market_step_size, Some(0.01));
+        assert_eq!(btc.market_min_qty, Some(0.01));
+        assert_eq!(btc.market_max_qty, Some(120.0));
+        assert!((btc.effective_market_step_size() - 0.01).abs() < 1e-12);
+        assert!((btc.effective_market_min_qty() - 0.01).abs() < 1e-12);
+        assert_eq!(btc.effective_market_max_qty(), Some(120.0));
+
+        let eth = map.get("ETHUSDT").expect("ETHUSDT");
+        assert_eq!(eth.max_qty, Some(10000.0));
+        assert_eq!(eth.market_max_qty, Some(2000.0));
+        assert_eq!(eth.effective_market_max_qty(), Some(2000.0));
     }
 }
