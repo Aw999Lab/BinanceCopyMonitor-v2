@@ -6,6 +6,7 @@ use bcm_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
@@ -219,10 +220,71 @@ pub fn parse_24hr_tickers(root: &Value) -> Vec<TickerTick> {
     out
 }
 
+#[derive(Debug, Default)]
+pub struct FuturesServerClock {
+    offset_ms: AtomicI64,
+    last_synced_local_ms: AtomicI64,
+    last_failed_local_ms: AtomicI64,
+}
+
+impl FuturesServerClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn local_now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn server_now_ms(&self) -> i64 {
+        Self::local_now_ms().saturating_add(self.offset_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn offset_ms(&self) -> i64 {
+        self.offset_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_offset_ms(&self, offset_ms: i64) {
+        self.offset_ms.store(offset_ms, Ordering::Relaxed);
+        self.last_synced_local_ms
+            .store(Self::local_now_ms().max(1), Ordering::Relaxed);
+        self.last_failed_local_ms.store(0, Ordering::Relaxed);
+    }
+
+    fn needs_refresh(&self, max_age_ms: i64, retry_cooldown_ms: i64) -> bool {
+        let now = Self::local_now_ms();
+        let last_fail = self.last_failed_local_ms.load(Ordering::Relaxed);
+        if last_fail > 0 && now.saturating_sub(last_fail) < retry_cooldown_ms {
+            return false;
+        }
+        let last_ok = self.last_synced_local_ms.load(Ordering::Relaxed);
+        if last_ok <= 0 {
+            return true;
+        }
+        now.saturating_sub(last_ok) >= max_age_ms
+    }
+
+    fn record_success(&self, offset: i64) {
+        self.offset_ms.store(offset, Ordering::Relaxed);
+        self.last_synced_local_ms
+            .store(Self::local_now_ms().max(1), Ordering::Relaxed);
+        self.last_failed_local_ms.store(0, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self) {
+        self.last_failed_local_ms
+            .store(Self::local_now_ms().max(1), Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FuturesMarketClient {
     pool: Arc<EndpointPool>,
     specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    clock: Arc<FuturesServerClock>,
 }
 
 impl FuturesMarketClient {
@@ -230,6 +292,7 @@ impl FuturesMarketClient {
         Self {
             pool,
             specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            clock: Arc::new(FuturesServerClock::new()),
         }
     }
 
@@ -237,7 +300,63 @@ impl FuturesMarketClient {
         pool: Arc<EndpointPool>,
         specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
     ) -> Self {
-        Self { pool, specs_cache }
+        Self {
+            pool,
+            specs_cache,
+            clock: Arc::new(FuturesServerClock::new()),
+        }
+    }
+
+    pub fn with_shared_cache_and_clock(
+        pool: Arc<EndpointPool>,
+        specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+        clock: Arc<FuturesServerClock>,
+    ) -> Self {
+        Self {
+            pool,
+            specs_cache,
+            clock,
+        }
+    }
+
+    pub fn server_now_ms(&self) -> i64 {
+        self.clock.server_now_ms()
+    }
+
+    pub fn server_time_offset_ms(&self) -> i64 {
+        self.clock.offset_ms()
+    }
+
+    pub fn set_server_time_offset_ms(&self, offset_ms: i64) {
+        self.clock.set_offset_ms(offset_ms);
+    }
+
+    pub async fn sync_server_time(&self) -> Result<i64, BinanceNetError> {
+        let t0 = FuturesServerClock::local_now_ms();
+        let root = match self.pool.get_json("/fapi/v1/time").await {
+            Ok(v) => v,
+            Err(err) => {
+                self.clock.record_failure();
+                return Err(err);
+            }
+        };
+        let t1 = FuturesServerClock::local_now_ms();
+        let Some(srv_ms) = parse_i64_val(root.get("serverTime")) else {
+            self.clock.record_failure();
+            return Err(BinanceNetError::InvalidPayload(
+                "expected serverTime from /fapi/v1/time".into(),
+            ));
+        };
+        let mid = t0.saturating_add(t1.saturating_sub(t0) / 2);
+        let offset = srv_ms.saturating_sub(mid);
+        self.clock.record_success(offset);
+        Ok(offset)
+    }
+
+    pub async fn ensure_server_time_synced(&self) {
+        if self.clock.needs_refresh(300_000, 15_000) {
+            let _ = self.sync_server_time().await;
+        }
     }
 
     pub async fn fetch_exchange_specs(
@@ -420,10 +539,8 @@ impl FuturesMarketClient {
                 is_closed: true,
             });
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        self.ensure_server_time_synced().await;
+        let now_ms = self.server_now_ms();
         if let Some(last) = bars.last_mut() {
             last.is_closed = now_ms > 0 && last.close_time_ms <= now_ms;
         }
@@ -853,5 +970,64 @@ mod tests {
         );
         assert_eq!(parse_i64_val(Some(&serde_json::json!("1e30"))), None);
         assert_eq!(parse_i64_val(Some(&serde_json::json!("NaN"))), None);
+    }
+
+    #[tokio::test]
+    async fn test_issue_484_fetch_klines_uses_server_time_offset_for_close_check() {
+        let local_now = FuturesServerClock::local_now_ms();
+        // Server is 5 seconds behind local clock (local clock is 5s fast)
+        let server_now = local_now - 5_000;
+        // Trailing bar closes at local_now - 1_500: looks closed under raw local clock,
+        // but is STILL OPEN under calibrated server_now!
+        let bar_close = local_now - 1_500;
+        let bar_open = bar_close - 899_999;
+
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lok.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/fapi/v1/time") {
+                        format!(r#"{{"serverTime":{server_now}}}"#)
+                    } else {
+                        format!(
+                            r#"[
+                                [{}, "100.0", "102.0", "99.0", "101.0", "500.0", {}, "50000.0", 10, "250", "25000", "0"],
+                                [{bar_open}, "101.0", "103.0", "100.5", "102.5", "300.0", {bar_close}, "30000.0", 8, "150", "15000", "0"]
+                            ]"#,
+                            bar_open - 900_000,
+                            bar_open - 1
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let bars = client.fetch_klines("BTCUSDT", "15m", 10).await.expect("klines");
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].is_closed);
+        assert!(
+            !bars[1].is_closed,
+            "trailing bar closing after calibrated server_now must NOT be marked closed when local clock is fast (offset={})",
+            client.server_time_offset_ms()
+        );
     }
 }

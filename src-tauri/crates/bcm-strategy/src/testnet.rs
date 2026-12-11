@@ -176,6 +176,7 @@ pub struct TestnetOrderRequest<'a> {
     pub take_profit_price: Option<f64>,
     pub client_order_id: &'a str,
     pub spec: Option<&'a SymbolTradeSpec>,
+    pub reference_price: Option<f64>,
 }
 
 struct PreparedOrderParams<'a> {
@@ -816,6 +817,13 @@ impl TestnetExecutor {
     fn prepare_order_params<'a>(
         req: &'a TestnetOrderRequest<'a>,
     ) -> Result<PreparedOrderParams<'a>, TestnetOrderError> {
+        Self::prepare_order_params_for_kind(req, true)
+    }
+
+    fn prepare_order_params_for_kind<'a>(
+        req: &'a TestnetOrderRequest<'a>,
+        enforce_min_notional: bool,
+    ) -> Result<PreparedOrderParams<'a>, TestnetOrderError> {
         let sym_upper = req.symbol.trim().to_ascii_uppercase();
         if sym_upper.is_empty() {
             return Err(TestnetOrderError::InvalidInput("交易对不能为空".into()));
@@ -842,6 +850,22 @@ impl TestnetExecutor {
                 "{sym_upper} 规整后下单量 ({quantized_qty}) 低于最小限制 ({})",
                 spec.min_qty
             )));
+        }
+        if enforce_min_notional && spec.min_notional > 0.0 {
+            if let Some(ref_px) = req.reference_price {
+                if !ref_px.is_finite() || ref_px <= 0.0 {
+                    return Err(TestnetOrderError::InvalidInput(format!(
+                        "{sym_upper} 参考成交价无效 ({ref_px})"
+                    )));
+                }
+                let notional = quantized_qty * ref_px;
+                if !notional.is_finite() || notional < spec.min_notional {
+                    return Err(TestnetOrderError::InvalidInput(format!(
+                        "{sym_upper} 规整后名义价值 ({notional:.2}U) 低于最小门槛 ({:.2}U)",
+                        spec.min_notional
+                    )));
+                }
+            }
         }
         let qty_str = format_with_precision(quantized_qty, qty_prec);
 
@@ -1426,7 +1450,7 @@ impl TestnetExecutor {
         req: &TestnetOrderRequest<'_>,
         remaining_qty: f64,
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
-        let prep = Self::prepare_order_params(req)?;
+        let prep = Self::prepare_order_params_for_kind(req, false)?;
         let (reduce_order_id, executed_reduce_qty, avg_price) = self
             .submit_market_order(
                 api_key,
@@ -1467,7 +1491,7 @@ impl TestnetExecutor {
         api_secret: &str,
         req: &TestnetOrderRequest<'_>,
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
-        let prep = Self::prepare_order_params(req)?;
+        let prep = Self::prepare_order_params_for_kind(req, false)?;
         let (stop_id, tp_order_id, tp_error) = self
             .replace_symbol_stop_or_compensate(api_key, api_secret, &prep, 0, prep.quantized_qty)
             .await?;
@@ -1481,6 +1505,186 @@ impl TestnetExecutor {
             executed_qty: 0.0,
             avg_price: 0.0,
         })
+    }
+
+    /// Cancels only open `TAKE_PROFIT_MARKET` conditional orders for `symbol`,
+    /// preserving any existing protective `STOP_MARKET` order untouched.
+    pub async fn cancel_take_profit_orders(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+    ) -> Result<usize, String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Ok(0);
+        }
+        let open_val = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/openOrders",
+                &[("symbol", sym_upper.clone())],
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let rows = open_val
+            .as_array()
+            .ok_or_else(|| "Testnet /fapi/v1/openOrders 返回非数组".to_string())?;
+        let mut cancelled = 0_usize;
+        for row in rows {
+            let order_type = row
+                .get("type")
+                .or_else(|| row.get("origType"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if order_type != "TAKE_PROFIT_MARKET" {
+                continue;
+            }
+            let Some(order_id) = row.get("orderId").and_then(|v| v.as_i64()).filter(|&id| id > 0) else {
+                continue;
+            };
+            self.signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", sym_upper.clone()),
+                    ("orderId", order_id.to_string()),
+                ],
+                api_key,
+                api_secret,
+            )
+            .await?;
+            cancelled += 1;
+        }
+        Ok(cancelled)
+    }
+
+    /// Queries `/fapi/v1/userTrades` for recent closing fills matching `closed_side`
+    /// to obtain the authoritative volume-weighted average exit price after exchange SL/TP/liquidation.
+    pub async fn fetch_recent_close_fill_price(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+        closed_side: PositionSideLabel,
+        opened_at_ms: i64,
+    ) -> Result<Option<f64>, String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Ok(None);
+        }
+        // Query most recent 500 trades without startTime so Binance returns latest fills
+        // rather than truncating at the oldest 50 fills on long-lived/active symbols.
+        let params = vec![("symbol", sym_upper), ("limit", "500".to_string())];
+        let val = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/userTrades",
+                &params,
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let Some(rows) = val.as_array() else {
+            return Ok(None);
+        };
+        let expected_close_side = match closed_side {
+            PositionSideLabel::Long => "SELL",
+            PositionSideLabel::Short => "BUY",
+        };
+        let expected_pos_side = match closed_side {
+            PositionSideLabel::Long => "LONG",
+            PositionSideLabel::Short => "SHORT",
+        };
+
+        #[derive(Clone, Copy)]
+        struct FillRow {
+            order_id: i64,
+            time: i64,
+            id: i64,
+            price: f64,
+            qty: f64,
+        }
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let side_str = row
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if side_str != expected_close_side {
+                continue;
+            }
+            let pos_side_str = row
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if !pos_side_str.is_empty()
+                && pos_side_str != "BOTH"
+                && pos_side_str != expected_pos_side
+            {
+                continue;
+            }
+            let time = row.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+            if opened_at_ms > 0 && time > 0 && time < opened_at_ms.saturating_sub(5_000) {
+                continue;
+            }
+            let Some(price) = row.get("price").and_then(parse_num).filter(|&p| p.is_finite() && p > 0.0) else {
+                continue;
+            };
+            let Some(qty) = row.get("qty").and_then(parse_num).filter(|&q| q.is_finite() && q > 0.0) else {
+                continue;
+            };
+            let order_id = row.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            candidates.push(FillRow {
+                order_id,
+                time,
+                id,
+                price,
+                qty,
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Prefer fills at/after opened_at_ms so a prior trade inside the 5s clock-skew margin
+        // cannot shadow the current position's close; yet never let an earlier 2R partial fill
+        // shadow a subsequent breakeven close (realizedPnl == 0).
+        let after_open: Vec<FillRow> = candidates
+            .iter()
+            .copied()
+            .filter(|c| opened_at_ms <= 0 || c.time <= 0 || c.time >= opened_at_ms)
+            .collect();
+        let pool = if after_open.is_empty() {
+            candidates
+        } else {
+            after_open
+        };
+        let latest = pool
+            .iter()
+            .copied()
+            .max_by_key(|c| (c.time, c.id))
+            .expect("non-empty pool");
+        let (sum_notional, sum_qty) = if latest.order_id > 0 {
+            pool.iter()
+                .filter(|c| c.order_id == latest.order_id)
+                .fold((0.0_f64, 0.0_f64), |(n, q), c| (n + c.price * c.qty, q + c.qty))
+        } else {
+            (latest.price * latest.qty, latest.qty)
+        };
+        if sum_qty > 0.0 && sum_notional.is_finite() {
+            Ok(Some(sum_notional / sum_qty))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Cancels open orders and closes active Testnet positions strictly for `symbols`.
@@ -1935,6 +2139,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_auto_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -2017,6 +2222,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_min_reject",
                     spec: Some(&doge_spec),
+                    reference_price: None,
                 },
             )
             .await
@@ -2037,6 +2243,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_doge_1",
                     spec: Some(&doge_spec),
+                    reference_price: None,
                 },
             )
             .await
@@ -2094,6 +2301,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_red_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await;
@@ -2157,6 +2365,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_naked_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await;
@@ -2324,6 +2533,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_pyr_1",
                     spec: None,
+                    reference_price: None,
                 },
                 0.05,
             )
@@ -2407,6 +2617,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_2r_btcusdt_1",
                     spec: None,
+                    reference_price: None,
                 },
                 0.025,
             )
@@ -2624,6 +2835,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: long_cid,
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await;
@@ -2717,6 +2929,7 @@ mod tests {
                     take_profit_price: Some(52_000.0),
                     client_order_id: "bcm_hedge_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -2737,6 +2950,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_hedge_sl",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -2815,6 +3029,7 @@ mod tests {
             take_profit_price: None,
             client_order_id: "bcm_cache_1",
             spec: None,
+            reference_price: None,
         };
         let exec1 = TestnetExecutor::new(Some(&base)).expect("exec1");
         exec1
@@ -2876,6 +3091,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_cancel_fail_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -2933,6 +3149,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_clear_fail_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -2993,6 +3210,7 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_no_tp",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -3013,6 +3231,7 @@ mod tests {
                     take_profit_price: Some(52_000.0),
                     client_order_id: "bcm_tp_rej",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -3117,6 +3336,7 @@ mod tests {
                     take_profit_price: Some(52_000.0),
                     client_order_id: "bcm_reconcile_1",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
@@ -3189,11 +3409,111 @@ mod tests {
                     take_profit_price: None,
                     client_order_id: "bcm_dup_4116",
                     spec: None,
+                    reference_price: None,
                 },
             )
             .await
             .expect("-4116 duplicate clientOrderId must reconcile existing order");
         assert_eq!(receipt.entry_order_id, 88101);
         assert_eq!(receipt.stop_order_id, Some(88102));
+    }
+
+    #[tokio::test]
+    async fn test_issue_484_485_min_notional_cancel_tp_only_and_user_trades_close_fill() {
+        let btc_spec = default_symbol_trade_spec("BTCUSDT");
+        // 1) prepare_order_params must reject orders below min_notional when reference_price is provided
+        let too_small = TestnetOrderRequest {
+            symbol: "BTCUSDT",
+            side: PositionSideLabel::Long,
+            qty: 0.001,
+            stop_price: 39_000.0,
+            take_profit_price: None,
+            client_order_id: "bcm_notional_rej",
+            spec: Some(&btc_spec),
+            reference_price: Some(40_000.0), // 0.001 * 40_000 = 40 < 50 min_notional
+        };
+        let err = TestnetExecutor::prepare_order_params(&too_small);
+        assert!(matches!(err, Err(TestnetOrderError::InvalidInput(_))));
+
+        // 2) cancel_take_profit_orders cancels only TAKE_PROFIT_MARKET and leaves STOP_MARKET untouched;
+        //    fetch_recent_close_fill_price computes VWAP from /fapi/v1/userTrades closing fills.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("GET /fapi/v1/openOrders") {
+                        r#"[
+                            {"orderId":301,"type":"STOP_MARKET","origType":"STOP_MARKET"},
+                            {"orderId":302,"type":"TAKE_PROFIT_MARKET","origType":"TAKE_PROFIT_MARKET"}
+                        ]"#
+                    } else if line.contains("DELETE /fapi/v1/order") {
+                        r#"{"orderId":302,"status":"CANCELED"}"#
+                    } else if line.contains("GET /fapi/v1/userTrades") {
+                        if line.contains("symbol=ETHUSDT") {
+                            // 2R partial at 3200 (realizedPnl>0) followed by exact breakeven close at 3000 (realizedPnl=0)
+                            r#"[
+                                {"id":10,"orderId":9101,"side":"BUY","positionSide":"BOTH","price":"3000.0","qty":"1.0","realizedPnl":"0","time":10000},
+                                {"id":11,"orderId":9102,"side":"SELL","positionSide":"BOTH","price":"3200.0","qty":"0.5","realizedPnl":"100.0","time":20000},
+                                {"id":12,"orderId":9103,"side":"SELL","positionSide":"BOTH","price":"3000.0","qty":"0.5","realizedPnl":"0","time":30000}
+                            ]"#
+                        } else {
+                            r#"[
+                                {"id":1,"orderId":9001,"side":"BUY","positionSide":"BOTH","price":"50000.0","qty":"0.04","realizedPnl":"0","time":10000},
+                                {"id":2,"orderId":9002,"side":"SELL","positionSide":"BOTH","price":"51200.0","qty":"0.01","realizedPnl":"12.0","time":20000},
+                                {"id":3,"orderId":9002,"side":"SELL","positionSide":"BOTH","price":"51400.0","qty":"0.03","realizedPnl":"42.0","time":20001}
+                            ]"#
+                        }
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let cancelled = exec
+            .cancel_take_profit_orders("tn_key", "tn_sec", "BTCUSDT")
+            .await
+            .expect("cancel tp orders");
+        assert_eq!(cancelled, 1);
+
+        let vwap = exec
+            .fetch_recent_close_fill_price("tn_key", "tn_sec", "BTCUSDT", PositionSideLabel::Long, 10_000)
+            .await
+            .expect("userTrades")
+            .expect("vwap");
+        assert!(
+            (vwap - 51_350.0).abs() < 1e-6,
+            "VWAP of 0.01@51200 + 0.03@51400 must be 51350.0, got {vwap}"
+        );
+
+        let be_vwap = exec
+            .fetch_recent_close_fill_price("tn_key", "tn_sec", "ETHUSDT", PositionSideLabel::Long, 10_000)
+            .await
+            .expect("eth userTrades")
+            .expect("be vwap");
+        assert!(
+            (be_vwap - 3_000.0).abs() < 1e-6,
+            "subsequent realizedPnl=0 breakeven close (3000) must NOT be shadowed by earlier 2R partial (3200), got {be_vwap}"
+        );
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=302")));
+        assert!(!recorded.iter().any(|l| l.contains("DELETE /fapi/v1/order") && l.contains("orderId=301")));
     }
 }
