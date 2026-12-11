@@ -595,10 +595,12 @@ describe('Issues #438, #449, #451 regressions', () => {
     unmountMeme();
 
     render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     await user.click(await screen.findByRole('button', { name: '模拟信号弹窗' }));
     const errToast = await screen.findByRole('alert');
     expect(errToast).toHaveTextContent('模拟信号演示触发失败');
     expect(errToast).toHaveTextContent('本地数据库读写失败');
+    await user.click(screen.getByRole('button', { name: '关闭' }));
 
     await user.click(await screen.findByRole('button', { name: '更新 v0.5.31' }));
     await user.click(await screen.findByRole('button', { name: '前往 GitHub Releases 下载' }));

@@ -137,6 +137,7 @@ interface DrawerProps {
   initialSecretStatusUpdatedAtMs?: number;
   onSecretStatusChange?: (next: SecretStatus) => void;
   onPersonalReadonlySecretsMutated?: () => void;
+  onTriggerDemo?: () => Promise<void> | void;
 }
 
 function formatBytesMb(bytes: number): string {
@@ -181,6 +182,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   initialSecretStatusUpdatedAtMs = 0,
   onSecretStatusChange,
   onPersonalReadonlySecretsMutated,
+  onTriggerDemo,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(() => initialSecretStatus);
@@ -1742,6 +1744,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   停止
                 </button>
               </div>
+              {onTriggerDemo && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    测试右下角置顶信号卡片与告警日志联动效果
+                  </span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void onTriggerDemo()}
+                  >
+                    模拟信号弹窗
+                  </button>
+                </div>
+              )}
               {!isSpeechSynthesisSupported() && (
                 <div
                   data-testid="speech-synthesis-unsupported-hint"

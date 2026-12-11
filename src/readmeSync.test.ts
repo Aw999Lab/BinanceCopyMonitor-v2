@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from 'vitest';
 import readmeMd from '../README.md?raw';
+import changelogMd from '../CHANGELOG.md?raw';
 import subsystemsReadmeMd from '../docs/subsystems/README.md?raw';
 import contributorsMd from '../docs/contributors.md?raw';
 import codeStandardsMd from '../docs/code-standards.md?raw';
@@ -59,7 +60,14 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     expect(readmeMd).toContain('*-windows-arm64.exe');
     expect(readmeMd).toContain('*-darwin-arm64.dmg');
     expect(readmeMd).toContain('.zip');
-    expect(readmeMd).toContain('.app.tar.gz');
+    expect(readmeMd).not.toContain('.app.tar.gz');
+    const downloadSectionMatch = readmeMd.match(/## 全平台下载[\s\S]*?(?=\n## 架构设计)/);
+    expect(downloadSectionMatch).not.toBeNull();
+    const downloadSection = downloadSectionMatch![0];
+    expect(downloadSection).not.toContain('ci.yml');
+    expect(downloadSection).not.toContain('cargo check');
+    expect(readmeMd).toContain('./CHANGELOG.md');
+    expect(changelogMd).toContain('v0.5.33');
     expect(readmeMd).toContain('*-linux-amd64.deb');
     expect(readmeMd).toContain('`*-linux-amd64`');
     expect(readmeMd).toContain('`*-linux-arm64`');

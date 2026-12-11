@@ -334,6 +334,15 @@ const TickerTapeButton = memo(function TickerTapeButton({
   );
 });
 
+function isDebugHeaderToolsEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('debug') === '1';
+  } catch {
+    return false;
+  }
+}
+
 const TickerTapeBar = memo(function TickerTapeBar({
   store,
   activeSymbol,
@@ -343,8 +352,51 @@ const TickerTapeBar = memo(function TickerTapeBar({
   activeSymbol: string;
   onSelectSymbol: (sym: string) => void;
 }) {
+  const tapeRef = useRef<HTMLDivElement | null>(null);
+  const [overflow, setOverflow] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const syncOverflow = useCallback(() => {
+    const el = tapeRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+    setOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    syncOverflow();
+    const el = tapeRef.current;
+    if (!el) return;
+    const onResize = () => syncOverflow();
+    window.addEventListener('resize', onResize);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => syncOverflow());
+      observer.observe(el);
+    }
+    let mutObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      mutObserver = new MutationObserver(() => syncOverflow());
+      mutObserver.observe(el, { childList: true, characterData: true, subtree: true });
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+      mutObserver?.disconnect();
+    };
+  }, [syncOverflow]);
+
   return (
-    <div className="ticker-tape num">
+    <div
+      ref={tapeRef}
+      className="ticker-tape num"
+      data-overflow-left={overflow.left ? 'true' : undefined}
+      data-overflow-right={overflow.right ? 'true' : undefined}
+      onScroll={syncOverflow}
+    >
       {TAPE_SYMBOLS.map((sym) => (
         <TickerTapeButton
           key={sym}
@@ -2120,13 +2172,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               </span>
             </button>
           )}
-          <button
-            type="button"
-            className="bn-tiny-btn"
-            onClick={() => void handleTriggerDemo()}
-          >
-            {isMobile ? '模拟信号' : '模拟信号弹窗'}
-          </button>
+          {(runtimeProfile.sandbox || isDebugHeaderToolsEnabled()) && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => void handleTriggerDemo()}
+            >
+              {isMobile ? '模拟信号' : '模拟信号弹窗'}
+            </button>
+          )}
           <button
             type="button"
             className="util-icon"
@@ -2705,6 +2759,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               initialSecretStatusUpdatedAtMs={secretStatusUpdatedAtMsRef.current}
               onSecretStatusChange={handleSecretStatusChange}
               onPersonalReadonlySecretsMutated={handlePersonalReadonlySecretsMutated}
+              onTriggerDemo={handleTriggerDemo}
             />
           </Suspense>
         </ErrorBoundary>

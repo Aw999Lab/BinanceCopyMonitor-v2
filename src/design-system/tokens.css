@@ -358,6 +358,21 @@ body[data-section]:not([data-section='futures']) {
   -ms-overflow-style: none;
 }
 
+.ticker-tape[data-overflow-right='true'] {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 36px), transparent 100%);
+}
+
+.ticker-tape[data-overflow-left='true'] {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
+}
+
+.ticker-tape[data-overflow-left='true'][data-overflow-right='true'] {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 calc(100% - 36px), transparent 100%);
+}
+
 .ticker-tape::-webkit-scrollbar,
 .sym-header-stats::-webkit-scrollbar {
   display: none;
@@ -1207,7 +1222,7 @@ html.bn-drawer-open body {
   }
   .ticker-tape {
     gap: 14px;
-    padding: 0 12px;
+    padding: 0 24px 0 12px;
   }
   .sym-header {
     height: auto;

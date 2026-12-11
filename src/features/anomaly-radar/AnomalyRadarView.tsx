@@ -359,29 +359,19 @@ function renderLiquidationBandRow(
   decimals: number,
   isShort: boolean,
 ) {
+  const fillPct = Math.max(
+    0,
+    Math.min(100, Number.isFinite(b.intensity_pct) ? b.intensity_pct : 0),
+  );
   return (
     <div
       key={`${isShort ? 'short' : 'long'}-${b.leverage_tier}`}
-      style={{
-        position: 'relative',
-        display: 'flex',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        flexWrap: 'wrap',
-        gap: '4px 8px',
-        padding: '6px 10px',
-        borderRadius: 6,
-        background: 'var(--color-CardBg)',
-        overflow: 'hidden',
-      }}
+      className="ar-liq-band-row"
     >
       <div
+        className="ar-liq-band-fill"
         style={{
-          position: 'absolute',
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: `${b.intensity_pct}%`,
+          width: `${fillPct}%`,
           background: isShort ? 'rgba(252, 213, 53, 0.14)' : 'rgba(246, 70, 93, 0.16)',
         }}
       />
@@ -395,7 +385,7 @@ function renderLiquidationBandRow(
       >
         {b.label}
       </span>
-      <span style={{ zIndex: 1, whiteSpace: 'nowrap' }}>
+      <span className="ar-liq-band-range">
         {formatSmartPrice(b.band_low, decimals)} ~ {formatSmartPrice(b.band_high, decimals)}
       </span>
       <span
@@ -1885,7 +1875,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   fontSize: 11,
                 }}
               >
-                <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', minWidth: 0 }}>
+                <span
+                  style={{
+                    whiteSpace: 'normal',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'keep-all',
+                    minWidth: 0,
+                  }}
+                >
                   {symbol} 合约持仓量 (OI)
                 </span>
                 <span style={{ flexShrink: 0, display: 'inline-flex', whiteSpace: 'nowrap' }}>
@@ -1930,7 +1927,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <div className="ar-kpi-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span style={{ whiteSpace: 'normal', minWidth: 0 }}>实时资金费率 / 年化</span>
+                  <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>实时资金费率 / 年化</span>
                   <span style={{ flexShrink: 0, display: 'inline-flex' }}>
                     <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
                   </span>
@@ -1969,7 +1966,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <div className="ar-kpi-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span style={{ whiteSpace: 'normal', minWidth: 0 }}>大户持仓多空比</span>
+                  <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>大户持仓多空比</span>
                   <span style={{ flexShrink: 0, display: 'inline-flex' }}>
                     <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
                   </span>
@@ -1989,7 +1986,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             <div className="ar-kpi-card">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                <span style={{ whiteSpace: 'normal', minWidth: 0 }}>主动吃单买卖比</span>
+                <span style={{ whiteSpace: 'normal', wordBreak: 'keep-all', minWidth: 0 }}>主动吃单买卖比</span>
                 <span style={{ flexShrink: 0, display: 'inline-flex' }}>
                   <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
                 </span>
@@ -2028,7 +2025,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div key={card.key} className="ar-kpi-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                    <span style={{ whiteSpace: 'normal', minWidth: 0 }}>{card.title}</span>
+                    <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'keep-all', minWidth: 0 }}>
+                      {card.title}
+                    </span>
                     <span style={{ flexShrink: 0, display: 'inline-flex' }}>
                       <HelpTip label={card.helpLabel} text={LIQ_1H_HELP_TEXT} />
                     </span>

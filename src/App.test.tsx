@@ -4210,8 +4210,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText('飞书卡片、PushPlus 语音电话')).toBeInTheDocument();
     expect(screen.queryByText(/FeishuWebhook/)).not.toBeInTheDocument();
 
-    // Clicking "模拟信号弹窗" while popup_enabled is false must show in-app demo toast + hint
-    await user.click(screen.getByRole('button', { name: '模拟信号弹窗' }));
+    // Clicking "模拟信号弹窗" inside Settings drawer while popup_enabled is false must show in-app demo toast + hint
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    await user.click(await screen.findByRole('button', { name: '模拟信号弹窗' }));
     const toast = await screen.findByRole('alert');
     expect(toast).toHaveTextContent('BTCUSDT 重点信号置顶与语音联动演示');
     expect(toast).toHaveTextContent('后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启');
@@ -4237,7 +4238,6 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText('本机置顶弹窗')).not.toBeInTheDocument();
 
     // Network diagnostics must render actionable Chinese guidance instead of raw "region or firewall blocked: HTTP 451"
-    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     await user.click(await screen.findByRole('button', { name: '立即测速' }));
     expect(await screen.findByText(/当前节点受地区或防火墙限制（HTTP 451）/)).toBeInTheDocument();
@@ -7614,5 +7614,62 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(getTraderSnapshot).toHaveBeenCalledWith(baseSnap.portfolio_id, '7D');
     });
     expect(screen.getByLabelText('统计周期')).toHaveValue('7D');
+  }, 15000);
+
+  it('hides header demo button outside sandbox/debug mode while keeping it in Settings drawer, and sets ticker-tape overflow fade attributes (#558)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    const { unmount } = render(<App bridge={bridge} />);
+
+    // Default live mode: header must NOT expose the test/demo button
+    const header = document.querySelector('header.bn-header') as HTMLElement;
+    expect(header).toBeTruthy();
+    await waitFor(() => {
+      expect(within(header).queryByRole('button', { name: /模拟信号/ })).not.toBeInTheDocument();
+    });
+
+    // TickerTapeBar sets data-overflow-right / data-overflow-left based on scroll geometry
+    const tape = document.querySelector('.ticker-tape') as HTMLElement;
+    expect(tape).toBeTruthy();
+    let scrollLeftVal = 0;
+    Object.defineProperty(tape, 'clientWidth', { configurable: true, value: 360 });
+    Object.defineProperty(tape, 'scrollWidth', { configurable: true, value: 640 });
+    Object.defineProperty(tape, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeftVal,
+      set: (v: number) => {
+        scrollLeftVal = v;
+      },
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(tape).toHaveAttribute('data-overflow-right', 'true');
+    expect(tape).not.toHaveAttribute('data-overflow-left');
+
+    scrollLeftVal = 120;
+    fireEvent.scroll(tape);
+    expect(tape).toHaveAttribute('data-overflow-left', 'true');
+    expect(tape).toHaveAttribute('data-overflow-right', 'true');
+
+    // Settings drawer still provides the demo alert trigger
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    expect(await screen.findByRole('button', { name: '模拟信号弹窗' })).toBeInTheDocument();
+    unmount();
+
+    // Sandbox mode keeps header demo trigger visible
+    const sandboxBridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({
+        profile: 'dogfood',
+        sandbox: true,
+        db_degraded: false,
+        db_error_summary: null,
+        has_alert_overlay: false,
+        startup_warnings: [],
+        app_version: '0.5.33',
+      }),
+    });
+    render(<App bridge={sandboxBridge} />);
+    expect(await screen.findByRole('button', { name: '模拟信号弹窗' })).toBeInTheDocument();
   }, 15000);
 });

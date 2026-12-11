@@ -888,5 +888,10 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileCss).toMatch(
       /\.copy-sizer-col\s*\{[^}]*grid-column:\s*auto;[^}]*grid-row:\s*auto;/s,
     );
+
+    // Ticker tape supports right/left overflow fade masks and extra right mobile breathing room (#558)
+    expect(desktopCss).toMatch(/\.ticker-tape\[data-overflow-right='true'\]\s*\{[^}]*mask-image:\s*linear-gradient/s);
+    expect(desktopCss).toMatch(/\.ticker-tape\[data-overflow-left='true'\]\s*\{[^}]*mask-image:\s*linear-gradient/s);
+    expect(mobileCss).toMatch(/\.ticker-tape\s*\{[^}]*padding:\s*0\s+24px\s+0\s+12px;/s);
   });
 });

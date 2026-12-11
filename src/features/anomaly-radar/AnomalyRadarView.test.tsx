@@ -1296,4 +1296,42 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     expect(alertSymInput.value).toBe(`SOL${'A'.repeat(29)}`);
     expect(alertSymInput.value.length).toBe(32);
   }, 15000);
+
+  it('prevents liquidation band row overflow, clamps >100% intensity fill, and keeps KPI Chinese suffixes nowrap (#558)', async () => {
+    const overview = makeOverview({
+      liquidation_bands: [
+        {
+          leverage_tier: 100,
+          is_short_liquidation: true,
+          band_low: 97_095.44,
+          band_high: 97_432.92,
+          center_price: 97_264.18,
+          intensity_usdt: 4_200_000_000,
+          intensity_pct: 145,
+          label: '100x 空头强平磁吸区',
+        },
+      ],
+    });
+    const { container } = renderRadar(overview);
+
+    const bandLabel = await screen.findByText('100x 空头强平磁吸区');
+    const bandRow = bandLabel.closest('.ar-liq-band-row') as HTMLElement;
+    expect(bandRow).toBeTruthy();
+    const fillEl = bandRow.querySelector('.ar-liq-band-fill') as HTMLElement;
+    expect(fillEl.style.width).toBe('100%');
+    const rangeEl = bandRow.querySelector('.ar-liq-band-range') as HTMLElement;
+    expect(rangeEl).toHaveTextContent('97,095.44 ~ 97,432.92');
+
+    // KPI titles keep wordBreak: keep-all so single-char CJK "爆\n仓" wrapping cannot occur
+    expect(screen.getByText('BTCUSDT 1H 多单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
+    expect(screen.getByText('BTCUSDT 1H 空单强平爆仓')).toHaveStyle({ wordBreak: 'keep-all' });
+    expect(screen.getByText('BTCUSDT 合约持仓量 (OI)')).toHaveStyle({ wordBreak: 'keep-all' });
+
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+    expect(css).toMatch(/\.ar-liq-band-row\s*\{[^}]*overflow:\s*hidden;/s);
+    expect(css).toMatch(/\.ar-liq-band-range\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
+    expect(container.querySelector('.ar-kpi-grid')).toBeTruthy();
+  });
 });

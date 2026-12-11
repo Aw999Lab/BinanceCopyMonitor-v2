@@ -21,7 +21,7 @@
 
 <br>
 
-**[立即下载安装包](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** &nbsp;·&nbsp; **[核心亮点](#核心亮点)** &nbsp;·&nbsp; **[高清界面预览](#高清界面预览)** &nbsp;·&nbsp; **[全平台下载](#全平台下载)** &nbsp;·&nbsp; **[架构设计](#架构设计)** &nbsp;·&nbsp; **[中文问题反馈](https://github.com/Aw999Lab/bcm-terminal/issues/new/choose)**
+**[立即下载安装包](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** &nbsp;·&nbsp; **[核心亮点](#核心亮点)** &nbsp;·&nbsp; **[高清界面预览](#高清界面预览)** &nbsp;·&nbsp; **[全平台下载](#全平台下载)** &nbsp;·&nbsp; **[更新日志](./CHANGELOG.md)** &nbsp;·&nbsp; **[架构设计](#架构设计)** &nbsp;·&nbsp; **[中文问题反馈](https://github.com/Aw999Lab/bcm-terminal/issues/new/choose)**
 
 <br>
 
@@ -124,16 +124,16 @@
 
 ## 全平台下载
 
-前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（发版流水线覆盖 Windows / macOS / Linux / Android 四端构建并附带 `SHA256SUMS` 校验文件；日常 `ci.yml` 门禁覆盖 Windows amd64 全测与 arm64 `cargo check`、macOS 双架构、Linux amd64/arm64 与 Android arm64）：
+前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（提供 Windows / macOS / Linux / Android 四端构建，并附带 `SHA256SUMS` 校验文件；版本更新摘要见 **[更新日志 (CHANGELOG.md)](./CHANGELOG.md)**）：
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
 | **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版；两者均未做 Authenticode 签名，若 SmartScreen 提示已保护电脑可点「更多信息 → 仍要运行」） |
-| **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg`（或 `.zip` / `.app.tar.gz`；未公证 ad-hoc 签名首次打开若提示已损坏，可执行 `xattr -cr "/Applications/BCM Terminal.app"`） |
+| **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg`（或 `.zip` 免安装压缩包；未公证 ad-hoc 签名首次打开若提示已损坏，可执行 `xattr -cr "/Applications/BCM Terminal.app"`） |
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb`（及独立二进制 `*-linux-amd64` / `*-linux-arm64`） |
-| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；`.apk.idsig` 仅 `adb install --incremental` 增量调试使用） |
+| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装） |
 
-> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接）；产物中的 `*.sig`、`latest.json` 与 `SHA256SUMS` 分别供客户端内置在线更新验签与完整性校验使用，普通手动安装无需下载。安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，macOS 位于 `~/Library/Application Support/com.bcm.terminal`，Linux 位于 `~/.local/share/com.bcm.terminal`；Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
+> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接）；产物中的 `*.sig`、`*.apk.idsig`、`latest.json` 与 `SHA256SUMS` 分别供客户端内置在线更新验签、Android 增量调试与完整性校验使用，普通手动安装无需下载。安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，macOS 位于 `~/Library/Application Support/com.bcm.terminal`，Linux 位于 `~/.local/share/com.bcm.terminal`；Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
 
 ---
 
