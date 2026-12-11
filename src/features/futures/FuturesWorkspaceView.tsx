@@ -191,6 +191,7 @@ interface TraderOverlayLine {
   pos: TraderPosition;
   liqPrice: number | null;
   effectiveLev: number | null;
+  isHighRiskInfiniteLev?: boolean;
 }
 
 const EMPTY_TRADER_OVERLAY_LINES: TraderOverlayLine[] = [];
@@ -210,6 +211,8 @@ function areTraderOverlayLinesEqual(
       la.isBenchmark !== lb.isBenchmark ||
       la.isTemporaryBenchmark !== lb.isTemporaryBenchmark ||
       la.liqPrice !== lb.liqPrice ||
+      la.effectiveLev !== lb.effectiveLev ||
+      Boolean(la.isHighRiskInfiniteLev) !== Boolean(lb.isHighRiskInfiniteLev) ||
       la.pos.symbol !== lb.pos.symbol ||
       la.pos.side !== lb.pos.side ||
       la.pos.entry_price !== lb.pos.entry_price ||
@@ -3834,6 +3837,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       isTemporaryBenchmark: boolean,
     ) => {
       const effLev = snap.leverage_summary.effective_leverage;
+      const isHighRiskInfiniteLev =
+        snap.positions.length > 0 &&
+        !isFiniteNumber(effLev) &&
+        (!isFiniteNumber(snap.margin_balance_usdt) ||
+          snap.margin_balance_usdt <= 0.01 ||
+          !isFiniteNumber(snap.leverage_summary.dynamic_equity_usdt) ||
+          snap.leverage_summary.dynamic_equity_usdt <= 0.01);
       for (const pos of snap.positions) {
         if (pos.symbol.toUpperCase() === activeSymbolNorm) {
           out.push({
@@ -3842,8 +3852,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             isBenchmark,
             isTemporaryBenchmark,
             pos,
-            liqPrice: estimatePositionLiquidationPrice(pos, effLev),
+            liqPrice: isHighRiskInfiniteLev
+              ? null
+              : estimatePositionLiquidationPrice(pos, effLev),
             effectiveLev: effLev,
+            isHighRiskInfiniteLev,
           });
         }
       }
@@ -4883,9 +4896,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
               : '全仓';
             const entryPriceText = formatByPrecision(line.pos.entry_price, symbolSpec.price_precision);
+            const highRiskSuffix = line.isHighRiskInfiniteLev ? ' · 高危(∞)近强平' : '';
             const compactEntryText = multiTrader
-              ? `[${line.nickname.slice(0, 2)}] ${sideShort}${levTag} ${entryPriceText}`
-              : `${sideShort}${levTag} ${entryPriceText}`;
+              ? `[${line.nickname.slice(0, 2)}] ${sideShort}${levTag} ${entryPriceText}${line.isHighRiskInfiniteLev ? '·高危' : ''}`
+              : `${sideShort}${levTag} ${entryPriceText}${line.isHighRiskInfiniteLev ? '·高危∞' : ''}`;
             pillInputs.push({
               id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}-entry`,
               kind: 'entry',
@@ -4893,7 +4907,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               lineY: clampedEntryY,
               text: isNarrowChart
                 ? compactEntryText
-                : `[${line.nickname}] ${sideTag} ${levTag} 均价 ${entryPriceText}`,
+                : `[${line.nickname}] ${sideTag} ${levTag} 均价 ${entryPriceText}${highRiskSuffix}`,
               priceText: entryPriceText,
               textColor: entryLineColor,
               bgColor: pillBg,
@@ -7238,11 +7252,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                             : '全仓'}
                         </span>{' '}
                         · 均价 {formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}
-                        {line.liqPrice !== null && (
-                          <span style={{ color: 'var(--color-EmphasizeText)' }}>
+                        {line.isHighRiskInfiniteLev ? (
+                          <span style={{ color: 'var(--color-Sell)' }}>
                             {' '}
-                            · 强平估算 {formatByPrecision(line.liqPrice, symbolSpec.price_precision)}
+                            · 高危 (∞) 近强平
                           </span>
+                        ) : (
+                          line.liqPrice !== null && (
+                            <span style={{ color: 'var(--color-EmphasizeText)' }}>
+                              {' '}
+                              · 强平估算 {formatByPrecision(line.liqPrice, symbolSpec.price_precision)}
+                            </span>
+                          )
                         )}
                       </span>
                     ))

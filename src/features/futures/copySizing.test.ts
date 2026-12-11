@@ -458,7 +458,7 @@ describe('copySizerPrefs persistence (#133)', () => {
       },
       2.0,
     );
-    expect(crossLiq!).toBeCloseTo((93_800 * (1 - 1 / 2)) / (1 - 0.004), 2);
+    expect(crossLiq!).toBeCloseTo((96_000 * (1 - 1 / 2)) / (1 - 0.004), 2);
 
     const btc = defaultSymbolTradeSpec('BTCUSDT');
     const exploded = calculateCopySizing(
@@ -489,5 +489,43 @@ describe('copySizerPrefs persistence (#133)', () => {
     expect(parsed.futureVersion).toBe(true);
     expect(saveCopySizerPrefs({ capitalInput: '1000' })).toEqual({ ok: false });
     expect(window.localStorage.getItem(COPY_SIZER_STORAGE_KEY)).toBe(futureRaw);
+  });
+
+  it('(#554) anchors cross-margin effectiveLeverage liquidation on mark_price without entry_price clamping', () => {
+    const longAbove = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 93_800,
+        mark_price: 150_000,
+        unrealized_pnl: 56_200,
+        roe_pct: 300,
+        leverage: 50,
+        leverage_inferred: true,
+        is_hidden_penetrated: false,
+      },
+      10,
+    );
+    expect(longAbove!).toBeCloseTo((150_000 * 0.9) / 0.996, 2);
+    expect(longAbove!).toBeGreaterThan(93_800);
+
+    const shortBelow = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Short',
+        qty: 1,
+        entry_price: 100_000,
+        mark_price: 50_000,
+        unrealized_pnl: 50_000,
+        roe_pct: 500,
+        leverage: 20,
+        leverage_inferred: true,
+        is_hidden_penetrated: false,
+      },
+      10,
+    );
+    expect(shortBelow!).toBeCloseTo((50_000 * 1.1) / 1.004, 2);
+    expect(shortBelow!).toBeLessThan(100_000);
   });
 });

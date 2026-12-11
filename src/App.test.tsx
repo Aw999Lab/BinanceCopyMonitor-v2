@@ -1710,9 +1710,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '4h');
     });
 
-    // 2) Trader entry + cross-margin liquidation estimate overlay badge (4.74x -> 74,308.2) & 8-band legend visible
+    // 2) Trader entry + cross-margin liquidation estimate overlay badge (4.74x @ mark 96,420.5 -> 76,384.2) & 8-band legend visible
     expect((await screen.findAllByText(/93,800\.0/)).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByText(/74,308\.2/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/76,384\.2/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/50x 空单强平磁吸带/).length).toBeGreaterThan(0);
 
     // 3) Latest trades tab displays real recent_trades stream

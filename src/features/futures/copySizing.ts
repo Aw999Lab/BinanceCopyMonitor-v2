@@ -499,24 +499,51 @@ export function estimatePositionLiquidationPrice(
   pos: TraderPosition,
   effectiveLeverage: number | null,
 ): number | null {
-  if (!Number.isFinite(pos.entry_price) || pos.entry_price <= 0) {
-    return null;
+  const hasEffLev =
+    effectiveLeverage !== null &&
+    Number.isFinite(effectiveLeverage) &&
+    effectiveLeverage > 0;
+  let lev: number | null = null;
+  let basePrice = 0;
+  let clampToEntry = false;
+
+  if (hasEffLev) {
+    if (Number.isFinite(pos.mark_price) && pos.mark_price > 0) {
+      basePrice = pos.mark_price;
+    } else if (Number.isFinite(pos.entry_price) && pos.entry_price > 0) {
+      basePrice = pos.entry_price;
+    } else {
+      return null;
+    }
+    lev = effectiveLeverage;
+    clampToEntry = false;
+  } else {
+    if (!Number.isFinite(pos.entry_price) || pos.entry_price <= 0) {
+      return null;
+    }
+    if (
+      pos.leverage === null ||
+      !Number.isFinite(pos.leverage) ||
+      pos.leverage <= 0
+    ) {
+      return null;
+    }
+    lev = pos.leverage;
+    basePrice = pos.entry_price;
+    clampToEntry = true;
   }
-  const lev =
-    effectiveLeverage !== null && Number.isFinite(effectiveLeverage) && effectiveLeverage > 0
-      ? effectiveLeverage
-      : pos.leverage !== null && Number.isFinite(pos.leverage) && pos.leverage > 0
-        ? pos.leverage
-        : null;
-  if (lev === null) return null;
+
   const mmr = 0.004;
   if (1 / lev <= mmr) {
-    return pos.entry_price;
+    return basePrice;
   }
   if (pos.side === 'Long') {
-    return Math.min(pos.entry_price, Math.max(0, pos.entry_price * ((1 - 1 / lev) / (1 - mmr))));
+    const raw = Math.max(0, basePrice * ((1 - 1 / lev) / (1 - mmr)));
+    return clampToEntry ? Math.min(pos.entry_price, raw) : raw;
   }
-  return Math.max(pos.entry_price, pos.entry_price * ((1 + 1 / lev) / (1 + mmr)));
+  const raw = basePrice * ((1 + 1 / lev) / (1 + mmr));
+  const guarded = Number.isFinite(raw) ? Math.max(basePrice, raw) : basePrice;
+  return clampToEntry ? Math.max(pos.entry_price, guarded) : guarded;
 }
 
 export interface EntryPriceDiffEvaluation {

@@ -808,9 +808,9 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
             side: 'Short' as const,
             qty: 12,
             entry_price: 4600,
-            mark_price: 3628.5,
-            unrealized_pnl: 11658,
-            roe_pct: 120,
+            mark_price: 4600,
+            unrealized_pnl: 0,
+            roe_pct: 0,
             leverage: 44,
             leverage_inferred: true,
             is_hidden_penetrated: false,
@@ -909,9 +909,9 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
             side: 'Long' as const,
             qty: 10,
             entry_price: 2500,
-            mark_price: 3628.5,
-            unrealized_pnl: 11285,
-            roe_pct: 313,
+            mark_price: 2500,
+            unrealized_pnl: 0,
+            roe_pct: 0,
             leverage: 10,
             leverage_inferred: true,
             is_hidden_penetrated: false,
@@ -1786,6 +1786,86 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         expect(addedStrokes).toContain('#9B87FF');
         expect(addedStrokes).not.toContain('#7358FF');
       });
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('(#554) avoids falling back to panel leverage for high-risk infinite effective_leverage accounts', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const infiniteLevSnap = {
+        ...baseSnap,
+        portfolio_id: 'high-risk-inf-554',
+        nickname: '高危账号',
+        margin_balance_usdt: 0,
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          dynamic_equity_usdt: 0,
+          nominal_leverage: null,
+          effective_leverage: null,
+        },
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            qty: 1,
+            entry_price: 96000,
+            mark_price: 96420,
+            unrealized_pnl: 420,
+            roe_pct: 4.3,
+            leverage: 10,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'high-risk-inf-554': infiniteLevSnap }}
+          benchmarkTraderId="high-risk-inf-554"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      enableChartOverlays({ trader: true });
+      await waitFor(() => {
+        expect(screen.getByText(/高危 \(∞\) 近强平/)).toBeInTheDocument();
+      });
+      expect(screen.queryByText(/强平估算/)).not.toBeInTheDocument();
+      expect(
+        recorder.textCalls.some((c) => c.text.includes('[高危账号]') && c.text.includes('强平估算')),
+      ).toBe(false);
     } finally {
       getContextSpy.mockRestore();
     }
