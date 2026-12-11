@@ -354,12 +354,15 @@ export async function executeScenarios({
   return report;
 }
 
-export async function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = process.argv.slice(2), deps = {}) {
   const args = parseArgs(argv);
+  const connectFn = deps.connectMainPage || connectMainPage;
+  const executeFn = deps.executeScenarios || executeScenarios;
   const scenariosDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scenarios');
   const screenshotsDir = path.join(args.outDir, 'screenshots');
   fs.mkdirSync(screenshotsDir, { recursive: true });
 
+  const startedAt = new Date().toISOString();
   const consoleErrors = [];
   const pageErrors = [];
   const requestFailures = [];
@@ -367,7 +370,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   let report;
 
   try {
-    const conn = await connectMainPage(args.port, 15000);
+    const conn = await connectFn(args.port, 15000);
     browser = conn.browser;
     const page = conn.page;
 
@@ -391,7 +394,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       });
     });
 
-    report = await executeScenarios({
+    report = await executeFn({
       browser,
       page,
       scenariosDir,
@@ -402,6 +405,29 @@ export async function runCli(argv = process.argv.slice(2)) {
       currentPageErrors: pageErrors,
       currentRequestFailures: requestFailures,
     });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    report = {
+      runId: path.basename(args.outDir),
+      version: args.version,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      status: 'failed',
+      consoleErrors,
+      pageErrors,
+      requestFailures,
+      scenarios: [
+        {
+          name: 'cdp-connect',
+          file: 'runtime',
+          status: 'failed',
+          durationMs: 0,
+          error: msg,
+          screenshot: null,
+          consoleErrors: [],
+        },
+      ],
+    };
   } finally {
     if (browser) {
       await browser.close().catch(() => { /* best-effort CDP browser disconnect */ });

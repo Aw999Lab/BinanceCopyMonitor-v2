@@ -237,6 +237,13 @@ mod tests {
         assert!(kt_plugin.contains("awaitNativeEvents"));
         assert!(kt_plugin.contains("NetworkCallback"));
         assert!(kt_plugin.contains("allocateNotificationId"));
+        assert!(kt_plugin.contains("override fun onResume(activity: AppCompatActivity)"));
+        assert!(kt_plugin.contains("override fun onPause(activity: AppCompatActivity)"));
+        assert!(kt_plugin.contains("override fun onDestroy(activity: AppCompatActivity)"));
+        assert!(kt_plugin.contains("isChangingConfigurations"));
+        assert!(kt_plugin.contains("appResumed"));
+        assert!(kt_plugin.contains("appPaused"));
+        assert!(kt_plugin.contains("unregisterNetworkChangeMonitor"));
 
         let kt_service = include_str!("../android/src/main/java/BcmMonitorForegroundService.kt");
         assert!(kt_service.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"));
@@ -245,6 +252,11 @@ mod tests {
         assert!(kt_service.contains("awaitNextStart"));
         assert!(kt_service.contains("timeout_data_sync_6h"));
         assert!(kt_service.contains("BCM Terminal 正在后台监控行情与跟单"));
+        assert!(kt_service.contains("START_NOT_STICKY"));
+        assert!(!kt_service.contains("START_STICKY"));
+        assert!(kt_service.contains("isHostActive"));
+        assert!(kt_service.contains("orphan_restart_aborted"));
+        assert!(kt_service.contains("acquire(WAKE_LOCK_TIMEOUT_MS)"));
     }
 
     #[test]

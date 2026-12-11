@@ -336,8 +336,9 @@ pub fn reconstruct_hidden_positions(
     let mut both_pending_close_at_t: HashMap<String, (i64, PositionSideLabel, f64)> = HashMap::new();
     for (sym, mut records) in all_closed_by_sym {
         records.sort_by_key(|(ts, _, ph)| (*ts, ph.opened_ms, ph.update_time_ms));
-        let closed_side = records.last().map(|(_, side, _)| *side).unwrap();
-        let t_max = records.last().map(|(ts, _, _)| *ts).unwrap();
+        let Some(&(t_max, closed_side, _)) = records.last() else {
+            continue;
+        };
         let prev_ts = records
             .iter()
             .filter(|(ts, _, _)| *ts < t_max)

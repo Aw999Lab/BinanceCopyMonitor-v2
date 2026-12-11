@@ -480,4 +480,32 @@ describe('dogfood scenario runner disconnect handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('writes failure report.json and summary.md when connectMainPage throws (#539)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-connect-fail-report-'));
+    const prevExitCode = process.exitCode;
+    try {
+      const { runCli } = await import('./run-scenarios.mjs');
+      await runCli(['--port', '19555', '--out', tmpDir, '--version', 'v0.5.36'], {
+        connectMainPage: async () => {
+          throw new Error('CDP endpoint http://127.0.0.1:19555 unreachable within 15000ms');
+        },
+      });
+
+      const reportPath = path.join(tmpDir, 'report.json');
+      const summaryPath = path.join(tmpDir, 'summary.md');
+      expect(fs.existsSync(reportPath)).toBe(true);
+      expect(fs.existsSync(summaryPath)).toBe(true);
+      const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+      expect(report.status).toBe('failed');
+      expect(report.version).toBe('v0.5.36');
+      expect(report.scenarios).toHaveLength(1);
+      expect(report.scenarios[0].status).toBe('failed');
+      expect(report.scenarios[0].error).toContain('CDP endpoint http://127.0.0.1:19555 unreachable');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prevExitCode;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

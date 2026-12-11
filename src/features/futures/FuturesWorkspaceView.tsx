@@ -5118,7 +5118,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         setFontReadySeq((n) => n + 1);
       }
     };
-    void fontSet.ready?.then(onFontsLoaded).catch(() => {});
+    void fontSet.ready?.then(onFontsLoaded).catch((err) => {
+      console.warn('[bcm-futures] document.fonts.ready failed:', err);
+    });
     fontSet.addEventListener?.('loadingdone', onFontsLoaded);
     return () => {
       cancelled = true;

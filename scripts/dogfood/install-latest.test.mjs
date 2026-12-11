@@ -371,4 +371,46 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('invalidates cached state when asset name differs across platforms or is missing (#539)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-asset-cache-'));
+    try {
+      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase);
+      const runsDir = path.join(repoDir, 'dogfood-runs');
+      fs.mkdirSync(runsDir, { recursive: true });
+      const wrongExe = path.join(tmpBase, 'wrong-platform-bin');
+      fs.writeFileSync(wrongExe, 'wrong-platform', 'utf8');
+      fs.writeFileSync(
+        path.join(runsDir, 'sandbox.json'),
+        JSON.stringify({
+          tag: 'v0.5.28',
+          exe_path: wrongExe,
+          asset: 'BinanceCopyMonitor-v2-otheros-otherarch.bin',
+          mode: 'portable',
+          downloaded_at: new Date().toISOString(),
+        }),
+        'utf8',
+      );
+
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', scriptPath, '-Tag', 'v0.5.28', '-Portable', '-Json'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` },
+          timeout: 30000,
+        },
+      );
+
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim().split(/\r?\n/).pop());
+      expect(parsed.skipped).toBe(false);
+      expect(parsed.exe_path).not.toBe(wrongExe);
+      const savedState = JSON.parse(fs.readFileSync(path.join(runsDir, 'sandbox.json'), 'utf8'));
+      expect(savedState.asset).toBe(resolvePlatformAssetName());
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { computeSignature, compareSemverTags, isHarnessEnvError, normalizeError, runCli, summarizeErrorZh } from './file-issues.mjs';
+import { classifyGlobalRuntimeFailure, computeSignature, compareSemverTags, isHarnessEnvError, normalizeError, runCli, summarizeErrorZh } from './file-issues.mjs';
 
 describe('dogfood file-issues deduplication', () => {
   it('produces identical normalized error and signature when live price snapshots differ', () => {
@@ -535,5 +535,18 @@ describe('dogfood file-issues deduplication', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('classifies cdp-connect attachment errors under global cdp-unreachable with Chinese summary (#539)', () => {
+    const info = classifyGlobalRuntimeFailure(
+      {
+        name: 'cdp-connect',
+        error: 'Failed to attach to WebView2 main page over CDP (http://127.0.0.1:9333) within 15000ms',
+      },
+      'failed to attach to webview2 main page over cdp (<str>) within <n>ms',
+    );
+    expect(info).not.toBeNull();
+    expect(info.kind).toBe('cdp-unreachable');
+    expect(summarizeErrorZh('failed to attach to webview2 main page over cdp')).toBe('调试端口不可达或界面未渲染');
   });
 });
