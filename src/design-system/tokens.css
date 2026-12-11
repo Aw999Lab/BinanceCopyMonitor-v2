@@ -208,7 +208,7 @@ body[data-section]:not([data-section='futures']) {
 .bn-btn-yellow {
   background: var(--color-BtnBg);
   color: var(--color-TextOnYellow);
-  border: none;
+  border: 1px solid transparent;
   border-radius: 8px;
   height: 32px;
   padding: 0 14px;
@@ -239,7 +239,10 @@ body[data-section]:not([data-section='futures']) {
 .bn-btn-yellow:disabled,
 .bn-btn-gray:disabled,
 .bn-tiny-btn:disabled {
-  opacity: 0.58;
+  background: var(--color-Input);
+  color: var(--color-TertiaryText);
+  border: 1px solid var(--color-Line);
+  opacity: 1;
   cursor: not-allowed;
 }
 

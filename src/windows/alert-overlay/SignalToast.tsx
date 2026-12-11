@@ -122,6 +122,7 @@ export function SignalToast({
       </div>
       <div
         data-testid="signal-toast-title"
+        className="num"
         style={{
           fontSize: 14,
           fontWeight: 700,
@@ -135,6 +136,7 @@ export function SignalToast({
       </div>
       <div
         data-testid="signal-toast-summary"
+        className="num"
         style={{
           fontSize: 12,
           color: 'var(--color-SecondaryText)',

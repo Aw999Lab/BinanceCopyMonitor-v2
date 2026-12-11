@@ -1189,13 +1189,7 @@ export function MemeRadarTab({
                       <span style={{ fontSize: 12, color: 'var(--color-SecondaryText)' }}>
                         {cand.name}
                       </span>
-                      <span
-                        className="micro-badge"
-                        style={{
-                          background: 'rgba(132, 142, 156, 0.16)',
-                          color: 'var(--color-SecondaryText)',
-                        }}
-                      >
+                      <span className="micro-badge">
                         {formatChainDisplay(cand.chain)}
                       </span>
                       <span
@@ -1236,7 +1230,6 @@ export function MemeRadarTab({
                           padding: '5px 12px',
                           fontSize: 12,
                           fontWeight: 700,
-                          opacity: !cand.audit.passed || held ? 0.5 : 1,
                         }}
                       >
                         {!cand.audit.passed

@@ -472,4 +472,27 @@ describe('MemeRadarTab', () => {
     expect(screen.queryByRole('button', { name: '在 DexScreener 查看 EVILURL' })).toBeNull();
     expect(screen.queryByRole('button', { name: '在 DexScreener 查看 CREDURL' })).toBeNull();
   }, 15000);
+
+  it('avoids low-contrast rgba(132,142,156,0.16) on neutral chain badge and avoids opacity:0.5 on disabled snipe button (#561)', async () => {
+    const base = makeMemeState();
+    const blockedCand = {
+      ...base.candidates[0],
+      token_address: 'BlockedToken111111111111111111111111111111',
+      pair_address: 'BlockedPair111',
+      symbol: 'BLOCKDOG',
+      audit: { ...base.candidates[0].audit, passed: false },
+    };
+    const bridge = makeFakeBridge(makeMemeState({ candidates: [blockedCand] }));
+    render(<MemeRadarTab bridge={bridge} />);
+
+    const blockedBtn = await screen.findByRole('button', { name: '高危禁止冲' });
+    expect(blockedBtn).toBeDisabled();
+    expect(blockedBtn.style.opacity).toBe('');
+
+    const chainBadge = screen
+      .getAllByText('Solana')
+      .find((el) => el.classList.contains('micro-badge'));
+    expect(chainBadge).toBeDefined();
+    expect(chainBadge!.style.background).not.toContain('132, 142, 156');
+  });
 });

@@ -210,7 +210,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             style={{
               fontSize: 13,
               lineHeight: '20px',
-              color: 'var(--color-SecondaryText, #929aa5)',
+              color: 'var(--color-SecondaryText, #b7bdc6)',
               margin: 0,
             }}
           >

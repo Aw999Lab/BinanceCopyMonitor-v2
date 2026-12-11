@@ -779,4 +779,30 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     expect(btSymbolInput.value).toBe(`BTC${'X'.repeat(29)}`);
     expect(btSymbolInput.value.length).toBe(32);
   }, 15000);
+
+  it('uses high-contrast #0B0E11 text on #F6465D kill switch and solid --color-Input on neutral status badge (#561)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue({
+        ...baseState,
+        config: { ...baseState.config, auto_enabled: false },
+        portfolio: { ...baseState.portfolio, kill_switch_triggered: false },
+      }),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const killBtn = await screen.findByRole('button', { name: '紧急一键全平' });
+    expect(killBtn).toHaveStyle({
+      background: '#F6465D',
+      color: '#0B0E11',
+    });
+
+    const neutralBadge = screen.getByText('托管待启动');
+    expect(neutralBadge).toHaveStyle({
+      background: 'var(--color-Input)',
+    });
+  });
 });

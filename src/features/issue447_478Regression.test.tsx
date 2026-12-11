@@ -661,4 +661,68 @@ describe('Issues #447 & #478 regression guards', () => {
       }
     }
   });
+
+  it('replaces undefined --color-Bg on android-keepalive-card, removes inline opacity on disabled channel buttons, and applies .num on update progress (#561)', async () => {
+    const bridge = makeAppBridge({
+      getMobileMonitoringStatus: vi.fn().mockResolvedValue({
+        supported: true,
+        sdkInt: 34,
+        postNotificationsGranted: false,
+        batteryOptimizationIgnored: false,
+        foregroundServiceRunning: false,
+      }),
+    });
+
+    const { rerender } = render(
+      <NotificationAndNetDrawer
+        open={true}
+        initialTab="notify"
+        onClose={vi.fn()}
+        settings={{ ...BASE_SETTINGS, tts_enabled: false }}
+        settingsReady={true}
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        bridge={bridge}
+      />,
+    );
+
+    const keepaliveCard = await screen.findByTestId('android-keepalive-card');
+    expect(keepaliveCard).toHaveStyle({ background: 'var(--color-BasicBg)' });
+    expect(keepaliveCard.style.background).not.toContain('--color-Bg');
+
+    const disabledBtnNames = [
+      '拨打测试电话',
+      '发送微信测试',
+      '试听声音',
+      '发送飞书测试',
+      '发送 WxPusher 测试',
+      '发送安卓强提醒测试',
+      '测试 CoinGlass 连通',
+    ];
+    for (const name of disabledBtnNames) {
+      const btn = screen.getByRole('button', { name });
+      expect(btn).toBeDisabled();
+      expect(btn.style.opacity).toBe('');
+    }
+
+    rerender(
+      <NotificationAndNetDrawer
+        open={true}
+        initialTab="update"
+        onClose={vi.fn()}
+        settings={{ ...BASE_SETTINGS, tts_enabled: false }}
+        settingsReady={true}
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        bridge={bridge}
+        installingUpdate={true}
+        updateProgress={{
+          downloaded_bytes: 5 * 1024 * 1024,
+          total_bytes: 10 * 1024 * 1024,
+          percent: 50,
+        }}
+      />,
+    );
+
+    const progressText = await screen.findByText(/50% · 5\.0 MB \/ 10\.0 MB/);
+    expect(progressText).toHaveClass('num');
+  });
 });

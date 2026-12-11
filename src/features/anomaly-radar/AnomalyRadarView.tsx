@@ -2789,11 +2789,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               type="button"
               className="bn-btn-yellow"
               disabled={busyRuleId !== null}
-              style={{
-                height: 38,
-                opacity: busyRuleId !== null ? 0.65 : 1,
-                cursor: busyRuleId !== null ? 'not-allowed' : 'pointer',
-              }}
+              style={{ height: 38 }}
               onClick={() => void handleAddPriceRule()}
             >
               {busyRuleId === '__adding__' ? '添加中...' : '添加点位电话预警'}

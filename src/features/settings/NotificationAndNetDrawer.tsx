@@ -1596,11 +1596,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className={voiceReady ? 'bn-btn-yellow' : 'bn-btn-gray'}
                   disabled={!voiceSecretConfigured}
                   title={!voiceSecretConfigured ? '请先在上方保存语音通道密钥' : undefined}
-                  style={{
-                    flex: 1,
-                    opacity: voiceSecretConfigured ? 1 : 0.55,
-                    cursor: voiceSecretConfigured ? 'pointer' : 'not-allowed',
-                  }}
+                  style={{ flex: 1 }}
                   onClick={() => void handleTestChannel(activeVoiceKind)}
                 >
                   拨打测试电话
@@ -1610,10 +1606,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className="bn-btn-gray"
                   disabled={!pushplusConfigured}
                   title={!pushplusConfigured ? '请先在上方保存 PushPlus Token' : undefined}
-                  style={{
-                    opacity: pushplusConfigured ? 1 : 0.55,
-                    cursor: pushplusConfigured ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() => void handleTestChannel('WechatPushPlus')}
                 >
                   发送微信测试
@@ -1723,10 +1715,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className="bn-btn-gray"
                   disabled={!settingsReady || !settings.tts_enabled}
                   title={!settings.tts_enabled ? '请先开启上方「声音与语音播报」开关' : undefined}
-                  style={{
-                    opacity: settingsReady && settings.tts_enabled ? 1 : 0.55,
-                    cursor: settingsReady && settings.tts_enabled ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() =>
                     playAlertAudio(
                       {
@@ -1770,7 +1758,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div
                   data-testid="android-keepalive-card"
                   style={{
-                    background: 'var(--color-Bg)',
+                    background: 'var(--color-BasicBg)',
                     border: '1px solid var(--color-Line)',
                     borderRadius: 6,
                     padding: 10,
@@ -1928,10 +1916,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className="bn-btn-gray"
                   disabled={!feishuConfigured}
                   title={!feishuConfigured ? '请先保存飞书 Webhook 地址' : undefined}
-                  style={{
-                    opacity: feishuConfigured ? 1 : 0.55,
-                    cursor: feishuConfigured ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() => void handleTestChannel('FeishuWebhook')}
                 >
                   发送飞书测试
@@ -2013,10 +1997,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     className="bn-btn-gray"
                     disabled={!wxpusherConfigured}
                     title={!wxpusherConfigured ? '请先保存 WxPusher AppToken 与 UID' : undefined}
-                    style={{
-                      opacity: wxpusherConfigured ? 1 : 0.55,
-                      cursor: wxpusherConfigured ? 'pointer' : 'not-allowed',
-                    }}
                     onClick={() => void handleTestChannel('WechatWxPusher')}
                   >
                     发送 WxPusher 测试
@@ -2091,10 +2071,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className={ntfyConfigured && settings.ntfy_enabled ? 'bn-btn-yellow' : 'bn-btn-gray'}
                   disabled={!ntfyConfigured}
                   title={!ntfyConfigured ? '请先保存 ntfy 私密频道名或地址' : undefined}
-                  style={{
-                    opacity: ntfyConfigured ? 1 : 0.55,
-                    cursor: ntfyConfigured ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() => void handleTestChannel('NtfyPush')}
                 >
                   发送安卓强提醒测试
@@ -2151,10 +2127,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   className="bn-btn-gray"
                   disabled={!coinglassConfigured || testingCoinGlass}
                   title={!coinglassConfigured ? '请先在上方保存 CoinGlass API Key' : undefined}
-                  style={{
-                    opacity: coinglassConfigured && !testingCoinGlass ? 1 : 0.55,
-                    cursor: coinglassConfigured && !testingCoinGlass ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() => void handleTestCoinGlass()}
                 >
                   {testingCoinGlass ? '验证中...' : '测试 CoinGlass 连通'}
@@ -2577,10 +2549,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                         ? '请先开启上方「启用个人只读 API 仓位对照」开关'
                         : undefined
                   }
-                  style={{
-                    opacity: readOnlyTestReady && !testingPersonalApi ? 1 : 0.55,
-                    cursor: readOnlyTestReady && !testingPersonalApi ? 'pointer' : 'not-allowed',
-                  }}
                   onClick={() => void handleTestPersonalReadOnlyApi()}
                 >
                   {testingPersonalApi ? '连接中...' : '测试只读连接'}
@@ -2736,7 +2704,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
                     <span style={{ color: 'var(--color-SecondaryText)' }}>正在下载并校验更新包签名...</span>
-                    <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                    <span className="num" style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
                       {updateProgress?.total_bytes && updateProgress?.percent != null
                         ? `${updateProgress.percent}% · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
                         : updateProgress && updateProgress.downloaded_bytes > 0

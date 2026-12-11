@@ -135,4 +135,54 @@ describe('Correct-by-Construction UI Invariants', () => {
       expect(content, `${name} must not expose English "Claimed by"`).not.toContain('Claimed by');
     }
   });
+
+  it('forbids undefined CSS --color-* tokens, keeps dark SecondaryText brighter than TertiaryText, and uses solid high-contrast disabled button tokens (#561)', () => {
+    // 1. Every var(--color-*) referenced in UI source files must exist in base-tokens.css / tokens.css
+    const definedColorTokens = new Set(
+      [...combinedTokensCss.matchAll(/(--color-[A-Za-z0-9_-]+)\s*:/g)].map((m) => m[1]),
+    );
+    const uiFiles = Object.entries(allTsxRaw).filter(
+      ([filePath]) => !/\.(test|spec)\.tsx$/.test(filePath),
+    );
+    for (const [name, content] of uiFiles) {
+      for (const match of content.matchAll(/var\((--color-[A-Za-z0-9_-]+)/g)) {
+        expect(
+          definedColorTokens.has(match[1]),
+          `${name} references undefined CSS color token ${match[1]}`,
+        ).toBe(true);
+      }
+    }
+
+    // 2. Dark mode text hierarchy: PrimaryText > SecondaryText > TertiaryText, and all >= 4.5:1 on #181a20 / #202630 / #29313d
+    const darkBlockMatch = combinedTokensCss.match(/\[data-theme='dark'\]\s*\{([\s\S]*?)\}/);
+    expect(darkBlockMatch).not.toBeNull();
+    const darkBlock = darkBlockMatch![1];
+    const primary = extractCssVar(darkBlock, '--color-PrimaryText');
+    const secondary = extractCssVar(darkBlock, '--color-SecondaryText');
+    const tertiary = extractCssVar(darkBlock, '--color-TertiaryText');
+
+    expect(relativeLuminance(primary)).toBeGreaterThan(relativeLuminance(secondary));
+    expect(relativeLuminance(secondary)).toBeGreaterThan(relativeLuminance(tertiary));
+
+    for (const bg of [
+      extractCssVar(darkBlock, '--color-BasicBg'),
+      extractCssVar(darkBlock, '--color-CardBg'),
+      extractCssVar(darkBlock, '--color-Input'),
+    ]) {
+      expect(contrastRatio(secondary, bg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tertiary, bg)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 3. Disabled buttons must use solid neutral tokens instead of low-contrast opacity reduction,
+    // and .bn-btn-yellow reserves 1px transparent border to avoid 2px layout shift on :disabled
+    expect(tokensCss).toMatch(
+      /\.bn-btn-yellow\s*\{[^}]*border:\s*1px\s+solid\s+transparent;/s,
+    );
+    expect(tokensCss).toMatch(
+      /\.bn-btn-yellow:disabled,\s*\.bn-btn-gray:disabled,\s*\.bn-tiny-btn:disabled\s*\{[^}]*background:\s*var\(--color-Input\);[^}]*color:\s*var\(--color-TertiaryText\);[^}]*border:\s*1px\s+solid\s+var\(--color-Line\);/s,
+    );
+    expect(tokensCss).not.toMatch(
+      /\.bn-btn-yellow:disabled,\s*\.bn-btn-gray:disabled,\s*\.bn-tiny-btn:disabled\s*\{[^}]*opacity:\s*0\./s,
+    );
+  });
 });

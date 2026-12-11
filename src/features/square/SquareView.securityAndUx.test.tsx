@@ -626,4 +626,48 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
       expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
     });
   }, 15000);
+
+  it('applies .num tabular-nums class on live coin tag pills for flicker-free percentage updates (#561)', async () => {
+    const tickerStore = createTickerStore();
+    tickerStore.setInitial([
+      {
+        symbol: 'BTCUSDT',
+        last_price: 104500,
+        open_price: 100000,
+        high_price: 105000,
+        low_price: 99000,
+        quote_volume: 100000000,
+        event_time_ms: 1700000000000,
+      },
+    ]);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [BTC_POST_1],
+        has_more: false,
+        fetched_at_ms: 1700000000000,
+      }),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        tickerStore={tickerStore}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    const coinBtns = await screen.findAllByRole('button', { name: /\$BTC/ });
+    expect(coinBtns.length).toBeGreaterThan(0);
+    for (const btn of coinBtns) {
+      expect(btn).toHaveClass('micro-badge', 'num');
+    }
+  });
 });

@@ -1262,7 +1262,14 @@ export const CopyTradingView = memo(function CopyTradingView({
                   className="bn-btn-gray"
                   aria-label={`确认移除 ${card.nickname}`}
                   disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
-                  style={{ height: 34, flex: 1, fontWeight: 600, color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                  style={{
+                    height: 34,
+                    flex: 1,
+                    fontWeight: 600,
+                    ...(pendingCardWatchPids[card.portfolio_id]
+                      ? {}
+                      : { color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }),
+                  }}
                   onClick={() => void handleConfirmUnwatch(card.portfolio_id)}
                 >
                   确认移除
@@ -1883,7 +1890,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                           disabled={Boolean(updatingWatchedPids[w.portfolio_id]) || isRemoving}
                           title="点击切换 1s 重点监控 / 15s 观察池"
                           style={
-                            w.tier === 'VipSubSecond'
+                            w.tier === 'VipSubSecond' &&
+                            !updatingWatchedPids[w.portfolio_id] &&
+                            !isRemoving
                               ? {
                                   color: 'var(--color-PrimaryYellow)',
                                   borderColor: 'var(--color-PrimaryYellow)',
@@ -1917,7 +1926,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                           disabled={Boolean(updatingWatchedPids[w.portfolio_id]) || isRemoving}
                           title="点击开关该带单员的语音电话直呼"
                           style={
-                            w.phone_call_enabled
+                            w.phone_call_enabled &&
+                            !updatingWatchedPids[w.portfolio_id] &&
+                            !isRemoving
                               ? { color: 'var(--color-Buy)', borderColor: 'var(--color-Buy)' }
                               : undefined
                           }
@@ -1973,7 +1984,11 @@ export const CopyTradingView = memo(function CopyTradingView({
                                 className="bn-tiny-btn"
                                 aria-label={`确认移除 ${displayName}`}
                                 disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
-                                style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                                style={
+                                  isRemoving || updatingWatchedPids[w.portfolio_id]
+                                    ? undefined
+                                    : { color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }
+                                }
                                 onClick={() => void handleQuickUnwatch(w.portfolio_id)}
                               >
                                 {isRemoving ? '移除中...' : '确认移除'}
@@ -2006,7 +2021,11 @@ export const CopyTradingView = memo(function CopyTradingView({
                               type="button"
                               className="bn-tiny-btn"
                               aria-label={unwatchLabel}
-                              style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                              style={
+                                isRemoving || updatingWatchedPids[w.portfolio_id]
+                                  ? undefined
+                                  : { color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }
+                              }
                               disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
                               onClick={() => setConfirmWatchedTabUnwatchPid(w.portfolio_id)}
                             >

@@ -261,4 +261,24 @@ describe('SignalToast theme contrast (#156) & Esc/overflow (#357)', () => {
     fireEvent.click(getByRole('button', { name: '关闭提醒' }));
     await waitFor(() => expect(dismissOverlay).toHaveBeenLastCalledWith());
   });
+
+  it('applies .num tabular-nums class to signal-toast-title and signal-toast-summary (#561)', () => {
+    const { getByTestId } = render(
+      <SignalToast
+        event={{
+          id: 'sig-561',
+          category: 'TraderAction',
+          severity: 'Important',
+          cooldown_key: 'test:BTCUSDT',
+          title: 'BTCUSDT 突破 102,450.00',
+          summary: '24h 涨幅 +4.50%，成交额 12.3M USDT',
+          symbol: 'BTCUSDT',
+          timestamp_ms: 1796426900000,
+        }}
+      />,
+    );
+
+    expect(getByTestId('signal-toast-title')).toHaveClass('num');
+    expect(getByTestId('signal-toast-summary')).toHaveClass('num');
+  });
 });

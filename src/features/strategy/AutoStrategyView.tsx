@@ -1144,12 +1144,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   ? 'rgba(246, 70, 93, 0.16)'
                   : isRunning
                     ? 'rgba(14, 203, 129, 0.16)'
-                    : 'rgba(132, 142, 156, 0.16)',
+                    : 'var(--color-Input)',
                 color: isKilled
                   ? 'var(--color-Sell)'
                   : isRunning
                     ? 'var(--color-Buy)'
-                    : 'var(--color-SecondaryText)',
+                    : 'var(--color-PrimaryText)',
                 fontWeight: 700,
               }}
             >
@@ -1173,15 +1173,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             disabled={mutatingStrategy}
             onClick={() => void handleKillSwitch()}
             style={{
-              background: '#F6465D',
-              color: '#FFFFFF',
-              border: 'none',
+              background: mutatingStrategy ? 'var(--color-Input)' : '#F6465D',
+              color: mutatingStrategy ? 'var(--color-TertiaryText)' : '#0B0E11',
+              border: mutatingStrategy ? '1px solid var(--color-Line)' : '1px solid transparent',
               borderRadius: 8,
               padding: '10px 16px',
               fontWeight: 700,
               fontSize: 13,
               cursor: mutatingStrategy ? 'not-allowed' : 'pointer',
-              opacity: mutatingStrategy ? 0.65 : 1,
             }}
           >
             紧急一键全平

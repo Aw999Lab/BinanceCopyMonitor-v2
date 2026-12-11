@@ -264,7 +264,7 @@ const SquareCoinTagButton = memo(function SquareCoinTagButton({
   return (
     <button
       type="button"
-      className="micro-badge"
+      className="micro-badge num"
       title={tooltip}
       onClick={(ev) => {
         ev.stopPropagation();
@@ -1328,7 +1328,7 @@ export const SquareView = memo(function SquareView({
               {fs.symbol} 永续
             </button>
             <span
-              className="micro-badge"
+              className="micro-badge num"
               style={{ color: isLong ? 'var(--color-Buy)' : 'var(--color-Sell)' }}
             >
               {isLong ? '做多' : '做空'} {fs.leverage ? `${fs.leverage}x` : ''}
@@ -2443,7 +2443,10 @@ export const SquareView = memo(function SquareView({
                         className="bn-tiny-btn"
                         title={`移除监控博主 ${creator.author_name}`}
                         disabled={Boolean(pendingWatchKeys[creator.author_id])}
-                        style={{ color: 'var(--color-Sell)', flexShrink: 0 }}
+                        style={{
+                          flexShrink: 0,
+                          ...(pendingWatchKeys[creator.author_id] ? {} : { color: 'var(--color-Sell)' }),
+                        }}
                         onClick={() =>
                           void handleSidebarCreatorMutation(
                             creator.author_id,
@@ -2507,7 +2510,7 @@ export const SquareView = memo(function SquareView({
                   <button
                     key={item.code}
                     type="button"
-                    className="micro-badge"
+                    className="micro-badge num"
                     style={{ height: 24, padding: '0 8px', cursor: 'pointer', border: '1px solid var(--color-Line)' }}
                     onClick={() => onJumpToFuturesChart(item.futures_symbol)}
                   >
